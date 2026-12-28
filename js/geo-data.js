@@ -50,6 +50,7 @@
     { name: 'Madrid', aliases: ['Madrid Centro', 'Puerta del Sol', 'Retiro'], region: 'Comunidad de Madrid', country: 'España', countryCode: 'ES', code: 'MAD', lat: 40.4168, lng: -3.7038 },
     { name: 'Aeropuerto Barajas', aliases: ['Barajas', 'Adolfo Suárez Madrid-Barajas', 'MAD Airport'], region: 'Comunidad de Madrid', country: 'España', countryCode: 'ES', code: 'MAD', lat: 40.4983, lng: -3.5676, isAirport: true, metroCity: 'Madrid' },
     { name: 'Toledo', aliases: ['Toledo España'], region: 'Castilla-La Mancha', country: 'España', countryCode: 'ES', code: 'TOL', lat: 39.8628, lng: -4.0273 },
+    { name: 'Segovia', aliases: ['Acueducto de Segovia'], region: 'Castilla y León', country: 'España', countryCode: 'ES', code: 'SEG', lat: 40.9429, lng: -4.1088 },
     { name: 'Barcelona', aliases: ['BCN', 'Sagrada Familia', 'El Born', 'Cataluña'], region: 'Cataluña', country: 'España', countryCode: 'ES', code: 'BCN', lat: 41.3874, lng: 2.1686 },
     { name: 'Aeropuerto El Prat', aliases: ['El Prat', 'Barcelona-El Prat', 'BCN Airport'], region: 'Cataluña', country: 'España', countryCode: 'ES', code: 'BCN', lat: 41.2974, lng: 2.0833, isAirport: true, metroCity: 'Barcelona' },
     { name: 'Valencia', aliases: ['Ciudad de las Artes'], region: 'Comunidad Valenciana', country: 'España', countryCode: 'ES', code: 'VLC', lat: 39.4699, lng: -0.3763 },
@@ -86,13 +87,15 @@
     { name: 'Brujas', aliases: ['Bruges', 'Brugge'], region: 'Flandes Occidental', country: 'Bélgica', countryCode: 'BE', code: 'OST', lat: 51.2093, lng: 3.2247 },
     { name: 'Gante', aliases: ['Ghent', 'Gent'], region: 'Flandes Oriental', country: 'Bélgica', countryCode: 'BE', code: 'GNT', lat: 51.0543, lng: 3.7174 },
 
-    // Italia & Suiza (16)
+    // Italia & Suiza (18)
     { name: 'Roma', aliases: ['Rome', 'Coliseo', 'Trastevere', 'Vaticano'], region: 'Lacio', country: 'Italia', countryCode: 'IT', code: 'ROM', lat: 41.9028, lng: 12.4964 },
     { name: 'Aeropuerto Fiumicino', aliases: ['Fiumicino', 'Leonardo da Vinci', 'FCO'], region: 'Lacio', country: 'Italia', countryCode: 'IT', code: 'FCO', lat: 41.8003, lng: 12.2389, isAirport: true, metroCity: 'Roma' },
     { name: 'Milán', aliases: ['Milan', 'Milano', 'Duomo di Milano'], region: 'Lombardía', country: 'Italia', countryCode: 'IT', code: 'MIL', lat: 45.4642, lng: 9.1900 },
+    { name: 'Como', aliases: ['Lago di Como', 'Lago de Como'], region: 'Lombardía', country: 'Italia', countryCode: 'IT', code: 'CMO', lat: 45.8081, lng: 9.0852 },
     { name: 'Venecia', aliases: ['Venice', 'Venezia'], region: 'Véneto', country: 'Italia', countryCode: 'IT', code: 'VCE', lat: 45.4408, lng: 12.3155 },
     { name: 'Verona', aliases: ['Verona Italia'], region: 'Véneto', country: 'Italia', countryCode: 'IT', code: 'VRN', lat: 45.4384, lng: 10.9916 },
     { name: 'Florencia', aliases: ['Florence', 'Firenze'], region: 'Toscana', country: 'Italia', countryCode: 'IT', code: 'FLR', lat: 43.7696, lng: 11.2558 },
+    { name: 'Siena', aliases: ['Siena Italia', 'Piazza del Campo'], region: 'Toscana', country: 'Italia', countryCode: 'IT', code: 'SAY', lat: 43.3188, lng: 11.3308 },
     { name: 'Pisa', aliases: ['Torre de Pisa'], region: 'Toscana', country: 'Italia', countryCode: 'IT', code: 'PSA', lat: 43.7228, lng: 10.4017 },
     { name: 'Bolonia', aliases: ['Bologna'], region: 'Emilia-Romaña', country: 'Italia', countryCode: 'IT', code: 'BLQ', lat: 44.4949, lng: 11.3426 },
     { name: 'Nápoles', aliases: ['Naples', 'Napoli'], region: 'Campania', country: 'Italia', countryCode: 'IT', code: 'NAP', lat: 40.8518, lng: 14.2681 },
@@ -105,12 +108,16 @@
     { name: 'Interlaken', aliases: ['Lauterbrunnen', 'Jungfrau'], region: 'Berna', country: 'Suiza', countryCode: 'CH', code: 'INT', lat: 46.6863, lng: 7.8632 },
     { name: 'Lucerna', aliases: ['Lucerne', 'Luzern'], region: 'Lucerna', country: 'Suiza', countryCode: 'CH', code: 'QLJ', lat: 47.0502, lng: 8.3093 },
 
-    // Alemania, Europa Central & Balcanes (16)
+    // Alemania, Europa Central & Balcanes (20)
     { name: 'Berlín', aliases: ['Berlin'], region: 'Berlín', country: 'Alemania', countryCode: 'DE', code: 'BER', lat: 52.5200, lng: 13.4050 },
     { name: 'Múnich', aliases: ['Munich', 'München'], region: 'Baviera', country: 'Alemania', countryCode: 'DE', code: 'MUC', lat: 48.1351, lng: 11.5820 },
     { name: 'Fráncfort', aliases: ['Frankfurt', 'Frankfurt am Main'], region: 'Hesse', country: 'Alemania', countryCode: 'DE', code: 'FRA', lat: 50.1109, lng: 8.6821 },
     { name: 'Hamburgo', aliases: ['Hamburg'], region: 'Hamburgo', country: 'Alemania', countryCode: 'DE', code: 'HAM', lat: 53.5511, lng: 9.9937 },
     { name: 'Colonia', aliases: ['Cologne', 'Köln'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'CGN', lat: 50.9375, lng: 6.9603 },
+    { name: 'Düsseldorf', aliases: ['Dusseldorf', 'Duesseldorf'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'DUS', lat: 51.2277, lng: 6.7735 },
+    { name: 'Dortmund', aliases: ['Dortmund Alemania'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'DTM', lat: 51.5136, lng: 7.4653 },
+    { name: 'Bonn', aliases: ['Bonn Alemania'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'BNJ', lat: 50.7374, lng: 7.0982 },
+    { name: 'Stuttgart', aliases: ['Stuttgart Alemania'], region: 'Baden-Wurtemberg', country: 'Alemania', countryCode: 'DE', code: 'STR', lat: 48.7758, lng: 9.1829 },
     { name: 'Praga', aliases: ['Prague', 'Praha'], region: 'Bohemia', country: 'República Checa', countryCode: 'CZ', code: 'PRG', lat: 50.0755, lng: 14.4378 },
     { name: 'Viena', aliases: ['Vienna', 'Wien'], region: 'Viena', country: 'Austria', countryCode: 'AT', code: 'VIE', lat: 48.2082, lng: 16.3738 },
     { name: 'Salzburgo', aliases: ['Salzburg'], region: 'Salzburgo', country: 'Austria', countryCode: 'AT', code: 'SZG', lat: 47.8095, lng: 13.0550 },
@@ -291,7 +298,7 @@
 
     const normRaw = normalizeText(rawName);
     const normNoApos = normRaw.replace(/['’]/g, '');
-    const metroMatch = METRO_ALIASES[normRaw] || METRO_ALIASES[normNoApos] || null;
+    const metroCandidate = METRO_ALIASES[normRaw] || METRO_ALIASES[normNoApos] || null;
 
     let placeName = rawName;
     let region = input.region ? String(input.region).trim() : '';
@@ -299,6 +306,34 @@
     let countryCode = input.countryCode ? String(input.countryCode).trim().toUpperCase() : '';
     let code = input.code ? String(input.code).trim().toUpperCase() : '';
     let flag = input.flag ? String(input.flag).trim() : '';
+
+    const inputLat = Number(input.lat);
+    const inputLng = Number(input.lng);
+    const hasCoords =
+      Number.isFinite(inputLat) &&
+      Number.isFinite(inputLng) &&
+      !(Math.abs(inputLat) < 1e-6 && Math.abs(inputLng) < 1e-6);
+
+    let metroMatch = null;
+    if (metroCandidate) {
+      if (
+        !countryCode ||
+        countryCode === metroCandidate.countryCode ||
+        (countryCode === 'VA' && metroCandidate.placeName === 'Roma')
+      ) {
+        metroMatch = metroCandidate;
+      } else if (hasCoords) {
+        const metroCityCenter = CITIES.find(
+          (c) =>
+            !c.isAirport &&
+            c.countryCode === metroCandidate.countryCode &&
+            normalizeText(c.name) === normalizeText(metroCandidate.placeName)
+        );
+        if (metroCityCenter && distanceKm({ lat: inputLat, lng: inputLng }, metroCityCenter) <= DEFAULT_NEAREST_MAX_KM) {
+          metroMatch = metroCandidate;
+        }
+      }
+    }
 
     if (metroMatch) {
       placeName = metroMatch.placeName;
@@ -311,7 +346,11 @@
       code = metroMatch.code;
       flag = metroMatch.flag;
     } else {
-      const known = findCityByName(rawName);
+      const knownRaw = findCityByName(rawName);
+      const known =
+        knownRaw && (!countryCode || !knownRaw.countryCode || knownRaw.countryCode === countryCode)
+          ? knownRaw
+          : null;
       if (known) {
         if (known.isAirport && known.metroCity) {
           const metroCityObj = findCityByName(known.metroCity);
@@ -339,8 +378,8 @@
       subPlace = '';
     }
 
-    if (!flag && countryCode) {
-      flag = countryCodeToFlag(countryCode);
+    if (countryCode) {
+      flag = countryCodeToFlag(countryCode) || flag;
     }
     if (!code && placeName) {
       code = normalizeText(placeName).replace(/[^a-z]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X');
@@ -744,17 +783,67 @@
     return nomResult || bdcResult || buildFallbackResult(nLat, nLng);
   }
 
+  const PRIORITY_COUNTRY_CODES = new Set([
+    'CL',
+    'AD', 'AL', 'AT', 'BA', 'BE', 'BG', 'BY', 'CH', 'CY', 'CZ',
+    'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GB', 'GR', 'HR', 'HU',
+    'IE', 'IS', 'IT', 'LI', 'LT', 'LU', 'LV', 'MC', 'MD', 'ME',
+    'MK', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'RS', 'SE', 'SI',
+    'SK', 'SM', 'TR', 'UA', 'VA', 'XK'
+  ]);
+
+  function queryMentionsSubPlace(cleanQuery, rawSub, rawName) {
+    const qNorm = normalizeText(cleanQuery);
+    const subNorm = normalizeText(rawSub);
+    const nameNorm = normalizeText(rawName);
+    if (!qNorm || !subNorm) return false;
+    if (subNorm === nameNorm) return false;
+    if (qNorm === nameNorm) return false;
+    if (subNorm.includes(qNorm) || qNorm.includes(subNorm)) return true;
+    const qWords = qNorm.split(' ').filter((w) => w.length >= 3);
+    const subWords = subNorm.split(' ').filter((w) => w.length >= 3);
+    return qWords.some((qw) => subWords.some((sw) => sw === qw || sw.startsWith(qw) || qw.startsWith(sw)));
+  }
+
+  function scoreOnlineCandidate(item, addr, normalized) {
+    let score = 0;
+    const cc = String((normalized && normalized.countryCode) || '').toUpperCase();
+    if (PRIORITY_COUNTRY_CODES.has(cc)) {
+      score += 1000;
+    }
+
+    const placeType = String((item && (item.addresstype || item.type)) || '').toLowerCase();
+    if (placeType === 'city' || placeType === 'town' || placeType === 'municipality' || placeType === 'administrative') {
+      score += 100;
+    } else if (placeType === 'village' || placeType === 'hamlet') {
+      score += 40;
+    } else if (placeType === 'suburb' || placeType === 'neighbourhood' || placeType === 'quarter') {
+      score += 10;
+    } else if (addr && (addr.city || addr.town || addr.municipality)) {
+      score += 100;
+    } else if (addr && (addr.village || addr.hamlet)) {
+      score += 40;
+    }
+
+    const imp = item && item.importance !== undefined ? Number(item.importance) : NaN;
+    if (Number.isFinite(imp)) {
+      score += imp * 100;
+    }
+    return score;
+  }
+
   async function searchCitiesOnline(query, limit = 6, fetchFn) {
     const cleanQuery = query == null ? '' : String(query).trim();
     if (!cleanQuery) return [];
 
     const maxResults = limit === undefined ? 6 : Math.max(1, Number(limit) || 6);
+    const fetchLimit = Math.min(20, Math.max(maxResults * 2, 12));
     const fetcher = fetchFn || (typeof fetch === 'function' ? fetch : null);
     if (!fetcher) return [];
 
     const url =
       `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=es` +
-      `&limit=${encodeURIComponent(maxResults)}&q=${encodeURIComponent(cleanQuery)}`;
+      `&limit=${encodeURIComponent(fetchLimit)}&q=${encodeURIComponent(cleanQuery)}`;
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
@@ -772,8 +861,7 @@
       const data = await response.json();
       if (!Array.isArray(data)) return [];
 
-      const seen = new Set();
-      const results = [];
+      const candidates = [];
 
       for (let i = 0; i < data.length; i++) {
         const item = data[i];
@@ -795,13 +883,14 @@
           (item.display_name ? String(item.display_name).split(',')[0].trim() : '');
         if (!rawName) continue;
 
-        const rawSub =
+        const extractedSub =
           addr.suburb ||
           addr.neighbourhood ||
           addr.quarter ||
           addr.tourism ||
           addr.amenity ||
           '';
+        const rawSub = queryMentionsSubPlace(cleanQuery, extractedSub, rawName) ? extractedSub : '';
 
         const region = addr.state || addr.region || addr.province || '';
         const country = addr.country || '';
@@ -817,26 +906,45 @@
           lng
         });
 
-        const dedupKey = `${normalizeText(normalized.placeName)}::${normalized.countryCode}`;
+        const finalSub = queryMentionsSubPlace(cleanQuery, normalized.subPlace, normalized.placeName)
+          ? normalized.subPlace
+          : '';
+
+        candidates.push({
+          _score: scoreOnlineCandidate(item, addr, normalized),
+          _idx: i,
+          result: {
+            name: normalized.placeName,
+            placeName: normalized.placeName,
+            subPlace: finalSub,
+            region: normalized.region,
+            country: normalized.country,
+            countryCode: normalized.countryCode,
+            code: normalized.code,
+            flag: normalized.flag,
+            lat,
+            lng,
+            displayName:
+              item.display_name ||
+              [normalized.placeName, normalized.region, normalized.country].filter(Boolean).join(', '),
+            source: 'online'
+          }
+        });
+      }
+
+      candidates.sort((a, b) => {
+        if (b._score !== a._score) return b._score - a._score;
+        return a._idx - b._idx;
+      });
+
+      const seen = new Set();
+      const results = [];
+      for (let i = 0; i < candidates.length && results.length < maxResults; i++) {
+        const entry = candidates[i].result;
+        const dedupKey = `${normalizeText(entry.placeName)}::${entry.countryCode}`;
         if (seen.has(dedupKey)) continue;
         seen.add(dedupKey);
-
-        results.push({
-          name: normalized.placeName,
-          placeName: normalized.placeName,
-          subPlace: normalized.subPlace,
-          region: normalized.region,
-          country: normalized.country,
-          countryCode: normalized.countryCode,
-          code: normalized.code,
-          flag: normalized.flag,
-          lat,
-          lng,
-          displayName:
-            item.display_name ||
-            [normalized.placeName, normalized.region, normalized.country].filter(Boolean).join(', '),
-          source: 'online'
-        });
+        results.push(entry);
       }
 
       return results;
