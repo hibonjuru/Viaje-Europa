@@ -3944,6 +3944,32 @@
       state.cameraClockOffsets = localData.cameraClockOffsets || {};
       state.photos = localData.photos || [];
       state.notes = localData.notes || [];
+      if (!isReadOnly() && global.ViajeExif && typeof global.ViajeExif.shouldApplyCameraClockOffset === 'function') {
+        let autoHealedCount = 0;
+        for (const p of state.photos) {
+          if (!p || p.deletedAt || Number(p.timeShiftMs) === 0 || !p.rawTakenAt) continue;
+          const stillNeedsOffset = global.ViajeExif.shouldApplyCameraClockOffset(
+            p.rawTakenAt,
+            p.timeShiftMs,
+            p.dateSource || 'exif'
+          );
+          if (!stillNeedsOffset) {
+            p.takenAt = p.rawTakenAt;
+            p.timeShiftMs = 0;
+            p.suspiciousFutureClock = global.ViajeEngine.isSuspiciousFutureDate(p.takenAt);
+            p.updatedAt = new Date().toISOString();
+            try {
+              await global.ViajeStorage.updatePhoto(p);
+              autoHealedCount += 1;
+            } catch (_) {
+              // Ignorar si IndexedDB no permite escribir en este momento
+            }
+          }
+        }
+        if (autoHealedCount > 0) {
+          state._autoHealedClockCount = autoHealedCount;
+        }
+      }
       await hydrateAllPhotoUrlsFromStorage();
     }
 
@@ -4541,6 +4567,11 @@
 
     if (state.journey && state.journey.stops.length > 0) {
       state.globe.focusRegion('atlantic');
+    }
+
+    if (state._autoHealedClockCount > 0) {
+      showToast(`Se repararon ${state._autoHealedClockCount} foto(s) con fecha real (sin tocar las antiguas)`);
+      state._autoHealedClockCount = 0;
     }
   }
 
