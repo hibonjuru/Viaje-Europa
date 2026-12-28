@@ -19,23 +19,23 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=6" defer></script>
-  <script src="js/geo-data.js?v=6" defer></script>
-  <script src="js/raw-extractor.js?v=6" defer></script>
-  <script src="js/journey-engine.js?v=6" defer></script>
-  <script src="js/exif-processor.js?v=6" defer></script>
-  <script src="js/location-detector.js?v=6" defer></script>
-  <script src="js/storage.js?v=6" defer></script>
-  <script src="js/cloud.js?v=6" defer></script>
-  <script src="js/globe-view.js?v=6" defer></script>
-  <script src="js/app.js?v=6" defer></script>
+  <script src="cloud-config.js?v=7" defer></script>
+  <script src="js/geo-data.js?v=7" defer></script>
+  <script src="js/raw-extractor.js?v=7" defer></script>
+  <script src="js/journey-engine.js?v=7" defer></script>
+  <script src="js/exif-processor.js?v=7" defer></script>
+  <script src="js/location-detector.js?v=7" defer></script>
+  <script src="js/storage.js?v=7" defer></script>
+  <script src="js/cloud.js?v=7" defer></script>
+  <script src="js/globe-view.js?v=7" defer></script>
+  <script src="js/app.js?v=7" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -171,23 +171,29 @@
     <!-- Left Floating Route Rail / Mobile Bottom Sheet -->
     <aside id="route-rail" class="route-rail glass">
       <div class="sheet-handle"></div>
-      <div class="panel-head">
-        <div style="min-width:0;">
-          <span class="eyebrow">Bitácora de Ruta</span>
-          <span id="rail-span-label" class="eyebrow" style="color:var(--accent);margin-left:6px;"></span>
+      <div class="panel-head rail-panel-head">
+        <div class="rail-head-top">
+          <div style="min-width:0;">
+            <span class="eyebrow">Bitácora de Ruta</span>
+            <span id="rail-span-label" class="eyebrow" style="color:var(--accent);margin-left:6px;"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button id="btn-open-review-from-rail" class="btn btn-sm btn-warning-soft" type="button" hidden>
+              <span>Pendientes</span>
+              <span id="rail-pending-count" class="badge-pill">0</span>
+            </button>
+            <button id="btn-open-checkpoint" class="btn btn-sm" type="button" title="Añadir parada o nota manual">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Parada</span>
+            </button>
+            <button class="btn btn-icon sheet-close-btn" type="button" data-close-sheets aria-label="Cerrar ruta">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-          <button id="btn-open-review-from-rail" class="btn btn-sm btn-warning-soft" type="button" hidden>
-            <span>Pendientes</span>
-            <span id="rail-pending-count" class="badge-pill">0</span>
-          </button>
-          <button id="btn-open-checkpoint" class="btn btn-sm" type="button" title="Añadir parada o nota manual">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-            <span>Parada</span>
-          </button>
-          <button class="btn btn-icon sheet-close-btn" type="button" data-close-sheets aria-label="Cerrar ruta">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
+        <div id="rail-view-switch" class="segmented-switch" role="tablist" aria-label="Vista del itinerario">
+          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-rail-view="chrono">Cronológica</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-rail-view="country">Por País</button>
         </div>
       </div>
       <div id="rail-list" class="rail-scroll"></div>
@@ -382,7 +388,7 @@
         <div class="u-pane" data-upane="ranges">
           <p class="muted-text" style="margin:0;">Define en qué fechas y horas estuviste en cada ciudad. Las fotos viejas o RAW sin GPS que caigan dentro de un rango se ubicarán solas automáticamente.</p>
 
-          <div class="callout-card range-form-card">
+          <div id="range-form-card" class="callout-card range-form-card">
             <div class="field-grid-2">
               <div class="field-group">
                 <label class="field-label" for="range-city-search">Ciudad o pueblo</label>
@@ -392,6 +398,16 @@
               <div class="field-group">
                 <label class="field-label" for="range-subplace">Sub-lugar (opcional)</label>
                 <input id="range-subplace" class="input-clean" type="text" placeholder="Opcional: Ciudad del Vaticano, El Born..." />
+              </div>
+            </div>
+
+            <div class="field-group" style="margin-top:10px;">
+              <label class="field-label" for="range-parent-select">Agrupar dentro de otra parada (opcional)</label>
+              <select id="range-parent-select" class="input-clean">
+                <option value="">Ninguna (parada independiente)</option>
+              </select>
+              <div id="range-parent-suggestion" class="range-parent-suggestion" hidden>
+                <button id="btn-accept-parent-suggestion" class="range-suggestion-pill" type="button"></button>
               </div>
             </div>
 
@@ -407,6 +423,7 @@
             </div>
 
             <div class="modal-actions-end" style="margin-top:10px;">
+              <button id="btn-cancel-range-edit" class="btn btn-sm" type="button" hidden>Cancelar edición</button>
               <button id="btn-add-range" class="btn btn-primary btn-sm" type="button">Agregar rango</button>
             </div>
           </div>
