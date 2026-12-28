@@ -778,7 +778,7 @@ test('location-detector: Level 3 visual cosine similarity (>= 0.82) & mocked Gem
     {
       id: 'p-sim',
       fileName: 'IMG_001.jpg',
-      takenAt: '2026-12-20T12:00:00',
+      takenAt: '2026-12-10T18:00:00',
       visualSignature: sig
     },
     {
@@ -958,6 +958,521 @@ test('storage: in-memory fallback round-trip, readOnly sanitization & backup imp
   assert.ok(restoredBlobs && restoredBlobs.thumbBlob && restoredBlobs.fullBlob);
   const restoredThumbDataUrl = await ViajeStorage.blobToDataUrl(restoredBlobs.thumbBlob);
   assert.strictEqual(restoredThumbDataUrl, roBundle.photoBlobs['photo-1'].thumbDataUrl);
+});
+
+// ============================================================================
+// 6. Wave 1A & 1B Capabilities
+// ============================================================================
+
+test('geo-data & journey-engine: metropolitan normalization + subPlace & Vatican/Rome stop merging', () => {
+  const pudahuel = ViajeGeo.normalizePlaceResult({ placeName: 'Pudahuel', country: 'Chile' });
+  assert.strictEqual(pudahuel.placeName, 'Santiago');
+  assert.strictEqual(pudahuel.subPlace, 'Pudahuel');
+  assert.strictEqual(pudahuel.code, 'SCL');
+  assert.strictEqual(pudahuel.flag, '🇨🇱');
+
+  const fiumicino = ViajeGeo.normalizePlaceResult({ placeName: 'Fiumicino', country: 'Italia' });
+  assert.strictEqual(fiumicino.placeName, 'Roma');
+  assert.strictEqual(fiumicino.subPlace, 'Fiumicino');
+  assert.strictEqual(fiumicino.code, 'ROM');
+
+  const vaticano = ViajeGeo.normalizePlaceResult({
+    placeName: 'Ciudad del Vaticano',
+    country: 'Ciudad del Vaticano'
+  });
+  assert.strictEqual(vaticano.placeName, 'Roma');
+  assert.strictEqual(vaticano.subPlace, 'Ciudad del Vaticano');
+  assert.strictEqual(vaticano.code, 'ROM');
+  assert.strictEqual(vaticano.flag, '🇮🇹');
+
+  const journey = ViajeEngine.buildJourney({
+    photos: [
+      {
+        id: 'vat-1',
+        takenAt: '2026-12-23T10:30:00',
+        lat: 41.9029,
+        lng: 12.4534,
+        placeName: 'Ciudad del Vaticano',
+        country: 'Ciudad del Vaticano'
+      },
+      {
+        id: 'col-1',
+        takenAt: '2026-12-23T16:50:00',
+        lat: 41.8902,
+        lng: 12.4922,
+        placeName: 'Roma',
+        country: 'Italia'
+      }
+    ]
+  });
+
+  assert.strictEqual(journey.stops.length, 1);
+  assert.strictEqual(journey.stops[0].title, 'Roma');
+  assert.strictEqual(journey.stops[0].placeName, 'Roma');
+  assert.ok(journey.stops[0].subPlaces.includes('Ciudad del Vaticano'));
+});
+
+test('journey-engine & location-detector: itinerary date/time ranges (Level 2A, overlap specificity, clock calibration & deriveRangesFromStops)', async () => {
+  const bcnRanges = [
+    {
+      id: 'range-bcn',
+      placeName: 'Barcelona',
+      country: 'España',
+      countryCode: 'ES',
+      lat: 41.3874,
+      lng: 2.1686,
+      startAt: '2026-12-11T08:00:00',
+      endAt: '2026-12-13T22:00:00'
+    }
+  ];
+
+  const rawRes = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'raw-bcn-no-gps',
+      fileName: 'DSC04812.ARW',
+      takenAt: '2026-12-11T17:10:00'
+    },
+    { itineraryRanges: bcnRanges }
+  );
+  assert.strictEqual(rawRes.resolved, true);
+  assert.strictEqual(rawRes.needsConfirmation, false);
+  assert.strictEqual(rawRes.level, 2);
+  assert.strictEqual(rawRes.candidate.locationSource, 'itinerary_range');
+  assert.strictEqual(rawRes.candidate.confidence, 0.96);
+  assert.strictEqual(rawRes.candidate.city, 'Barcelona');
+
+  // Overlapping ranges: 5-day Roma vs 3-hour Ciudad del Vaticano -> picks most specific (3-hour)
+  const overlapRanges = [
+    {
+      id: 'range-roma-5d',
+      placeName: 'Roma',
+      country: 'Italia',
+      lat: 41.9028,
+      lng: 12.4964,
+      startAt: '2026-12-20T00:00:00',
+      endAt: '2026-12-25T23:59:59'
+    },
+    {
+      id: 'range-vaticano-3h',
+      placeName: 'Ciudad del Vaticano',
+      country: 'Ciudad del Vaticano',
+      lat: 41.9029,
+      lng: 12.4534,
+      startAt: '2026-12-22T09:00:00',
+      endAt: '2026-12-22T12:00:00'
+    }
+  ];
+  const specificMatch = ViajeEngine.matchItineraryRange('2026-12-22T10:30:00', overlapRanges);
+  assert.ok(specificMatch);
+  assert.strictEqual(specificMatch.rangeId, 'range-vaticano-3h');
+  assert.strictEqual(specificMatch.placeName, 'Roma');
+  assert.strictEqual(specificMatch.subPlace, 'Ciudad del Vaticano');
+  assert.strictEqual(specificMatch.confidence, 0.96);
+
+  // Calibrated camera clock (-60 days: 2027-02-26 20:01 -> 2026-12-28 20:01) auto-resolves inside 2026-12-28 range
+  const deltaMs = ViajeEngine.computeClockDeltaMs('2027-02-26T20:01:00', '2026-12-28T20:01:00');
+  assert.strictEqual(deltaMs, -60 * 86400 * 1000);
+  const rawFuture = {
+    id: 'raw-clock-skew',
+    fileName: 'DSCF9001.RAF',
+    camera: 'FUJIFILM X-T5',
+    takenAt: '2027-02-26T20:01:00',
+    rawTakenAt: '2027-02-26T20:01:00'
+  };
+  const calibrated = ViajeEngine.applyClockOffsetToPhotos([rawFuture], 'FUJIFILM X-T5', deltaMs).photos[0];
+  assert.strictEqual(calibrated.takenAt, '2026-12-28T20:01:00');
+
+  const dec28Ranges = [
+    {
+      id: 'range-scl-dec28',
+      placeName: 'Santiago',
+      country: 'Chile',
+      lat: -33.4489,
+      lng: -70.6693,
+      startAt: '2026-12-28T00:00:00',
+      endAt: '2026-12-28T23:59:59'
+    }
+  ];
+  const calRes = await ViajeDetector.detectLocationCascade(calibrated, { itineraryRanges: dec28Ranges });
+  assert.strictEqual(calRes.resolved, true);
+  assert.strictEqual(calRes.level, 2);
+  assert.strictEqual(calRes.candidate.locationSource, 'itinerary_range');
+  assert.strictEqual(calRes.candidate.city, 'Santiago');
+
+  // deriveRangesFromStops produces non-overlapping chronological ranges
+  const derived = ViajeEngine.deriveRangesFromStops(
+    [
+      {
+        key: 'madrid-1',
+        placeName: 'Madrid',
+        country: 'España',
+        lat: 40.4168,
+        lng: -3.7038,
+        startAt: '2026-12-13T18:00:00',
+        endAt: '2026-12-15T12:00:00'
+      },
+      {
+        key: 'barcelona-1',
+        placeName: 'Barcelona',
+        country: 'España',
+        lat: 41.3874,
+        lng: 2.1686,
+        startAt: '2026-12-11T10:00:00',
+        endAt: '2026-12-13T17:30:00'
+      }
+    ],
+    2
+  );
+  assert.strictEqual(derived.length, 2);
+  assert.strictEqual(derived[0].placeName, 'Barcelona');
+  assert.strictEqual(derived[1].placeName, 'Madrid');
+  assert.ok(derived[0].endMs <= derived[1].startMs);
+});
+
+test('geo-data & exif-processor: resilient reverseGeocodeOnline fallback & non-poisoned geocode_cache', async () => {
+  // 1. Nominatim 429 -> BigDataCloud 200 (Siena, Italia)
+  const sienaFetch = async (url) => {
+    if (url.includes('nominatim.openstreetmap.org')) {
+      return { ok: false, status: 429, json: async () => ({}) };
+    }
+    if (url.includes('api.bigdatacloud.net')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          city: 'Siena',
+          locality: 'Centro Storico',
+          principalSubdivision: 'Toscana',
+          countryName: 'Italia',
+          countryCode: 'IT'
+        })
+      };
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const bdcRes = await ViajeGeo.reverseGeocodeOnline(43.3188, 11.3308, sienaFetch, { skipThrottle: true });
+  assert.ok(bdcRes);
+  assert.strictEqual(bdcRes.source, 'bigdatacloud');
+  assert.strictEqual(bdcRes.placeName, 'Siena');
+  assert.strictEqual(bdcRes.country, 'Italia');
+  assert.strictEqual(bdcRes.cacheable, true);
+
+  // 2. Both Nominatim & BigDataCloud fail -> batchReverseGeocode uses local fallback and NEVER writes to geocode_cache
+  await ViajeStorage.clearAll();
+  let setGeocodeCalled = 0;
+  const storageSpy = {
+    getGeocode: (k) => ViajeStorage.getGeocode(k),
+    setGeocode: async (k, v) => {
+      setGeocodeCalled += 1;
+      return ViajeStorage.setGeocode(k, v);
+    }
+  };
+  const failingFetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+
+  const photos = [
+    {
+      id: 'p-fallback-only',
+      lat: 41.3874,
+      lng: 2.1686
+    }
+  ];
+  const batchRes = await ViajeExif.batchReverseGeocode(photos, storageSpy, {
+    fetchFn: failingFetch,
+    throttleMs: 0
+  });
+
+  assert.strictEqual(batchRes.cellsProcessed, 1);
+  assert.strictEqual(batchRes.fallbackCount, 1);
+  assert.strictEqual(photos[0].geocodeSource, 'local-fallback');
+  assert.strictEqual(photos[0].geocodeResolved, false);
+  assert.strictEqual(photos[0].placeName, 'Barcelona');
+  assert.strictEqual(setGeocodeCalled, 0);
+
+  const cellKey = ViajeGeo.gridCellKey(41.3874, 2.1686, 2);
+  const cachedAfterFailure = await ViajeStorage.getGeocode(cellKey);
+  assert.strictEqual(cachedAfterFailure, null);
+});
+
+test('geo-data: searchCitiesOnline normalizes worldwide Nominatim results (Siena, Colmar, Olmué)', async () => {
+  const mockSearchFetch = async (url) => {
+    assert.ok(url.includes('nominatim.openstreetmap.org/search'));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        {
+          lat: '43.3188',
+          lon: '11.3308',
+          display_name: 'Siena, Toscana, Italia',
+          address: { city: 'Siena', state: 'Toscana', country: 'Italia', country_code: 'it' }
+        },
+        {
+          lat: '48.0794',
+          lon: '7.3585',
+          display_name: 'Colmar, Grand Est, Francia',
+          address: { town: 'Colmar', state: 'Grand Est', country: 'Francia', country_code: 'fr' }
+        },
+        {
+          lat: '-32.9949',
+          lon: '-71.1869',
+          display_name: 'Olmué, Valparaíso, Chile',
+          address: { town: 'Olmué', state: 'Valparaíso', country: 'Chile', country_code: 'cl' }
+        }
+      ]
+    };
+  };
+
+  const results = await ViajeGeo.searchCitiesOnline('Siena Colmar Olmué', 6, mockSearchFetch);
+  assert.strictEqual(results.length, 3);
+
+  const expected = [
+    { name: 'Siena', country: 'Italia', flag: '🇮🇹' },
+    { name: 'Colmar', country: 'Francia', flag: '🇫🇷' },
+    { name: 'Olmué', country: 'Chile', flag: '🇨🇱' }
+  ];
+  for (let i = 0; i < expected.length; i++) {
+    const r = results[i];
+    assert.strictEqual(r.placeName, expected[i].name);
+    assert.strictEqual(r.country, expected[i].country);
+    assert.strictEqual(r.flag, expected[i].flag);
+    assert.strictEqual(r.source, 'online');
+    assert.ok(Number.isFinite(r.lat) && Number.isFinite(r.lng));
+  }
+});
+
+test('exif-processor & location-detector: EXIF wall-clock timezone consistency across iPhone + DSLR RAW', async () => {
+  const iphoneTakenAt = ViajeExif.normalizeExifDate('2026:12:11 15:20:00');
+  const dslrTakenAt = ViajeExif.normalizeExifDate('2026:12:11 15:25:00');
+
+  assert.strictEqual(iphoneTakenAt, '2026-12-11T15:20:00');
+  assert.strictEqual(dslrTakenAt, '2026-12-11T15:25:00');
+  assert.ok(!iphoneTakenAt.endsWith('Z'));
+
+  const res = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'dslr-raw',
+      fileName: 'DSCF1002.RAF',
+      takenAt: dslrTakenAt
+    },
+    {
+      locatedPhotos: [
+        {
+          id: 'iphone-gps',
+          camera: 'Apple iPhone 16 Pro',
+          takenAt: iphoneTakenAt,
+          lat: 41.3874,
+          lng: 2.1686,
+          placeName: 'Barcelona',
+          country: 'España',
+          countryCode: 'ES'
+        }
+      ]
+    }
+  );
+
+  assert.strictEqual(res.resolved, true);
+  assert.strictEqual(res.level, 2);
+  assert.strictEqual(res.candidate.locationSource, 'temporal');
+  assert.strictEqual(res.candidate.city, 'Barcelona');
+  assert.ok(res.candidate.deltaMinutes <= 5);
+});
+
+test('journey-engine & location-detector: anti null-island (0,0) & Gemini Vision coords/confidence guard', async () => {
+  assert.strictEqual(ViajeEngine.hasValidCoords(0, 0), false);
+  assert.strictEqual(ViajeEngine.hasValidCoords(null, null), false);
+  assert.strictEqual(ViajeEngine.hasValidCoords(-35.42, -71.65), true);
+
+  // Gemini returns city 'Siena' with lat/lng null -> resolves real coords via mocked searchCitiesOnline
+  const sienaVisionFetch = async (url) => {
+    if (url.includes('generativelanguage.googleapis.com')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      city: 'Siena',
+                      country: 'Italia',
+                      landmark: 'Piazza del Campo',
+                      lat: null,
+                      lng: null,
+                      confidence: 0.85,
+                      visualClues: 'Torre del Mangia y plaza en forma de abanico.'
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      };
+    }
+    if (url.includes('nominatim.openstreetmap.org/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            lat: '43.3188',
+            lon: '11.3308',
+            display_name: 'Siena, Toscana, Italia',
+            address: { city: 'Siena', state: 'Toscana', country: 'Italia', country_code: 'it' }
+          }
+        ]
+      };
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const sienaRes = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-siena-ai',
+      fileName: 'DSC09001.ARW',
+      takenAt: '2026-12-21T11:00:00'
+    },
+    {
+      enableVisionAI: true,
+      geminiApiKey: 'test-key',
+      aiThumbBase64: 'dGVzdA==',
+      fetchFn: sienaVisionFetch
+    }
+  );
+  assert.strictEqual(sienaRes.level, 3);
+  assert.strictEqual(sienaRes.candidate.locationSource, 'vision_ai');
+  assert.strictEqual(sienaRes.candidate.city, 'Siena');
+  assert.strictEqual(ViajeEngine.hasValidCoords(sienaRes.candidate.lat, sienaRes.candidate.lng), true);
+  assert.ok(Math.abs(sienaRes.candidate.lat - 43.3188) < 0.01);
+  assert.ok(Math.abs(sienaRes.candidate.lng - 11.3308) < 0.01);
+
+  // Low-confidence Gemini (0.35) does NOT overwrite 0.86 filename suggestion
+  const lowConfGeminiFetch = async (url) => {
+    assert.ok(url.includes('generativelanguage.googleapis.com'));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    city: 'Madrid',
+                    country: 'España',
+                    landmark: null,
+                    lat: 40.4168,
+                    lng: -3.7038,
+                    confidence: 0.35,
+                    visualClues: 'Calle genérica poco nítida.'
+                  })
+                }
+              ]
+            }
+          }
+        ]
+      })
+    };
+  };
+
+  const guardRes = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-filename-guard',
+      fileName: 'DSC0500_Barcelona_2026-12-11.ARW',
+      takenAt: '2026-12-11T15:00:00'
+    },
+    {
+      enableVisionAI: true,
+      geminiApiKey: 'test-key',
+      aiThumbBase64: 'dGVzdA==',
+      fetchFn: lowConfGeminiFetch
+    }
+  );
+  assert.strictEqual(guardRes.resolved, false);
+  assert.strictEqual(guardRes.needsConfirmation, true);
+  assert.strictEqual(guardRes.level, 1);
+  assert.strictEqual(guardRes.candidate.locationSource, 'filename');
+  assert.strictEqual(guardRes.candidate.confidence, 0.86);
+  assert.strictEqual(guardRes.candidate.city, 'Barcelona');
+});
+
+test('location-detector & raw-extractor: OCR word-boundary hardening & CamelCase filenames', () => {
+  assert.strictEqual(ViajeDetector.scanOcrTextForLocation('aroma de cafe'), null);
+  assert.strictEqual(ViajeDetector.scanOcrTextForLocation('nice weather today'), null);
+
+  const ocrHit = ViajeDetector.scanOcrTextForLocation('Entrada Sagrada Familia');
+  assert.ok(ocrHit);
+  assert.strictEqual(ocrHit.city, 'Barcelona');
+  assert.strictEqual(ocrHit.placeName, 'Barcelona');
+
+  const camelHint = ViajeRaw.parseFilenameHints('SagradaFamilia_01.ARW');
+  assert.strictEqual(camelHint.placeName, 'Barcelona');
+  assert.strictEqual(camelHint.cityHint, 'Barcelona');
+  assert.strictEqual(camelHint.city.code, 'BCN');
+});
+
+test('location-detector: Level 3A visual similarity 48h window rejects 10-day gap & accepts 6h gap', async () => {
+  const w = 48;
+  const h = 48;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = y < 24 ? 30 : 220;
+      rgba[idx + 1] = y < 24 ? 120 : 150;
+      rgba[idx + 2] = y < 24 ? 210 : 70;
+      rgba[idx + 3] = 255;
+    }
+  }
+  const sig = ViajeExif.computeVisualSignature({ data: rgba, width: w, height: h });
+
+  const refPhotos = [
+    {
+      id: 'ref-paris-win',
+      takenAt: '2026-12-10T12:00:00',
+      lat: 48.8566,
+      lng: 2.3522,
+      city: 'París',
+      country: 'Francia',
+      visualSignature: sig
+    }
+  ];
+
+  // 10 days apart -> rejected (falls through to Level 4 ask_user)
+  const tenDaysRes = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-10d',
+      fileName: 'IMG_10D.jpg',
+      takenAt: '2026-12-20T12:00:00',
+      visualSignature: sig
+    },
+    { locatedPhotos: refPhotos }
+  );
+  assert.strictEqual(tenDaysRes.level, 4);
+  assert.strictEqual(tenDaysRes.status, 'ask_user');
+  assert.strictEqual(tenDaysRes.candidate, null);
+
+  // 6 hours apart with >= 0.89 similarity -> suggested at Level 3
+  const sixHoursRes = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-6h',
+      fileName: 'IMG_6H.jpg',
+      takenAt: '2026-12-10T18:00:00',
+      visualSignature: sig
+    },
+    { locatedPhotos: refPhotos }
+  );
+  assert.strictEqual(sixHoursRes.resolved, false);
+  assert.strictEqual(sixHoursRes.needsConfirmation, true);
+  assert.strictEqual(sixHoursRes.level, 3);
+  assert.strictEqual(sixHoursRes.status, 'suggested');
+  assert.strictEqual(sixHoursRes.candidate.locationSource, 'visual_similarity');
+  assert.ok(sixHoursRes.candidate.similarity >= 0.89);
+  assert.strictEqual(sixHoursRes.candidate.city, 'París');
 });
 
 // ============================================================================
