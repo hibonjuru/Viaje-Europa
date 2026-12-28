@@ -519,6 +519,138 @@ test('raw-extractor: extractEmbeddedJpeg on synthetic RAF, CR3 (PRVW box), and T
   assert.strictEqual(extractedArw[16], 0x55);
 });
 
+function buildSyntheticJpegWithSof(approxBytes, sofMarker, precision, width, height, components, fillByte) {
+  const sofPayloadLen = 8 + components * 3; // 2 (len) + 1 (prec) + 2 (H) + 2 (W) + 1 (comp) + comp*3
+  const headerOverhead = 2 + 8 + (2 + sofPayloadLen) + 6 + 2; // SOI + APP0 + SOF + SOS + EOI
+  const payloadLen = Math.max(32, approxBytes - headerOverhead);
+  const out = new Uint8Array(headerOverhead + payloadLen);
+  let p = 0;
+
+  // SOI
+  out[p++] = 0xff;
+  out[p++] = 0xd8;
+  // APP0
+  out[p++] = 0xff;
+  out[p++] = 0xe0;
+  writeU16BE(out, p, 6);
+  p += 2;
+  writeAscii(out, p, 'JFIF');
+  p += 4;
+  // SOF marker (0xC0 = SOF0 Baseline, 0xC2 = SOF2 Progressive, 0xC3 = SOF3 Lossless Bayer)
+  out[p++] = 0xff;
+  out[p++] = sofMarker & 0xff;
+  writeU16BE(out, p, sofPayloadLen);
+  p += 2;
+  out[p++] = precision & 0xff;
+  writeU16BE(out, p, height);
+  p += 2;
+  writeU16BE(out, p, width);
+  p += 2;
+  out[p++] = components & 0xff;
+  for (let c = 0; c < components; c++) {
+    out[p++] = c + 1;
+    out[p++] = 0x11;
+    out[p++] = 0;
+  }
+  // SOS
+  out[p++] = 0xff;
+  out[p++] = 0xda;
+  writeU16BE(out, p, 4);
+  p += 2;
+  out[p++] = 0x00;
+  out[p++] = 0x00;
+
+  const byteVal = fillByte === undefined ? 0x2a : fillByte & 0x7f;
+  for (let i = 0; i < payloadLen; i++) {
+    out[p++] = byteVal;
+  }
+  // EOI
+  out[p++] = 0xff;
+  out[p++] = 0xd9;
+  return out;
+}
+
+test('raw-extractor: Canon .CR2 strictly skips huge SOF3 Bayer RAW strip and extracts SOF0 RGB preview', () => {
+  const sof0Preview = buildSyntheticJpegWithSof(4096, 0xc0, 8, 1600, 1200, 3, 0x51);
+  const sof0Thumb = buildSyntheticJpegWithSof(1536, 0xc0, 8, 160, 120, 3, 0x22);
+  const sof3BayerStrip = buildSyntheticJpegWithSof(20480, 0xc3, 14, 5472, 3648, 4, 0x66);
+  const sof0TwelveBit = buildSyntheticJpegWithSof(4096, 0xc0, 12, 800, 600, 3, 0x33);
+
+  const previewInfo = ViajeRaw.inspectJpegCandidate(sof0Preview);
+  assert.strictEqual(previewInfo.valid, true);
+  assert.strictEqual(previewInfo.sofMarker, 0xc0);
+  assert.strictEqual(previewInfo.width, 1600);
+  assert.strictEqual(previewInfo.height, 1200);
+
+  const bayerInfo = ViajeRaw.inspectJpegCandidate(sof3BayerStrip);
+  assert.strictEqual(bayerInfo.valid, false);
+  assert.strictEqual(bayerInfo.sofMarker, 0xc3);
+
+  assert.strictEqual(ViajeRaw.inspectJpegCandidate(sof0TwelveBit).valid, false);
+
+  // Build synthetic Canon .CR2 container:
+  // Header (16 bytes): 'II', 42, ifd0=16, 'CR\x02\x00'
+  // IFD0 at 16 -> StripOffsets (0x0111) & StripByteCounts (0x0117) -> sof0Preview
+  // IFD1 at 64 -> JPEGInterchangeFormat (0x0201) & Length (0x0202) -> sof0Thumb
+  // IFD3 at 112 -> StripOffsets (0x0111) & StripByteCounts (0x0117) -> sof3BayerStrip (20 KB!)
+  const headerSize = 256;
+  const previewOff = headerSize;
+  const thumbOff = previewOff + sof0Preview.length;
+  const bayerOff = thumbOff + sof0Thumb.length;
+  const cr2 = new Uint8Array(bayerOff + sof3BayerStrip.length);
+
+  writeAscii(cr2, 0, 'II');
+  writeU16LE(cr2, 2, 42);
+  writeU32LE(cr2, 4, 16);
+  writeAscii(cr2, 8, 'CR');
+  cr2[10] = 2;
+  cr2[11] = 0;
+
+  function writeLongEntry(off, tag, val) {
+    writeU16LE(cr2, off, tag);
+    writeU16LE(cr2, off + 2, 4); // LONG
+    writeU32LE(cr2, off + 4, 1);
+    writeU32LE(cr2, off + 8, val);
+  }
+
+  // IFD0 at 16 (2 entries -> 2 + 24 + 4 = 30 bytes)
+  writeU16LE(cr2, 16, 2);
+  writeLongEntry(18, 0x0111, previewOff);
+  writeLongEntry(30, 0x0117, sof0Preview.length);
+  writeU32LE(cr2, 42, 64); // next IFD -> IFD1
+
+  // IFD1 at 64 (2 entries)
+  writeU16LE(cr2, 64, 2);
+  writeLongEntry(66, 0x0201, thumbOff);
+  writeLongEntry(78, 0x0202, sof0Thumb.length);
+  writeU32LE(cr2, 90, 112); // next IFD -> IFD3
+
+  // IFD3 at 112 (2 entries)
+  writeU16LE(cr2, 112, 2);
+  writeLongEntry(114, 0x0111, bayerOff);
+  writeLongEntry(126, 0x0117, sof3BayerStrip.length);
+  writeU32LE(cr2, 138, 0);
+
+  cr2.set(sof0Preview, previewOff);
+  cr2.set(sof0Thumb, thumbOff);
+  cr2.set(sof3BayerStrip, bayerOff);
+
+  const fmt = ViajeRaw.detectFormatFromBytes(cr2, 'IMG_9352.jpeg');
+  assert.strictEqual(fmt.formatLabel, 'RAW (.CR2)');
+  assert.strictEqual(fmt.isRaw, true);
+
+  const extracted = ViajeRaw.extractEmbeddedJpeg(cr2);
+  assert.ok(extracted);
+  assert.strictEqual(extracted.length, sof0Preview.length);
+  assert.strictEqual(ViajeRaw.inspectJpegCandidate(extracted).sofMarker, 0xc0);
+  assert.strictEqual(extracted[extracted.length - 3], 0x51);
+
+  const candidates = ViajeRaw.extractEmbeddedJpegCandidates(cr2);
+  assert.strictEqual(candidates.length, 2);
+  assert.strictEqual(candidates[0].length, sof0Preview.length);
+  assert.strictEqual(candidates[1].length, sof0Thumb.length);
+});
+
 test('raw-extractor: parseBasicExif on synthetic JPEG with TIFF EXIF (S/W GPS) and XMP City', () => {
   const jpegBytes = buildSyntheticJpegWithExifAndXmp('Talca', 'Chile');
   const exif = ViajeRaw.parseBasicExif(jpegBytes);

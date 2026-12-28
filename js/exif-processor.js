@@ -386,11 +386,78 @@
     return heicLoaderPromise;
   }
 
+  function isMobileDevice() {
+    if (typeof navigator === 'undefined') return false;
+    var ua = navigator.userAgent || '';
+    return (
+      /iPad|iPhone|iPod|Android|Mobile/i.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+    );
+  }
+
+  function isCanvasPureBlack(canvas) {
+    if (!canvas || !canvas.width || !canvas.height) return true;
+    try {
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return false;
+      var w = canvas.width;
+      var h = canvas.height;
+      var imgData = ctx.getImageData(0, 0, w, h);
+      var data = imgData.data;
+      for (var i = 0; i < data.length; i += 4) {
+        if (data[i] > 0 || data[i + 1] > 0 || data[i + 2] > 0) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function isFullCanvasBlackSampled(canvas) {
+    if (!canvas || !canvas.width || !canvas.height) return true;
+    try {
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return false;
+      var w = canvas.width;
+      var h = canvas.height;
+      var rows = [
+        Math.floor(h * 0.2),
+        Math.floor(h * 0.5),
+        Math.floor(h * 0.8)
+      ];
+      for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+        var y = Math.max(0, Math.min(h - 1, rows[rIdx]));
+        var strip = ctx.getImageData(0, y, w, 1).data;
+        for (var i = 0; i < strip.length; i += 4) {
+          if (strip[i] > 0 || strip[i + 1] > 0 || strip[i + 2] > 0) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   async function decodeWithImageElement(blob) {
     if (typeof Image === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
       throw new Error('Image decoding is unavailable in this environment.');
     }
     var objectUrl = URL.createObjectURL(blob);
+    var revoked = false;
+    var revokeUrl = function () {
+      if (!revoked) {
+        revoked = true;
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch (_err) {
+          /* noop */
+        }
+      }
+    };
     try {
       var img = await new Promise(function (resolve, reject) {
         var el = new Image();
@@ -402,34 +469,48 @@
         };
         el.src = objectUrl;
       });
+      if (typeof img.decode === 'function') {
+        try {
+          await img.decode();
+        } catch (_decErr) {
+          /* onload already succeeded; proceed */
+        }
+      }
+      var width = img.naturalWidth || img.width;
+      var height = img.naturalHeight || img.height;
+      if (!width || !height) {
+        throw new Error('Decoded Image() has zero dimensions.');
+      }
       return {
         drawable: img,
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-        cleanup: function () {}
+        width: width,
+        height: height,
+        method: 'image',
+        cleanup: revokeUrl
       };
-    } finally {
-      try {
-        URL.revokeObjectURL(objectUrl);
-      } catch (_err) {
-        /* noop */
-      }
+    } catch (err) {
+      revokeUrl();
+      throw err;
     }
   }
 
-  async function decodeSourceBlob(sourceBlob) {
+  async function decodeSourceBlob(sourceBlob, forceImageElement) {
     var tryNative = async function (blob) {
-      if (typeof createImageBitmap === 'function') {
+      if (!forceImageElement && typeof createImageBitmap === 'function') {
         try {
           var bitmap = await createImageBitmap(blob);
-          return {
-            drawable: bitmap,
-            width: bitmap.width,
-            height: bitmap.height,
-            cleanup: function () {
-              if (typeof bitmap.close === 'function') bitmap.close();
-            }
-          };
+          if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
+            return {
+              drawable: bitmap,
+              width: bitmap.width,
+              height: bitmap.height,
+              method: 'bitmap',
+              cleanup: function () {
+                if (typeof bitmap.close === 'function') bitmap.close();
+              }
+            };
+          }
+          if (bitmap && typeof bitmap.close === 'function') bitmap.close();
         } catch (_bitmapErr) {
           /* fallback to Image() */
         }
@@ -529,42 +610,73 @@
 
   /**
    * Decodes sourceBlob (with lazy heic2any fallback for HEIC on desktop Chrome),
-   * renders thumbBlob (<=360px), fullBlob (<=1920px), aiThumbBase64 (<=512px JPEG),
-   * plus 16-number visualSignature, width, and height.
+   * renders thumbBlob (<=360px), fullBlob (<=1600px on mobile / <=1920px desktop),
+   * aiThumbBase64 (<=512px JPEG), plus 16-number visualSignature, width, and height.
    */
-  async function compressImageToBlobs(sourceBlob) {
+  async function compressImageToBlobs(sourceBlob, options) {
     if (!sourceBlob) {
       throw new TypeError('sourceBlob is required for compressImageToBlobs.');
     }
-    var decoded = await decodeSourceBlob(sourceBlob);
+    var opts = options || {};
+    var rejectPureBlack = opts.rejectPureBlack !== false;
+    var defaultMaxFull = isMobileDevice() ? 1600 : 1920;
+    var maxFullDim = typeof opts.maxFullDim === 'number'
+      ? Math.min(1920, opts.maxFullDim)
+      : defaultMaxFull;
+
+    async function renderWithMode(forceImageElement) {
+      var decoded = await decodeSourceBlob(sourceBlob, forceImageElement);
+      try {
+        var width = decoded.width;
+        var height = decoded.height;
+        var useWebP = supportsWebP();
+        var outputMime = useWebP ? 'image/webp' : 'image/jpeg';
+
+        var thumbCanvas = renderResizedCanvas(decoded.drawable, width, height, 360);
+        if (rejectPureBlack && isCanvasPureBlack(thumbCanvas)) {
+          var errThumbBlack = new Error('Decoded thumbnail rendered as pure black.');
+          errThumbBlack.code = 'PURE_BLACK_DECODE';
+          errThumbBlack.method = decoded.method;
+          throw errThumbBlack;
+        }
+
+        var fullCanvas = renderResizedCanvas(decoded.drawable, width, height, maxFullDim);
+        if (rejectPureBlack && isFullCanvasBlackSampled(fullCanvas)) {
+          var errFullBlack = new Error('Decoded full canvas rendered as pure black.');
+          errFullBlack.code = 'PURE_BLACK_DECODE';
+          errFullBlack.method = decoded.method;
+          throw errFullBlack;
+        }
+
+        var aiCanvas = renderResizedCanvas(fullCanvas, fullCanvas.width, fullCanvas.height, 512);
+        var visualSignature = computeVisualSignature(thumbCanvas);
+
+        var thumbBlob = await canvasToBlob(thumbCanvas, outputMime, 0.80);
+        var fullBlob = await canvasToBlob(fullCanvas, outputMime, 0.82);
+        var aiBlob = await canvasToBlob(aiCanvas, 'image/jpeg', 0.72);
+        var aiBytes = await readFileBytes(aiBlob);
+        var aiThumbBase64 = uint8ToBase64(aiBytes);
+
+        return {
+          thumbBlob: thumbBlob,
+          fullBlob: fullBlob,
+          aiThumbBase64: aiThumbBase64,
+          visualSignature: visualSignature,
+          width: width,
+          height: height
+        };
+      } finally {
+        decoded.cleanup();
+      }
+    }
+
     try {
-      var width = decoded.width;
-      var height = decoded.height;
-      var useWebP = supportsWebP();
-      var outputMime = useWebP ? 'image/webp' : 'image/jpeg';
-
-      var thumbCanvas = renderResizedCanvas(decoded.drawable, width, height, 360);
-      var fullCanvas = renderResizedCanvas(decoded.drawable, width, height, 1920);
-      var aiCanvas = renderResizedCanvas(decoded.drawable, width, height, 512);
-
-      var visualSignature = computeVisualSignature(thumbCanvas);
-
-      var thumbBlob = await canvasToBlob(thumbCanvas, outputMime, 0.80);
-      var fullBlob = await canvasToBlob(fullCanvas, outputMime, 0.82);
-      var aiBlob = await canvasToBlob(aiCanvas, 'image/jpeg', 0.72);
-      var aiBytes = await readFileBytes(aiBlob);
-      var aiThumbBase64 = uint8ToBase64(aiBytes);
-
-      return {
-        thumbBlob: thumbBlob,
-        fullBlob: fullBlob,
-        aiThumbBase64: aiThumbBase64,
-        visualSignature: visualSignature,
-        width: width,
-        height: height
-      };
-    } finally {
-      decoded.cleanup();
+      return await renderWithMode(false);
+    } catch (firstErr) {
+      if (firstErr && firstErr.method === 'bitmap') {
+        return await renderWithMode(true);
+      }
+      throw firstErr;
     }
   }
 
@@ -700,21 +812,43 @@
     if (!fileSize) fileSize = bytes.byteLength;
 
     var formatInfo = (raw && typeof raw.detectFormatFromBytes === 'function')
-      ? raw.detectFormatFromBytes(bytes, fileName)
+      ? raw.detectFormatFromBytes(bytes, fileName, file && file.type)
       : { formatLabel: 'JPEG', ext: 'jpg', mime: (file && file.type) || 'image/jpeg', isRaw: false };
 
     var isRaw = Boolean(formatInfo && (formatInfo.isRaw || formatInfo.raw));
-    var embeddedJpegBytes = null;
-    if (raw && typeof raw.extractEmbeddedJpeg === 'function') {
+    var isTiffContainer = Boolean(
+      formatInfo &&
+      (formatInfo.ext === 'tif' || formatInfo.ext === 'tiff' || formatInfo.formatLabel === 'TIFF / RAW')
+    );
+    var shouldExtractEmbedded = isRaw || isTiffContainer || !formatInfo.ext;
+
+    var embeddedCandidates = [];
+    if (shouldExtractEmbedded && raw) {
       try {
-        var extracted = raw.extractEmbeddedJpeg(bytes);
-        if (extracted && extracted.length > 0) {
-          embeddedJpegBytes = extracted instanceof Uint8Array ? extracted : new Uint8Array(extracted);
+        if (typeof raw.extractEmbeddedJpegCandidates === 'function') {
+          var cands = raw.extractEmbeddedJpegCandidates(bytes);
+          if (Array.isArray(cands)) {
+            for (var ci = 0; ci < cands.length; ci++) {
+              if (cands[ci] && cands[ci].length > 0) {
+                embeddedCandidates.push(
+                  cands[ci] instanceof Uint8Array ? cands[ci] : new Uint8Array(cands[ci])
+                );
+              }
+            }
+          }
+        } else if (typeof raw.extractEmbeddedJpeg === 'function') {
+          var extracted = raw.extractEmbeddedJpeg(bytes);
+          if (extracted && extracted.length > 0) {
+            embeddedCandidates.push(
+              extracted instanceof Uint8Array ? extracted : new Uint8Array(extracted)
+            );
+          }
         }
       } catch (_rawErr) {
-        embeddedJpegBytes = null;
+        embeddedCandidates = [];
       }
     }
+    var embeddedJpegBytes = embeddedCandidates.length > 0 ? embeddedCandidates[0] : null;
 
     var exifrMeta = null;
     if (root.exifr && typeof root.exifr.parse === 'function') {
@@ -810,10 +944,16 @@
     var xmpCountry = mergedExif.xmpCountry || mergedExif.Country || mergedExif.country || mergedExif['photoshop:Country'] || null;
     var xmpLocation = mergedExif.xmpLocation || mergedExif.Location || mergedExif.Sublocation || mergedExif['Iptc4xmpCore:Location'] || null;
 
-    // Decode & compress visual image
-    var visualSourceBlob = embeddedJpegBytes
-      ? new Blob([embeddedJpegBytes], { type: 'image/jpeg' })
-      : (typeof Blob !== 'undefined' && file instanceof Blob ? file : new Blob([bytes], { type: formatInfo.mime || 'image/jpeg' }));
+    // Decode & compress visual image:
+    // For RAW / TIFF containers, ALWAYS try validated embedded JPEG previews FIRST before native file fallback.
+    var nativeSourceBlob = (typeof Blob !== 'undefined' && file instanceof Blob)
+      ? file
+      : new Blob([bytes], { type: formatInfo.mime || 'image/jpeg' });
+    var decodeCandidates = [];
+    for (var dc = 0; dc < embeddedCandidates.length; dc++) {
+      decodeCandidates.push(new Blob([embeddedCandidates[dc]], { type: 'image/jpeg' }));
+    }
+    decodeCandidates.push(nativeSourceBlob);
 
     var thumbBlob = null;
     var fullBlob = null;
@@ -824,16 +964,34 @@
     var compressionError = null;
 
     if (!opts.skipCompression) {
-      try {
-        var compressed = await compressImageToBlobs(visualSourceBlob);
+      var compressed = null;
+      var lastCompErr = null;
+      for (var cIdx = 0; cIdx < decodeCandidates.length; cIdx++) {
+        try {
+          compressed = await compressImageToBlobs(decodeCandidates[cIdx], { rejectPureBlack: true });
+          break;
+        } catch (compErr) {
+          lastCompErr = compErr;
+        }
+      }
+
+      if (!compressed && !shouldExtractEmbedded && lastCompErr && lastCompErr.code === 'PURE_BLACK_DECODE') {
+        try {
+          compressed = await compressImageToBlobs(nativeSourceBlob, { rejectPureBlack: false });
+        } catch (fallbackErr) {
+          lastCompErr = fallbackErr;
+        }
+      }
+
+      if (compressed) {
         thumbBlob = compressed.thumbBlob;
         fullBlob = compressed.fullBlob;
         aiThumbBase64 = compressed.aiThumbBase64;
         visualSignature = compressed.visualSignature;
         width = compressed.width || width;
         height = compressed.height || height;
-      } catch (compErr) {
-        compressionError = compErr ? compErr.message : 'Image decode failed';
+      } else {
+        compressionError = lastCompErr ? lastCompErr.message : 'Image decode failed';
       }
     }
 
