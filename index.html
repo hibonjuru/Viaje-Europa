@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="es" data-palette="editorial">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Viaje a Europa · Atlas 3D y Diario Editorial</title>
+
+  <!-- PWA & Mobile Meta -->
+  <meta name="theme-color" content="#f7f3eb" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Viaje Europa" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+
+  <!-- Editorial Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css" />
+
+  <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
+  <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
+
+  <!-- Application Modules (strict dependency order) -->
+  <script src="cloud-config.js" defer></script>
+  <script src="js/geo-data.js" defer></script>
+  <script src="js/raw-extractor.js" defer></script>
+  <script src="js/journey-engine.js" defer></script>
+  <script src="js/exif-processor.js" defer></script>
+  <script src="js/location-detector.js" defer></script>
+  <script src="js/storage.js" defer></script>
+  <script src="js/cloud.js" defer></script>
+  <script src="js/globe-view.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body>
+  <div id="app-stage" class="stage">
+    <!-- Cartographic Compass Backdrop -->
+    <svg class="topo-bg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <circle cx="720" cy="450" r="410" stroke="currentColor" stroke-width="0.6" stroke-dasharray="3 8"/>
+      <circle cx="720" cy="450" r="530" stroke="currentColor" stroke-width="0.5" stroke-dasharray="2 12"/>
+      <line x1="720" y1="0" x2="720" y2="900" stroke="currentColor" stroke-width="0.4" stroke-dasharray="4 10"/>
+      <line x1="0" y1="450" x2="1440" y2="450" stroke="currentColor" stroke-width="0.4" stroke-dasharray="4 10"/>
+    </svg>
+
+    <!-- Full-Bleed 3D Earth -->
+    <canvas id="globe-canvas"></canvas>
+    <div id="pins-layer"></div>
+    <div id="tour-vehicle" class="tour-vehicle" aria-hidden="true"></div>
+
+    <!-- Pick-on-Globe Floating Banner -->
+    <div id="pick-banner" class="pick-banner glass" hidden>
+      <span class="pick-dot" aria-hidden="true"></span>
+      <span id="pick-banner-text" class="pick-banner-text">Toca un punto en el globo 3D para asignar ubicación</span>
+      <button id="btn-cancel-pick" class="btn btn-sm" type="button">Cancelar</button>
+    </div>
+
+    <!-- Top Floating Editorial Bar -->
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <div class="brand-pill glass">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1 id="brand-title" class="brand-title">Viaje a Europa</h1>
+            <div id="brand-meta" class="brand-meta">0 km · 0 paradas</div>
+          </div>
+        </div>
+
+        <button id="btn-toggle-rail" class="btn desktop-only is-active" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M3 6h18M3 12h12M3 18h8"/></svg>
+          <span>Itinerario</span>
+          <span id="rail-toggle-badge" class="badge-pill" hidden>0</span>
+        </button>
+
+        <span id="readonly-pill" class="readonly-pill glass" hidden>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Solo lectura</span>
+          <button id="btn-exit-readonly-preview" class="readonly-exit-btn" type="button" hidden>Editar</button>
+        </span>
+      </div>
+
+      <div class="action-cluster">
+        <button id="btn-open-settings" class="btn btn-mobile-circle" type="button" title="Paleta, IA y Nube" aria-label="Paleta, IA y Nube">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>
+            <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.75 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"/>
+          </svg>
+          <span class="desktop-only">Ajustes</span>
+        </button>
+
+        <button id="btn-toggle-journal" class="btn desktop-only is-active" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+          </svg>
+          <span>Diario</span>
+        </button>
+
+        <button id="btn-open-upload" class="btn btn-primary btn-mobile-circle" type="button" title="Subir fotos o RAW" aria-label="Subir fotos o RAW">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span class="desktop-only">Subir fotos / RAW</span>
+          <span id="upload-pending-dot" class="pending-dot" hidden></span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Mobile Quick Region Chips -->
+    <div class="mobile-region-row" aria-label="Enfoque rápido">
+      <button class="chip-sm" type="button" data-region="chile">Chile</button>
+      <button class="chip-sm" type="button" data-region="atlantic">Ruta</button>
+      <button class="chip-sm" type="button" data-region="europe">Europa</button>
+    </div>
+
+    <!-- Mobile Touch Zoom Buttons (44x44px) -->
+    <div id="mobile-zoom-stack" class="mobile-zoom-stack">
+      <button id="m-zoom-in" class="btn btn-icon glass" type="button" aria-label="Acercar">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button id="m-zoom-out" class="btn btn-icon glass" type="button" aria-label="Alejar">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 12h14"/></svg>
+      </button>
+    </div>
+
+    <!-- Mobile Compact Active-Stop Peek Card -->
+    <div id="mobile-peek-card" class="mobile-peek-card glass hidden-peek" role="button" tabindex="0">
+      <button id="peek-prev" class="peek-nav-btn" type="button" aria-label="Parada anterior">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <img id="peek-thumb" class="peek-thumb" src="" alt="" />
+      <div id="peek-thumb-fallback" class="peek-thumb peek-thumb-fallback" hidden>01</div>
+      <div class="peek-body">
+        <div class="eyebrow" id="peek-kicker" style="color:var(--accent)">PARADA 01</div>
+        <div class="peek-city" id="peek-city">Sin paradas</div>
+        <div class="peek-sub" id="peek-sub">Sube fotos o carga un viaje de ejemplo</div>
+      </div>
+      <span class="peek-cta">Ver</span>
+      <button id="peek-next" class="peek-nav-btn" type="button" aria-label="Siguiente parada">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+    </div>
+
+    <!-- Empty-Trip Floating Welcome Card -->
+    <section id="welcome-card" class="welcome-card glass" hidden>
+      <div class="welcome-badge">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>
+        </svg>
+      </div>
+      <span class="eyebrow" style="color:var(--accent)">ATLAS EDITORIAL 3D</span>
+      <h2 class="welcome-title">Tu bitácora de viaje comienza aquí</h2>
+      <p class="welcome-desc">Sube fotografías JPG, HEIC o archivos RAW de tu cámara (CR3, ARW, RAF, NEF, DNG) para trazar tu ruta de Chile a Europa sobre el globo 3D.</p>
+      <div class="welcome-actions">
+        <button id="btn-welcome-upload" class="btn btn-primary" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>Subir mis fotos / RAW</span>
+        </button>
+        <button id="btn-welcome-sample" class="btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+          <span>Cargar viaje de ejemplo (Talca → Roma)</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Left Floating Route Rail / Mobile Bottom Sheet -->
+    <aside id="route-rail" class="route-rail glass">
+      <div class="sheet-handle"></div>
+      <div class="panel-head">
+        <div style="min-width:0;">
+          <span class="eyebrow">Bitácora de Ruta</span>
+          <span id="rail-span-label" class="eyebrow" style="color:var(--accent);margin-left:6px;"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button id="btn-open-review-from-rail" class="btn btn-sm btn-warning-soft" type="button" hidden>
+            <span>Pendientes</span>
+            <span id="rail-pending-count" class="badge-pill">0</span>
+          </button>
+          <button id="btn-open-checkpoint" class="btn btn-sm" type="button" title="Añadir parada o nota manual">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>Parada</span>
+          </button>
+          <button class="btn btn-icon sheet-close-btn" type="button" data-close-sheets aria-label="Cerrar ruta">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="rail-list" class="rail-scroll"></div>
+    </aside>
+
+    <!-- Right Floating Editorial Journal / Mobile Bottom Sheet -->
+    <aside id="journal-sheet" class="journal-sheet glass">
+      <div class="sheet-handle"></div>
+      <div id="journal-content" class="journal-scroll"></div>
+    </aside>
+
+    <!-- Cinematic Tour Overlay Card -->
+    <div id="tour-overlay" class="tour-overlay glass">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <img id="tour-img" src="" alt="" style="width:58px;height:58px;border-radius:12px;object-fit:cover;border:1px solid var(--border-strong);flex-shrink:0;" />
+        <div id="tour-icon-badge" class="tour-icon-badge" aria-hidden="true"></div>
+        <div style="min-width:0;flex:1;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span id="tour-kicker" class="eyebrow" style="color:var(--accent)"></span>
+            <span id="tour-coords" class="eyebrow"></span>
+          </div>
+          <div id="tour-city" style="font-family:var(--font-serif);font-size:19px;font-weight:600;margin:2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+          <div id="tour-quote" style="font-size:12.5px;color:var(--ink-secondary);line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;"></div>
+        </div>
+        <div class="tour-step-controls">
+          <button id="tour-prev" class="tour-step-btn" type="button" aria-label="Parada anterior del tour">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <button id="tour-next" class="tour-step-btn" type="button" aria-label="Siguiente parada del tour">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="tour-progress-track">
+        <div id="tour-progress-fill" class="tour-progress-fill" style="width:0%"></div>
+      </div>
+    </div>
+
+    <!-- Desktop Bottom Cinema Dock -->
+    <nav class="desktop-dock glass" aria-label="Controles de navegación 3D">
+      <button class="btn" type="button" data-region="chile" style="border:none;background:transparent;">Chile</button>
+      <button class="btn" type="button" data-region="atlantic" style="border:none;background:transparent;">Atlántico</button>
+      <button class="btn" type="button" data-region="europe" style="border:none;background:transparent;">Europa</button>
+      <div class="dock-sep"></div>
+      <button id="dock-prev" class="btn btn-icon" type="button" style="border:none;background:transparent;" title="Parada anterior (←)" aria-label="Parada anterior">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <button id="btn-play" class="btn btn-primary" type="button" style="min-height:36px;padding:0 16px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        <span id="label-play">Reproducir</span>
+      </button>
+      <button id="dock-next" class="btn btn-icon" type="button" style="border:none;background:transparent;" title="Siguiente parada (→)" aria-label="Siguiente parada">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+      <div class="dock-sep"></div>
+      <button id="btn-cinema" class="btn btn-icon" type="button" style="border:none;background:transparent;" title="Modo cine" aria-label="Modo cine">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+      </button>
+      <button id="btn-zoom-in" class="btn btn-icon" type="button" style="border:none;background:transparent;" title="Acercar" aria-label="Acercar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button id="btn-zoom-out" class="btn btn-icon" type="button" style="border:none;background:transparent;" title="Alejar" aria-label="Alejar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 12h14"/></svg>
+      </button>
+    </nav>
+
+    <!-- Mobile Thumb-Zone 4-Tab Bar -->
+    <nav class="mobile-tabbar glass" aria-label="Navegación principal móvil">
+      <button class="m-tab active" type="button" data-mtab="map">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>
+        </svg>
+        <span>Mapa</span>
+      </button>
+      <button class="m-tab" type="button" data-mtab="route">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>
+        </svg>
+        <span>Ruta</span>
+      </button>
+      <button class="m-tab" type="button" data-mtab="journal">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+        </svg>
+        <span>Diario</span>
+      </button>
+      <button class="m-tab" type="button" data-mtab="tour" id="m-tab-tour">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="6 4 20 12 6 20 6 4"/>
+        </svg>
+        <span id="m-tour-label">Tour</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 1: UPLOAD & 4-LEVEL LOCATION REVIEW TRAY
+       ========================================================================= -->
+  <div id="upload-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Fototeca · RAW · Detección 4 Niveles</span>
+          <h2 id="upload-modal-title" class="modal-title">Subir fotos y revisar ubicaciones</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="upload-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <!-- Drop Zone + Dual Native iOS Overlaid File Inputs -->
+        <div id="upload-dropzone" class="upload-dropzone">
+          <div class="upload-drop-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <div class="upload-drop-copy">
+            <strong>Arrastra tus fotos aquí</strong> o elige desde tu iPhone / computador.<br />
+            <span class="muted-text">Compatible con JPG, HEIC, PNG, WebP y RAW (.CR3, .CR2, .ARW, .RAF, .NEF, .DNG, .ORF, .RW2).</span>
+          </div>
+          <div class="upload-input-row">
+            <label class="btn btn-primary file-overlay-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              <span>Elegir de Fototeca (JPG / HEIC)</span>
+              <input id="input-upload-gallery" type="file" accept="image/*" multiple />
+            </label>
+            <label class="btn file-overlay-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>Elegir archivo RAW / Archivos</span>
+              <input id="input-upload-files" type="file" multiple />
+            </label>
+          </div>
+        </div>
+
+        <!-- Batch Progress Bar -->
+        <div id="upload-progress-wrap" class="progress-card" hidden>
+          <div class="progress-head">
+            <span id="upload-progress-label" class="eyebrow">Procesando...</span>
+            <span id="upload-progress-pct" class="eyebrow">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="upload-progress-fill" class="progress-fill" style="width:0%"></div>
+          </div>
+        </div>
+
+        <!-- Quick Tools Bar -->
+        <div class="toolbar-row">
+          <button id="btn-open-clock-from-upload" class="btn btn-sm" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>Calibrar reloj de cámara</span>
+          </button>
+          <button id="btn-batch-temporal-match" class="btn btn-sm" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Auto-ubicar por hora (Nivel 2)</span>
+          </button>
+        </div>
+
+        <!-- Review Tray (Pending + Suggested Photos) -->
+        <div class="review-section">
+          <div class="section-head">
+            <span class="eyebrow">Bandeja de Revisión / Pendientes</span>
+            <span id="review-tray-count" class="eyebrow" style="color:var(--accent)">0 pendiente(s)</span>
+          </div>
+          <div id="review-tray-list" class="review-tray-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 2: CAMERA CLOCK CALIBRATOR
+       ========================================================================= -->
+  <div id="clock-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="clock-modal-title">
+    <div class="modal-card modal-narrow">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Sincronización EXIF</span>
+          <h2 id="clock-modal-title" class="modal-title">Calibrar reloj de cámara</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="clock-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text" style="margin:0;">Si tu cámara tenía la fecha desfasada o en huso horario incorrecto, calibra el desfase una vez para ajustar todas sus capturas y habilitar el cruce temporal (Nivel 2).</p>
+
+        <div class="field-group">
+          <label class="field-label" for="cal-camera-select">Cámara / Grupo de fotos</label>
+          <select id="cal-camera-select" class="input-clean"></select>
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label class="field-label" for="cal-camera-dt">Fecha/hora que marca la cámara</label>
+            <input id="cal-camera-dt" class="input-clean input-dt" type="datetime-local" />
+          </div>
+          <div class="field-group">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <label class="field-label" for="cal-real-dt">Fecha/hora real</label>
+              <button id="btn-cal-use-now" class="link-btn" type="button">Usar ahora</button>
+            </div>
+            <input id="cal-real-dt" class="input-clean input-dt" type="datetime-local" />
+          </div>
+        </div>
+
+        <div id="cal-preview-box" class="callout-card">
+          <div class="eyebrow" style="color:var(--accent)">Desfase calculado</div>
+          <div id="cal-delta-human" class="cal-delta-val">0 min</div>
+          <div id="cal-example-line" class="muted-text" style="font-family:var(--font-mono);font-size:12px;"></div>
+        </div>
+
+        <div class="modal-actions-end">
+          <button id="btn-cal-revert" class="btn" type="button">Revertir a EXIF original</button>
+          <button id="btn-cal-apply" class="btn btn-primary" type="button">Aplicar calibración</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 3: MANUAL CHECKPOINT / NOTE
+       ========================================================================= -->
+  <div id="checkpoint-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="cp-modal-title">
+    <div class="modal-card modal-narrow">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Punto en el Mapa</span>
+          <h2 id="cp-modal-title" class="modal-title">Añadir parada / nota manual</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="checkpoint-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label class="field-label" for="cp-city-search">Buscar ciudad (Chile &amp; Europa)</label>
+          <div class="city-search-row">
+            <input id="cp-city-search" class="input-clean" type="text" placeholder="Ej: Talca, Barcelona, París, Roma..." autocomplete="off" />
+            <button id="btn-cp-pick-globe" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
+              <span>Marcar en globo 3D</span>
+            </button>
+          </div>
+          <div id="cp-city-results" class="city-results" hidden></div>
+        </div>
+
+        <div id="cp-selected-coords" class="callout-card" hidden>
+          <div class="eyebrow" style="color:var(--accent)">Ubicación seleccionada</div>
+          <div id="cp-coords-text" style="font-weight:600;margin-top:2px;"></div>
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label class="field-label" for="cp-title">Título del relato / parada</label>
+            <input id="cp-title" class="input-clean" type="text" placeholder="Ej: Llegada en tren a Atocha" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cp-dt">Fecha y hora</label>
+            <input id="cp-dt" class="input-clean input-dt" type="datetime-local" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="cp-body">Nota editorial</label>
+          <textarea id="cp-body" class="input-clean textarea-clean" rows="3" placeholder="Escribe tus impresiones, detalles de ruta o recuerdos..."></textarea>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="cp-private" type="checkbox" />
+          <span>Nota privada (excluir al compartir públicamente)</span>
+        </label>
+
+        <div class="modal-actions-end">
+          <button class="btn" type="button" data-close-modal="checkpoint-modal">Cancelar</button>
+          <button id="btn-cp-save" class="btn btn-primary" type="button">Guardar en bitácora</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 4: FULL-SCREEN PHOTO LIGHTBOX
+       ========================================================================= -->
+  <div id="lightbox-modal" class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Visor de fotografía">
+    <div class="lightbox-shell">
+      <div class="lightbox-top">
+        <div id="lb-counter" class="eyebrow" style="color:#f3ede2;">01 / 01</div>
+        <div class="lightbox-top-actions">
+          <button id="lb-fav-btn" class="btn btn-icon lb-glass-btn" type="button" aria-label="Marcar favorita" title="Marcar favorita">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          </button>
+          <button id="lb-close-btn" class="btn btn-icon lb-glass-btn" type="button" aria-label="Cerrar visor">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage">
+        <button id="lb-prev-btn" class="lb-arrow lb-prev" type="button" aria-label="Foto anterior">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <img id="lb-img" class="lb-img" src="" alt="" />
+        <button id="lb-next-btn" class="lb-arrow lb-next" type="button" aria-label="Foto siguiente">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+
+      <aside class="lightbox-meta">
+        <div class="lb-badges" id="lb-badges"></div>
+        <h3 id="lb-title" class="lb-title"></h3>
+        <div id="lb-specs" class="lb-mono-line"></div>
+        <div id="lb-dates" class="lb-mono-line"></div>
+        <div id="lb-coords" class="lb-mono-line"></div>
+
+        <div id="lb-edit-area" class="lb-edit-area">
+          <label class="field-label" for="lb-note-input">Nota de la fotografía</label>
+          <div style="display:flex;gap:8px;">
+            <input id="lb-note-input" class="input-clean" type="text" placeholder="Añadir descripción o recuerdo..." />
+            <button id="lb-save-note-btn" class="btn btn-primary btn-sm" type="button">Guardar</button>
+          </div>
+          <div class="lb-action-row">
+            <button id="lb-relocate-btn" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              <span>Reubicar en mapa</span>
+            </button>
+            <button id="lb-delete-btn" class="btn btn-sm btn-danger-soft" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              <span>Eliminar</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 5: SETTINGS, PALETTES, AI, BACKUP & SUPABASE CLOUD
+       ========================================================================= -->
+  <div id="settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Atlas &amp; Preferencias</span>
+          <h2 id="settings-modal-title" class="modal-title">Diseño, Visión IA, Respaldo y Nube</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="settings-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="settings-tabs" role="tablist">
+        <button class="s-tab active" type="button" data-stab="design">Diseño &amp; Viaje</button>
+        <button class="s-tab" type="button" data-stab="ai">Detección &amp; Visión IA</button>
+        <button class="s-tab" type="button" data-stab="backup">Respaldo &amp; Compartir</button>
+        <button class="s-tab" type="button" data-stab="cloud">Nube (Supabase)</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: Diseño & Viaje -->
+        <div class="s-pane active" data-spane="design">
+          <div class="palette-grid">
+            <button class="palette-card selected" type="button" data-set-palette="editorial">
+              <div class="swatch-strip">
+                <span style="background:#F7F3EB"></span>
+                <span style="background:#DCD3BD"></span>
+                <span style="background:#162234"></span>
+                <span style="background:#B8683A"></span>
+                <span style="background:#2C6E8F"></span>
+                <span style="background:#2C7C63"></span>
+              </div>
+              <div style="font-family:var(--font-serif);font-size:16px;font-weight:600;">Diario Editorial (Día)</div>
+              <div style="font-size:12px;color:var(--ink-secondary);margin-top:3px;">Papel pergamino, azul Prusia y siena tostado.</div>
+            </button>
+
+            <button class="palette-card" type="button" data-set-palette="nocturnal">
+              <div class="swatch-strip">
+                <span style="background:#060911"></span>
+                <span style="background:#1A2435"></span>
+                <span style="background:#F3EDE2"></span>
+                <span style="background:#DFB063"></span>
+                <span style="background:#6FB2C4"></span>
+                <span style="background:#68B095"></span>
+              </div>
+              <div style="font-family:var(--font-serif);font-size:16px;font-weight:600;">Atlas Nocturno</div>
+              <div style="font-size:12px;color:var(--ink-secondary);margin-top:3px;">Modo noche con luces de ciudades y arcos en oro champán.</div>
+            </button>
+
+            <button class="palette-card" type="button" data-set-palette="mediterranean">
+              <div class="swatch-strip">
+                <span style="background:#07111A"></span>
+                <span style="background:#15354F"></span>
+                <span style="background:#FAF3E8"></span>
+                <span style="background:#E07A5F"></span>
+                <span style="background:#F2CC8F"></span>
+                <span style="background:#81B29A"></span>
+              </div>
+              <div style="font-family:var(--font-serif);font-size:16px;font-weight:600;">Atlántico &amp; Terracota</div>
+              <div style="font-size:12px;color:var(--ink-secondary);margin-top:3px;">Azul marino profundo con acentos cálidos mediterráneos.</div>
+            </button>
+          </div>
+
+          <div class="field-grid-2" style="margin-top:6px;">
+            <div class="field-group">
+              <label class="field-label" for="cfg-trip-title">Título del viaje</label>
+              <input id="cfg-trip-title" class="input-clean" type="text" placeholder="Viaje a Europa" />
+            </div>
+            <div class="field-group">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label class="field-label" for="cfg-cluster-radius">Radio de agrupación de paradas</label>
+                <span id="cfg-cluster-radius-val" class="eyebrow" style="color:var(--accent)">22 km</span>
+              </div>
+              <input id="cfg-cluster-radius" class="range-clean" type="range" min="5" max="80" step="1" value="22" />
+            </div>
+          </div>
+
+          <div class="toolbar-row" data-editable-only>
+            <button id="btn-load-sample-trip" class="btn btn-sm" type="button">Cargar viaje de ejemplo (Talca → Roma)</button>
+            <button id="btn-clear-trip" class="btn btn-sm btn-danger-soft" type="button">Vaciar viaje</button>
+          </div>
+        </div>
+
+        <!-- Tab 2: Detección & Visión IA -->
+        <div class="s-pane" data-spane="ai">
+          <div class="callout-card">
+            <div class="eyebrow" style="color:var(--accent)">Privacidad local</div>
+            <p class="muted-text" style="margin:4px 0 0;">Tu clave de Google AI Studio (Gemini) se guarda únicamente en el <code>localStorage</code> de tu navegador y nunca se incluye en respaldos, exportaciones ni enlaces públicos.</p>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="cfg-gemini-key">Gemini API Key (opcional, gratuita en Google AI Studio)</label>
+            <div style="display:flex;gap:8px;">
+              <input id="cfg-gemini-key" class="input-clean" type="password" placeholder="AIza..." autocomplete="off" />
+              <button id="btn-save-gemini-key" class="btn btn-primary btn-sm" type="button">Guardar</button>
+            </div>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="cfg-enable-vision-ai" type="checkbox" />
+            <span>Habilitar Visión IA (Gemini Flash) en Nivel 3 para fotos sin GPS</span>
+          </label>
+
+          <label class="checkbox-row">
+            <input id="cfg-enable-ocr" type="checkbox" />
+            <span>Habilitar OCR local (Tesseract.js, carga bajo demanda) para carteles y letreros</span>
+          </label>
+        </div>
+
+        <!-- Tab 3: Respaldo & Compartir -->
+        <div class="s-pane" data-spane="backup">
+          <p class="muted-text" style="margin:0;">Exporta todo tu viaje (fotos comprimidas, metadatos, notas y calibraciones) en un archivo portátil <code>.viaje.json</code> o genera un <code>shared-trip.json</code> de solo lectura para publicar en GitHub Pages.</p>
+
+          <div class="backup-grid">
+            <button id="btn-export-full" class="btn" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Exportar .viaje.json</span>
+            </button>
+
+            <label class="btn file-overlay-btn" data-editable-only>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span>Importar .viaje.json</span>
+              <input id="input-import-backup" type="file" accept=".json,.viaje.json,application/json" />
+            </label>
+
+            <button id="btn-export-shared-static" class="btn" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+              <span>Exportar shared-trip.json (solo lectura)</span>
+            </button>
+
+            <button id="btn-toggle-readonly-preview" class="btn" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span id="label-readonly-preview">Previsualizar Solo Lectura</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 4: Nube (Supabase) -->
+        <div class="s-pane" data-spane="cloud">
+          <div class="field-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="cloud-url">Supabase Project URL</label>
+              <input id="cloud-url" class="input-clean" type="url" placeholder="https://xyz.supabase.co" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cloud-anon-key">Supabase Anon Public Key</label>
+              <input id="cloud-anon-key" class="input-clean" type="password" placeholder="eyJ..." />
+            </div>
+          </div>
+          <div class="toolbar-row">
+            <button id="btn-cloud-save-cfg" class="btn btn-sm" type="button">Guardar configuración</button>
+            <button id="btn-cloud-clear-cfg" class="btn btn-sm" type="button">Borrar config</button>
+            <span id="cloud-cfg-status" class="eyebrow"></span>
+          </div>
+
+          <div id="cloud-auth-box" class="callout-card">
+            <div id="cloud-session-info" class="eyebrow" style="margin-bottom:8px;">Sin sesión activa</div>
+            <div id="cloud-auth-form" class="field-grid-2">
+              <input id="cloud-email" class="input-clean" type="email" placeholder="correo@ejemplo.com" />
+              <input id="cloud-password" class="input-clean" type="password" placeholder="Contraseña (mín. 6 caracteres)" />
+            </div>
+            <div class="toolbar-row" style="margin-top:10px;">
+              <button id="btn-cloud-signin" class="btn btn-primary btn-sm" type="button">Iniciar sesión</button>
+              <button id="btn-cloud-signup" class="btn btn-sm" type="button">Crear cuenta</button>
+              <button id="btn-cloud-signout" class="btn btn-sm" type="button" hidden>Cerrar sesión</button>
+              <button id="btn-cloud-sync" class="btn btn-primary btn-sm" type="button" hidden>Sincronizar ahora</button>
+            </div>
+          </div>
+
+          <div id="cloud-share-box" class="callout-card" hidden>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <div>
+                <div class="eyebrow" style="color:var(--accent)">Enlace Público de Solo Lectura</div>
+                <div class="muted-text">Comparte tu atlas en línea sin exponer notas privadas ni claves.</div>
+              </div>
+              <label class="checkbox-row" style="margin:0;">
+                <input id="cloud-public-toggle" type="checkbox" />
+                <span>Público</span>
+              </label>
+            </div>
+            <div id="cloud-share-url-row" class="share-url-row" hidden>
+              <input id="cloud-share-url-input" class="input-clean" type="text" readonly />
+              <button id="btn-copy-share-url" class="btn btn-sm btn-primary" type="button">Copiar URL</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast-banner" class="toast-banner glass" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

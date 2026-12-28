@@ -1,0 +1,856 @@
+'use strict';
+
+const assert = require('assert');
+
+// Load browser-compatible UMD/IIFE modules in dependency order
+const ViajeGeo = require('../js/geo-data.js');
+const ViajeEngine = require('../js/journey-engine.js');
+const ViajeRaw = require('../js/raw-extractor.js');
+const ViajeExif = require('../js/exif-processor.js');
+const ViajeDetector = require('../js/location-detector.js');
+const ViajeStorage = require('../js/storage.js');
+
+const tests = [];
+
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+// ============================================================================
+// Binary & Synthetic Fixture Helpers for RAW / EXIF / JPEG Tests
+// ============================================================================
+
+function writeU16BE(arr, off, val) {
+  arr[off] = (val >>> 8) & 0xff;
+  arr[off + 1] = val & 0xff;
+}
+
+function writeU32BE(arr, off, val) {
+  arr[off] = (val >>> 24) & 0xff;
+  arr[off + 1] = (val >>> 16) & 0xff;
+  arr[off + 2] = (val >>> 8) & 0xff;
+  arr[off + 3] = val & 0xff;
+}
+
+function writeU16LE(arr, off, val) {
+  arr[off] = val & 0xff;
+  arr[off + 1] = (val >>> 8) & 0xff;
+}
+
+function writeU32LE(arr, off, val) {
+  arr[off] = val & 0xff;
+  arr[off + 1] = (val >>> 8) & 0xff;
+  arr[off + 2] = (val >>> 16) & 0xff;
+  arr[off + 3] = (val >>> 24) & 0xff;
+}
+
+function writeAscii(arr, off, str) {
+  for (let i = 0; i < str.length; i++) {
+    arr[off + i] = str.charCodeAt(i) & 0xff;
+  }
+}
+
+/**
+ * Builds a structurally valid synthetic JPEG of approximately `approxBytes` bytes
+ * with SOI, APP0, SOS, entropy payload (free of 0xFF), and EOI.
+ */
+function buildSyntheticJpeg(approxBytes, fillByte) {
+  const payloadLen = Math.max(32, approxBytes - 18);
+  const out = new Uint8Array(18 + payloadLen);
+  let p = 0;
+  // SOI
+  out[p++] = 0xff;
+  out[p++] = 0xd8;
+  // APP0 (length 6)
+  out[p++] = 0xff;
+  out[p++] = 0xe0;
+  writeU16BE(out, p, 6);
+  p += 2;
+  writeAscii(out, p, 'JFIF');
+  p += 4;
+  // SOS (length 4)
+  out[p++] = 0xff;
+  out[p++] = 0xda;
+  writeU16BE(out, p, 4);
+  p += 2;
+  out[p++] = 0x00;
+  out[p++] = 0x00;
+  // Entropy scan bytes (safe non-0xFF value)
+  const byteVal = fillByte === undefined ? 0x2a : fillByte & 0x7f;
+  for (let i = 0; i < payloadLen; i++) {
+    out[p++] = byteVal;
+  }
+  // EOI
+  out[p++] = 0xff;
+  out[p++] = 0xd9;
+  return out;
+}
+
+function buildIsoBox(type, payloadBytes) {
+  const size = 8 + payloadBytes.length;
+  const out = new Uint8Array(size);
+  writeU32BE(out, 0, size);
+  writeAscii(out, 4, type);
+  out.set(payloadBytes, 8);
+  return out;
+}
+
+function concatUint8(chunks) {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], pos);
+    pos += chunks[i].length;
+  }
+  return out;
+}
+
+/**
+ * Builds a synthetic little-endian TIFF block containing Make, Model,
+ * DateTimeOriginal, exposure settings, and Southern/Western GPS coordinates.
+ */
+function buildSyntheticTiffExifBlock() {
+  const buf = new Uint8Array(1024);
+  // TIFF Header: 'II', 42, IFD0 offset = 8
+  writeAscii(buf, 0, 'II');
+  writeU16LE(buf, 2, 42);
+  writeU32LE(buf, 4, 8);
+
+  let dataCursor = 400;
+  function allocAscii(str) {
+    const start = dataCursor;
+    writeAscii(buf, start, str);
+    buf[start + str.length] = 0;
+    dataCursor += str.length + 1;
+    return { offset: start, count: str.length + 1 };
+  }
+  function allocRationals(pairs) {
+    const start = dataCursor;
+    for (let i = 0; i < pairs.length; i++) {
+      writeU32LE(buf, start + i * 8, pairs[i][0]);
+      writeU32LE(buf, start + i * 8 + 4, pairs[i][1]);
+    }
+    dataCursor += pairs.length * 8;
+    return { offset: start, count: pairs.length };
+  }
+  function writeEntry(off, tag, type, count, valOrOffset) {
+    writeU16LE(buf, off, tag);
+    writeU16LE(buf, off + 2, type);
+    writeU32LE(buf, off + 4, count);
+    writeU32LE(buf, off + 8, valOrOffset);
+  }
+  function writeShortEntry(off, tag, val) {
+    writeU16LE(buf, off, tag);
+    writeU16LE(buf, off + 2, 3); // SHORT
+    writeU32LE(buf, off + 4, 1);
+    writeU16LE(buf, off + 8, val);
+    writeU16LE(buf, off + 10, 0);
+  }
+  function writeInlineAsciiEntry(off, tag, charStr) {
+    writeU16LE(buf, off, tag);
+    writeU16LE(buf, off + 2, 2); // ASCII
+    writeU32LE(buf, off + 4, 2);
+    buf[off + 8] = charStr.charCodeAt(0);
+    buf[off + 9] = 0;
+  }
+
+  // IFD0 at offset 8 (5 entries -> 2 + 60 + 4 = 66 bytes, ends at 74)
+  const ifd0Off = 8;
+  const exifIfdOff = 100;
+  const gpsIfdOff = 220;
+
+  const makeRef = allocAscii('FUJIFILM');
+  const modelRef = allocAscii('X-T5');
+  const dtRef = allocAscii('2026:12:10 06:45:00');
+  const flRef = allocRationals([[23, 1]]);
+  const fnRef = allocRationals([[40, 10]]);
+  const expRef = allocRationals([[1, 250]]);
+  // Talca: -35.4264 (35° 25' 35.04" S), -71.6554 (71° 39' 19.44" W)
+  const latRef = allocRationals([[35, 1], [25, 1], [3504, 100]]);
+  const lngRef = allocRationals([[71, 1], [39, 1], [1944, 100]]);
+
+  writeU16LE(buf, ifd0Off, 5);
+  writeEntry(ifd0Off + 2, 0x010f, 2, makeRef.count, makeRef.offset);
+  writeEntry(ifd0Off + 14, 0x0110, 2, modelRef.count, modelRef.offset);
+  writeShortEntry(ifd0Off + 26, 0x0112, 1);
+  writeEntry(ifd0Off + 38, 0x8769, 4, 1, exifIfdOff);
+  writeEntry(ifd0Off + 50, 0x8825, 4, 1, gpsIfdOff);
+  writeU32LE(buf, ifd0Off + 62, 0);
+
+  // ExifIFD at offset 100 (5 entries)
+  writeU16LE(buf, exifIfdOff, 5);
+  writeEntry(exifIfdOff + 2, 0x9003, 2, dtRef.count, dtRef.offset);
+  writeEntry(exifIfdOff + 14, 0x920a, 5, 1, flRef.offset);
+  writeEntry(exifIfdOff + 26, 0x829d, 5, 1, fnRef.offset);
+  writeEntry(exifIfdOff + 38, 0x829a, 5, 1, expRef.offset);
+  writeShortEntry(exifIfdOff + 50, 0x8827, 200);
+  writeU32LE(buf, exifIfdOff + 62, 0);
+
+  // GPSIFD at offset 220 (4 entries)
+  writeU16LE(buf, gpsIfdOff, 4);
+  writeInlineAsciiEntry(gpsIfdOff + 2, 0x0001, 'S');
+  writeEntry(gpsIfdOff + 14, 0x0002, 5, 3, latRef.offset);
+  writeInlineAsciiEntry(gpsIfdOff + 26, 0x0003, 'W');
+  writeEntry(gpsIfdOff + 38, 0x0004, 5, 3, lngRef.offset);
+  writeU32LE(buf, gpsIfdOff + 50, 0);
+
+  return buf.subarray(0, dataCursor);
+}
+
+function buildSyntheticJpegWithExifAndXmp(xmpCity, xmpCountry) {
+  const tiff = buildSyntheticTiffExifBlock();
+  const app1ExifLen = 2 + 6 + tiff.length;
+  const app1Exif = new Uint8Array(2 + app1ExifLen);
+  app1Exif[0] = 0xff;
+  app1Exif[1] = 0xe1;
+  writeU16BE(app1Exif, 2, app1ExifLen);
+  writeAscii(app1Exif, 4, 'Exif\0\0');
+  app1Exif.set(tiff, 10);
+
+  const xmpXml =
+    'http://ns.adobe.com/xap/1.0/\0' +
+    `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+    `<rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">` +
+    `<photoshop:City>${xmpCity}</photoshop:City>` +
+    `<photoshop:Country>${xmpCountry}</photoshop:Country>` +
+    `</rdf:Description></rdf:RDF></x:xmpmeta>`;
+  const xmpBytes = Buffer.from(xmpXml, 'utf8');
+  const app1XmpLen = 2 + xmpBytes.length;
+  const app1Xmp = new Uint8Array(2 + app1XmpLen);
+  app1Xmp[0] = 0xff;
+  app1Xmp[1] = 0xe1;
+  writeU16BE(app1Xmp, 2, app1XmpLen);
+  app1Xmp.set(xmpBytes, 4);
+
+  const soi = new Uint8Array([0xff, 0xd8]);
+  const eoi = new Uint8Array([0xff, 0xd9]);
+  return concatUint8([soi, app1Exif, app1Xmp, eoi]);
+}
+
+// ============================================================================
+// 1. js/geo-data.js
+// ============================================================================
+
+test('geo-data: Haversine distances for Chile & Europe segments', () => {
+  const talca = ViajeGeo.findCityByName('Talca');
+  const curico = ViajeGeo.findCityByName('Curicó');
+  const santiago = ViajeGeo.findCityByName('Santiago');
+  const barcelona = ViajeGeo.findCityByName('Barcelona');
+  const madrid = ViajeGeo.findCityByName('Madrid');
+
+  const dTalcaCurico = ViajeGeo.distanceKm(talca, curico);
+  const dCuricoStgo = ViajeGeo.distanceKm(curico, santiago);
+  const dStgoBcn = ViajeGeo.distanceKm(santiago, barcelona);
+  const dBcnMad = ViajeGeo.distanceKm(barcelona, madrid);
+
+  assert.ok(dTalcaCurico >= 60 && dTalcaCurico <= 75, `Talca→Curicó expected 60..75km, got ${dTalcaCurico}`);
+  assert.ok(dCuricoStgo >= 175 && dCuricoStgo <= 205, `Curicó→Santiago expected 175..205km, got ${dCuricoStgo}`);
+  assert.ok(dStgoBcn >= 11050 && dStgoBcn <= 11250, `Santiago→Barcelona expected 11050..11250km, got ${dStgoBcn}`);
+  assert.ok(dBcnMad >= 490 && dBcnMad <= 520, `Barcelona→Madrid expected 490..520km, got ${dBcnMad}`);
+});
+
+test('geo-data: formatDMS for South/West (Chile) and North/East (Europe)', () => {
+  const dmsChile = ViajeGeo.formatDMS(-35.4264, -71.6554);
+  assert.strictEqual(dmsChile, "35°25'S · 71°39'W");
+
+  const dmsBarcelona = ViajeGeo.formatDMS(41.3874, 2.1686);
+  assert.strictEqual(dmsBarcelona, "41°23'N · 2°10'E");
+
+  const dmsRoma = ViajeGeo.formatDMS(41.9028, 12.4964);
+  assert.strictEqual(dmsRoma, "41°54'N · 12°29'E");
+});
+
+test('geo-data: searchCities accent-insensitive search & findCityByName', () => {
+  const resCurico = ViajeGeo.searchCities('curico');
+  assert.ok(resCurico.length > 0);
+  assert.strictEqual(resCurico[0].name, 'Curicó');
+
+  const resParis = ViajeGeo.searchCities('paris');
+  assert.ok(resParis.length > 0);
+  assert.strictEqual(resParis[0].name, 'París');
+
+  assert.strictEqual(ViajeGeo.findCityByName('curico').name, 'Curicó');
+  assert.strictEqual(ViajeGeo.findCityByName('paris').name, 'París');
+  assert.strictEqual(ViajeGeo.findCityByName('Torre Eiffel').name, 'París');
+  assert.strictEqual(ViajeGeo.findCityByName('BCN').name, 'Barcelona');
+  assert.strictEqual(ViajeGeo.findCityByName('Atlántida Imaginaria'), null);
+});
+
+test('geo-data: findNearestCity & gridCellKey spatial bucketing', () => {
+  const nearTalca = ViajeGeo.findNearestCity(-35.43, -71.66);
+  assert.ok(nearTalca && nearTalca.city);
+  assert.strictEqual(nearTalca.city.name, 'Talca');
+  assert.ok(nearTalca.distanceKm < 5);
+
+  const nearBcn = ViajeGeo.findNearestCity(41.4036, 2.1744);
+  assert.strictEqual(nearBcn.city.name, 'Barcelona');
+
+  assert.strictEqual(ViajeGeo.findNearestCity(0, 0, 90), null);
+
+  const cellA = ViajeGeo.gridCellKey(-35.4264, -71.6554, 2);
+  const cellB = ViajeGeo.gridCellKey(-35.4289, -71.6581, 2);
+  assert.strictEqual(cellA, '-35.43,-71.66');
+  assert.strictEqual(cellA, cellB);
+  assert.strictEqual(ViajeGeo.gridCellKey(-0.0001, -0.0001, 2), '0.00,0.00');
+});
+
+// ============================================================================
+// 2. js/journey-engine.js
+// ============================================================================
+
+test('journey-engine: buildJourney groups nearby consecutive photos and preserves round-trip stops', () => {
+  const journey = ViajeEngine.buildJourney({
+    photos: [
+      { id: 'p1', takenAt: '2026-12-10T07:00:00', lat: -35.4264, lng: -71.6554, placeName: 'Talca' },
+      { id: 'p2', takenAt: '2026-12-10T18:00:00', lat: -33.3930, lng: -70.7858, placeName: 'Santiago' },
+      { id: 'p3', takenAt: '2026-12-11T17:00:00', lat: 41.4036, lng: 2.1744, placeName: 'Barcelona' },
+      { id: 'p4', takenAt: '2026-12-12T11:00:00', lat: 41.3851, lng: 2.1833, placeName: 'Barcelona' },
+      { id: 'p5', takenAt: '2026-12-24T09:30:00', lat: -35.4270, lng: -71.6540, placeName: 'Talca' }
+    ]
+  });
+
+  assert.strictEqual(journey.stops.length, 4);
+  assert.strictEqual(journey.stops[0].placeName, 'Talca');
+  assert.strictEqual(journey.stops[0].key, 'talca-1');
+  assert.strictEqual(journey.stops[1].placeName, 'Santiago');
+  assert.strictEqual(journey.stops[2].placeName, 'Barcelona');
+  assert.strictEqual(journey.stops[2].photos.length, 2);
+  assert.strictEqual(journey.stops[3].placeName, 'Talca');
+  assert.strictEqual(journey.stops[3].key, 'talca-2');
+  assert.strictEqual(journey.segments.length, 3);
+});
+
+test('journey-engine: inferTransportMode and stopOverrides.nextTransport override', () => {
+  assert.strictEqual(ViajeEngine.inferTransportMode(12), 'local');
+  assert.strictEqual(ViajeEngine.inferTransportMode(65), 'car');
+  assert.strictEqual(ViajeEngine.inferTransportMode(200), 'bus');
+  assert.strictEqual(ViajeEngine.inferTransportMode(505), 'train');
+  assert.strictEqual(ViajeEngine.inferTransportMode(11150), 'flight');
+
+  const journey = ViajeEngine.buildJourney({
+    photos: [
+      { id: 'a1', takenAt: '2026-12-10T07:00:00', lat: -35.4264, lng: -71.6554, placeName: 'Talca' },
+      { id: 'a2', takenAt: '2026-12-10T08:30:00', lat: -34.9828, lng: -71.2394, placeName: 'Curicó' }
+    ],
+    stopOverrides: {
+      'talca-1': { nextTransport: 'bus' }
+    }
+  });
+
+  assert.strictEqual(journey.segments.length, 1);
+  assert.strictEqual(journey.segments[0].transport, 'bus');
+  assert.strictEqual(journey.segments[0].transportLabel, 'Bus');
+});
+
+test('journey-engine: camera clock calibration, suspicious future date, apply & revert', () => {
+  const deltaMs = ViajeEngine.computeClockDeltaMs('2027-02-26T20:01', '2026-12-28T20:01');
+  assert.strictEqual(deltaMs, -60 * 86400000);
+  assert.strictEqual(ViajeEngine.formatDeltaHuman(deltaMs), '−60 días, 0 h, 0 min');
+  assert.strictEqual(ViajeEngine.formatDeltaHuman(0), '0 min');
+
+  const refNow = Date.parse('2026-12-28T12:00:00Z');
+  assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2027-02-26T20:01:00', refNow), true);
+  assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2026-12-28T20:01:00', refNow), false);
+
+  const photos = [
+    { id: 'f1', camera: 'FUJIFILM X-T5', takenAt: '2027-02-26T20:01:00', rawTakenAt: '2027-02-26T20:01:00' },
+    { id: 'i1', camera: 'Apple iPhone 16 Pro', takenAt: '2026-12-28T20:05:00', rawTakenAt: '2026-12-28T20:05:00' }
+  ];
+
+  const applied = ViajeEngine.applyClockOffsetToPhotos(photos, 'FUJIFILM X-T5', deltaMs);
+  assert.strictEqual(applied.updatedCount, 1);
+  assert.strictEqual(applied.photos[0].rawTakenAt, '2027-02-26T20:01:00');
+  assert.strictEqual(applied.photos[0].takenAt, '2026-12-28T20:01:00');
+  assert.strictEqual(applied.photos[0].timeShiftMs, deltaMs);
+  // iPhone untouched
+  assert.strictEqual(applied.photos[1].takenAt, '2026-12-28T20:05:00');
+  assert.strictEqual(applied.photos[1].timeShiftMs, undefined);
+
+  const reverted = ViajeEngine.revertClockOffsetForCamera(applied.photos, 'FUJIFILM X-T5');
+  assert.strictEqual(reverted.updatedCount, 1);
+  assert.strictEqual(reverted.photos[0].takenAt, '2027-02-26T20:01:00');
+  assert.strictEqual(reverted.photos[0].timeShiftMs, 0);
+  assert.strictEqual(reverted.photos[1].takenAt, '2026-12-28T20:05:00');
+});
+
+test('journey-engine: suggestLocationFromNeighbors nearest-neighbor & midpoint interpolation', () => {
+  // 1. Nearest neighbor after clock calibration
+  const deltaMs = ViajeEngine.computeClockDeltaMs('2027-02-26T20:01', '2026-12-28T20:01');
+  const rawFuji = { id: 'fuji1', camera: 'FUJIFILM X-T5', takenAt: '2027-02-26T20:15:00', rawTakenAt: '2027-02-26T20:15:00' };
+  const calibrated = ViajeEngine.applyClockOffsetToPhotos([rawFuji], 'FUJIFILM X-T5', deltaMs).photos[0];
+  const iphoneRef = {
+    id: 'iph1',
+    camera: 'Apple iPhone 16 Pro',
+    takenAt: '2026-12-28T20:01:00',
+    lat: 40.4168,
+    lng: -3.7038,
+    placeName: 'Madrid'
+  };
+
+  const inherited = ViajeEngine.suggestLocationFromNeighbors(calibrated, [iphoneRef], { maxHours: 6 });
+  assert.ok(inherited);
+  assert.strictEqual(inherited.placeName, 'Madrid');
+  assert.strictEqual(inherited.deltaMinutes, 14);
+  assert.strictEqual(inherited.sourcePhotoId, 'iph1');
+
+  // 2. Midpoint interpolation when bracketed by two GPS photos
+  const target = { id: 'mid', takenAt: '2026-12-11T11:00:00' };
+  const before = { id: 'b1', takenAt: '2026-12-11T10:00:00', lat: 41.3800, lng: 2.1600, placeName: 'Barcelona' };
+  const after = { id: 'b2', takenAt: '2026-12-11T12:00:00', lat: 41.4000, lng: 2.1800, placeName: 'Barcelona' };
+
+  const interp = ViajeEngine.suggestLocationFromNeighbors(target, [before, after], { maxHours: 6 });
+  assert.ok(interp);
+  assert.strictEqual(interp.lat, 41.39);
+  assert.strictEqual(interp.lng, 2.17);
+  assert.strictEqual(interp.placeName, 'Barcelona');
+  assert.ok(interp.reasoning.includes('Interpolado'));
+});
+
+test('journey-engine: buildPhotoFingerprint, sanitizeTripForReadOnly & createSampleTripData', () => {
+  const fp = ViajeEngine.buildPhotoFingerprint('C:\\fotos\\DSCF0104.RAF', 48210340, '2026-12-10T06:45:00');
+  assert.strictEqual(fp, 'dscf0104.raf::48210340::2026-12-10T06:45:00');
+
+  const dirty = {
+    trip: { id: 't1', title: 'Europa', apiKey: 'AIzaSecret', editKey: 'edit-123' },
+    photos: [{ id: 'p1', token: 'tok-xyz', placeName: 'Roma' }],
+    shareSecret: 'dont-leak'
+  };
+  const clean = ViajeEngine.sanitizeTripForReadOnly(dirty);
+  assert.strictEqual(clean.readOnly, true);
+  assert.strictEqual(clean.trip.readOnly, true);
+  assert.strictEqual(clean.trip.apiKey, undefined);
+  assert.strictEqual(clean.trip.editKey, undefined);
+  assert.strictEqual(clean.photos[0].token, undefined);
+  assert.strictEqual(clean.shareSecret, undefined);
+
+  const sample = ViajeEngine.createSampleTripData();
+  const journey = ViajeEngine.buildJourney(sample);
+  assert.strictEqual(journey.stops.length, 7);
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Talca', 'Curicó', 'Santiago', 'Barcelona', 'Madrid', 'París', 'Roma']
+  );
+  assert.deepStrictEqual(
+    journey.segments.map((seg) => seg.transport),
+    ['car', 'bus', 'flight', 'train', 'flight', 'flight']
+  );
+  assert.ok(journey.stats.totalKm > 11000);
+  assert.strictEqual(journey.stats.countryCount, 4);
+});
+
+// ============================================================================
+// 3. js/raw-extractor.js
+// ============================================================================
+
+test('raw-extractor: detectFormatFromBytes including extensionless filenames', () => {
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  assert.strictEqual(ViajeRaw.detectFormatFromBytes(jpegBytes, 'sin_extension').formatLabel, 'JPEG');
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  assert.strictEqual(ViajeRaw.detectFormatFromBytes(pngBytes, 'sin_extension').formatLabel, 'PNG');
+
+  const webpBytes = new Uint8Array(12);
+  writeAscii(webpBytes, 0, 'RIFF');
+  writeAscii(webpBytes, 8, 'WEBP');
+  assert.strictEqual(ViajeRaw.detectFormatFromBytes(webpBytes, 'sin_extension').formatLabel, 'WEBP');
+
+  const heicBytes = new Uint8Array(12);
+  writeAscii(heicBytes, 4, 'ftypheic');
+  assert.strictEqual(ViajeRaw.detectFormatFromBytes(heicBytes, 'sin_extension').formatLabel, 'HEIC');
+
+  const cr3Bytes = new Uint8Array(12);
+  writeAscii(cr3Bytes, 4, 'ftypcrx ');
+  const cr3Fmt = ViajeRaw.detectFormatFromBytes(cr3Bytes, 'sin_extension');
+  assert.strictEqual(cr3Fmt.formatLabel, 'RAW (.CR3)');
+  assert.strictEqual(cr3Fmt.isRaw, true);
+
+  const rafBytes = new Uint8Array(20);
+  writeAscii(rafBytes, 0, 'FUJIFILMCCD-RAW');
+  const rafFmt = ViajeRaw.detectFormatFromBytes(rafBytes, 'sin_extension');
+  assert.strictEqual(rafFmt.formatLabel, 'RAW (.RAF)');
+  assert.strictEqual(rafFmt.isRaw, true);
+
+  const tiffBytes = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]);
+  assert.strictEqual(ViajeRaw.detectFormatFromBytes(tiffBytes, 'sin_extension').formatLabel, 'TIFF / RAW');
+  const arwFmt = ViajeRaw.detectFormatFromBytes(tiffBytes, 'DSC04812.ARW');
+  assert.strictEqual(arwFmt.formatLabel, 'RAW (.ARW)');
+  assert.strictEqual(arwFmt.isRaw, true);
+});
+
+test('raw-extractor: extractEmbeddedJpeg on synthetic RAF, CR3 (PRVW box), and TIFF/ARW', () => {
+  // 1. Synthetic Fujifilm .RAF
+  const rafJpeg = buildSyntheticJpeg(3200, 0x33);
+  const rafHeader = new Uint8Array(128);
+  writeAscii(rafHeader, 0, 'FUJIFILMCCD-RAW');
+  writeU32BE(rafHeader, 84, 128);
+  writeU32BE(rafHeader, 88, rafJpeg.length);
+  const rafFile = concatUint8([rafHeader, rafJpeg]);
+  const extractedRaf = ViajeRaw.extractEmbeddedJpeg(rafFile);
+  assert.ok(extractedRaf);
+  assert.strictEqual(extractedRaf.length, rafJpeg.length);
+  assert.strictEqual(extractedRaf[16], 0x33);
+
+  // 2. Synthetic Canon .CR3 with THMB (smaller) and PRVW (larger) inside moov -> uuid
+  const ftyp = buildIsoBox('ftyp', Buffer.from('crx \x00\x00\x00\x00crx ', 'latin1'));
+  const smallThumb = buildSyntheticJpeg(2400, 0x11);
+  const largePrvw = buildSyntheticJpeg(5200, 0x44);
+  const thmbBox = buildIsoBox('THMB', smallThumb);
+  const prvwBox = buildIsoBox('PRVW', largePrvw);
+  const uuidPayload = concatUint8([new Uint8Array(16), thmbBox, prvwBox]);
+  const uuidBox = buildIsoBox('uuid', uuidPayload);
+  const moovBox = buildIsoBox('moov', uuidBox);
+  const cr3File = concatUint8([ftyp, moovBox]);
+  const extractedCr3 = ViajeRaw.extractEmbeddedJpeg(cr3File);
+  assert.ok(extractedCr3);
+  assert.strictEqual(extractedCr3.length, largePrvw.length);
+  assert.strictEqual(extractedCr3[16], 0x44);
+
+  // 3. Synthetic TIFF/ARW with small thumbnail + large embedded JPEG (must extract large preview!)
+  const tiffHead = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const tinyThumb = buildSyntheticJpeg(700, 0x12);
+  const mediumThumb = buildSyntheticJpeg(2500, 0x22);
+  const fullPreview = buildSyntheticJpeg(6400, 0x55);
+  const arwFile = concatUint8([tiffHead, tinyThumb, mediumThumb, fullPreview]);
+  const extractedArw = ViajeRaw.extractEmbeddedJpeg(arwFile);
+  assert.ok(extractedArw);
+  assert.strictEqual(extractedArw.length, fullPreview.length);
+  assert.strictEqual(extractedArw[16], 0x55);
+});
+
+test('raw-extractor: parseBasicExif on synthetic JPEG with TIFF EXIF (S/W GPS) and XMP City', () => {
+  const jpegBytes = buildSyntheticJpegWithExifAndXmp('Talca', 'Chile');
+  const exif = ViajeRaw.parseBasicExif(jpegBytes);
+
+  assert.strictEqual(exif.make, 'FUJIFILM');
+  assert.strictEqual(exif.model, 'X-T5');
+  assert.strictEqual(exif.camera, 'FUJIFILM X-T5');
+  assert.strictEqual(exif.takenAt, '2026-12-10T06:45:00');
+  assert.strictEqual(exif.focalLength, 23);
+  assert.strictEqual(exif.fNumber, 4);
+  assert.strictEqual(exif.exposureTime, '1/250s');
+  assert.strictEqual(exif.iso, 200);
+  assert.ok(exif.lat < -35.42 && exif.lat > -35.43, `Expected Talca lat ~ -35.4264, got ${exif.lat}`);
+  assert.ok(exif.lng < -71.65 && exif.lng > -71.66, `Expected Talca lng ~ -71.6554, got ${exif.lng}`);
+  assert.strictEqual(exif.xmpCity, 'Talca');
+  assert.strictEqual(exif.xmpCountry, 'Chile');
+});
+
+test('raw-extractor: parseFilenameHints dates and city names', () => {
+  const h1 = ViajeRaw.parseFilenameHints('IDG_20261227_182623_680.jpg');
+  assert.strictEqual(h1.takenAt, '2026-12-27T18:26:23');
+
+  const h2 = ViajeRaw.parseFilenameHints('IMG_20261211_152010.jpg');
+  assert.strictEqual(h2.takenAt, '2026-12-11T15:20:10');
+
+  const h3 = ViajeRaw.parseFilenameHints('WhatsApp Image 2026-12-11 at 16.05.12.jpeg');
+  assert.strictEqual(h3.takenAt, '2026-12-11T16:05:12');
+
+  const h4 = ViajeRaw.parseFilenameHints('DSCF0512_Barcelona_2026-12-11.RAF');
+  assert.strictEqual(h4.takenAt, '2026-12-11T12:00:00');
+  assert.strictEqual(h4.cityHint, 'Barcelona');
+  assert.strictEqual(h4.placeName, 'Barcelona');
+  assert.strictEqual(h4.city.code, 'BCN');
+});
+
+// ============================================================================
+// 4. js/location-detector.js
+// ============================================================================
+
+test('location-detector: Level 1 EXIF GPS (99%), XMP city (86%), & suspiciousFutureClock', async () => {
+  const resExif = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-exif',
+      lat: -35.4264,
+      lng: -71.6554,
+      takenAt: '2027-02-26T20:01:00'
+    },
+    {}
+  );
+  assert.strictEqual(resExif.resolved, true);
+  assert.strictEqual(resExif.needsConfirmation, false);
+  assert.strictEqual(resExif.level, 1);
+  assert.strictEqual(resExif.candidate.confidence, 0.99);
+  assert.strictEqual(resExif.candidate.locationSource, 'exif');
+  assert.strictEqual(resExif.candidate.city, 'Talca');
+  assert.strictEqual(resExif.suspiciousFutureClock, true);
+
+  const resXmp = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-xmp',
+      xmpCity: 'Barcelona',
+      takenAt: '2026-12-11T17:10:00'
+    },
+    {}
+  );
+  assert.strictEqual(resXmp.resolved, true);
+  assert.strictEqual(resXmp.needsConfirmation, false);
+  assert.strictEqual(resXmp.level, 1);
+  assert.strictEqual(resXmp.candidate.confidence, 0.86);
+  assert.strictEqual(resXmp.candidate.locationSource, 'xmp');
+  assert.strictEqual(resXmp.candidate.city, 'Barcelona');
+  assert.strictEqual(resXmp.suspiciousFutureClock, false);
+});
+
+test('location-detector: Level 2 temporal resolution after camera clock calibration', async () => {
+  const deltaMs = ViajeEngine.computeClockDeltaMs('2027-02-26T20:01', '2026-12-28T20:01');
+  const rawFuji = {
+    id: 'fuji-paris',
+    camera: 'FUJIFILM X-T5',
+    takenAt: '2027-02-26T20:01:00',
+    rawTakenAt: '2027-02-26T20:01:00'
+  };
+  const calibrated = ViajeEngine.applyClockOffsetToPhotos([rawFuji], 'FUJIFILM X-T5', deltaMs).photos[0];
+  const locatedPhotos = [
+    {
+      id: 'iphone-paris',
+      camera: 'Apple iPhone 16 Pro',
+      takenAt: '2026-12-28T19:45:00',
+      lat: 48.8566,
+      lng: 2.3522,
+      placeName: 'París',
+      country: 'Francia',
+      countryCode: 'FR'
+    }
+  ];
+
+  const res = await ViajeDetector.detectLocationCascade(calibrated, { locatedPhotos });
+  assert.strictEqual(res.resolved, true);
+  assert.strictEqual(res.level, 2);
+  assert.strictEqual(res.candidate.locationSource, 'temporal');
+  assert.strictEqual(res.candidate.city, 'París');
+  assert.strictEqual(res.candidate.deltaMinutes, 16);
+  assert.ok(res.candidate.confidence >= 0.85);
+});
+
+test('location-detector: Level 3 visual cosine similarity (>= 0.82) & mocked Gemini Flash Vision API', async () => {
+  // 3A: Compute real visual signature via ViajeExif from synthetic ImageData and verify similarity >= 0.82
+  const w = 48;
+  const h = 48;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = y < 24 ? 40 : 210;
+      rgba[idx + 1] = y < 24 ? 110 : 140;
+      rgba[idx + 2] = y < 24 ? 220 : 80;
+      rgba[idx + 3] = 255;
+    }
+  }
+  const sig = ViajeExif.computeVisualSignature({ data: rgba, width: w, height: h });
+  assert.strictEqual(sig.length, 16);
+  assert.ok(ViajeExif.cosineSimilarity(sig, sig) >= 0.99);
+
+  const resSim = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-sim',
+      fileName: 'IMG_001.jpg',
+      takenAt: '2026-12-20T12:00:00',
+      visualSignature: sig
+    },
+    {
+      locatedPhotos: [
+        {
+          id: 'ref-madrid',
+          takenAt: '2026-12-10T12:00:00', // > 6h away so Level 2 misses
+          lat: 40.4168,
+          lng: -3.7038,
+          city: 'Madrid',
+          country: 'España',
+          visualSignature: sig
+        }
+      ]
+    }
+  );
+  assert.strictEqual(resSim.resolved, false);
+  assert.strictEqual(resSim.needsConfirmation, true);
+  assert.strictEqual(resSim.level, 3);
+  assert.strictEqual(resSim.status, 'suggested');
+  assert.strictEqual(resSim.candidate.locationSource, 'visual_similarity');
+  assert.ok(resSim.candidate.similarity >= 0.82);
+  assert.strictEqual(resSim.candidate.city, 'Madrid');
+
+  // 3C: Mocked Gemini Flash Vision API structured JSON response
+  const mockFetch = async (url, init) => {
+    assert.ok(url.includes('generativelanguage.googleapis.com'));
+    assert.strictEqual(init.method, 'POST');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    city: 'Roma',
+                    country: 'Italia',
+                    landmark: 'Coliseo',
+                    lat: 41.8902,
+                    lng: 12.4922,
+                    confidence: 0.91,
+                    visualClues: 'Arcos de travertino y estructura elíptica del Anfiteatro Flavio.'
+                  })
+                }
+              ]
+            }
+          }
+        ]
+      })
+    };
+  };
+
+  const resAi = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-ai',
+      fileName: 'DSC09999.ARW',
+      takenAt: '2026-12-23T16:50:00'
+    },
+    {
+      enableVisionAI: true,
+      geminiApiKey: 'test-gemini-key',
+      aiThumbBase64: 'dGVzdA==',
+      fetchFn: mockFetch
+    }
+  );
+  assert.strictEqual(resAi.resolved, false);
+  assert.strictEqual(resAi.needsConfirmation, true);
+  assert.strictEqual(resAi.level, 3);
+  assert.strictEqual(resAi.status, 'suggested');
+  assert.strictEqual(resAi.candidate.locationSource, 'vision_ai');
+  assert.strictEqual(resAi.candidate.city, 'Roma');
+  assert.strictEqual(resAi.candidate.landmark, 'Coliseo');
+  assert.strictEqual(resAi.candidate.editable, true);
+});
+
+test('location-detector: Level 4 ask_user fallback when all signals are absent', async () => {
+  const res = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-unknown',
+      fileName: 'sin_pistas.jpg',
+      takenAt: '2026-12-22T10:00:00'
+    },
+    {
+      locatedPhotos: [],
+      tripStops: [{ city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.9028, lng: 12.4964 }]
+    }
+  );
+  assert.strictEqual(res.resolved, false);
+  assert.strictEqual(res.needsConfirmation, true);
+  assert.strictEqual(res.level, 4);
+  assert.strictEqual(res.status, 'ask_user');
+  assert.strictEqual(res.candidate, null);
+  assert.ok(Array.isArray(res.quickCandidates) && res.quickCandidates.length > 0);
+  assert.strictEqual(res.quickCandidates[0].city, 'Roma');
+});
+
+// ============================================================================
+// 5. js/storage.js
+// ============================================================================
+
+test('storage: in-memory fallback round-trip, readOnly sanitization & backup import/export', async () => {
+  await ViajeStorage.clearAll();
+
+  await ViajeStorage.saveTrip({
+    id: 'trip-test-1',
+    title: 'Bitácora de Prueba',
+    apiKey: 'secret-api-key',
+    editKey: 'secret-edit-key',
+    userId: 'user-123'
+  });
+
+  const thumbBytes = new Uint8Array([1, 2, 3, 4, 5]);
+  const fullBytes = new Uint8Array([10, 20, 30, 40, 50, 60]);
+  const thumbBlob = typeof Blob !== 'undefined'
+    ? new Blob([thumbBytes], { type: 'image/webp' })
+    : { type: 'image/webp', bytes: thumbBytes };
+  const fullBlob = typeof Blob !== 'undefined'
+    ? new Blob([fullBytes], { type: 'image/webp' })
+    : { type: 'image/webp', bytes: fullBytes };
+
+  await ViajeStorage.putPhoto(
+    {
+      id: 'photo-1',
+      fileName: 'IMG_001.jpg',
+      lat: 41.3874,
+      lng: 2.1686,
+      placeName: 'Barcelona',
+      userId: 'user-123',
+      token: 'leak-token'
+    },
+    { thumbBlob, fullBlob }
+  );
+
+  await ViajeStorage.putNote({
+    id: 'note-public',
+    title: 'Catedral del Mar',
+    body: 'Entrada gratuita por la mañana.',
+    isPrivate: false,
+    userId: 'user-123'
+  });
+  await ViajeStorage.putNote({
+    id: 'note-private',
+    title: 'Clave candado maleta',
+    body: '0000',
+    isPrivate: true
+  });
+
+  const roBundle = await ViajeStorage.exportBackupBundle({ readOnly: true });
+  assert.strictEqual(roBundle.readOnly, true);
+  assert.strictEqual(roBundle.trip.apiKey, undefined);
+  assert.strictEqual(roBundle.trip.editKey, undefined);
+  assert.strictEqual(roBundle.trip.userId, undefined);
+  assert.strictEqual(roBundle.photos.length, 1);
+  assert.strictEqual(roBundle.photos[0].token, undefined);
+  assert.strictEqual(roBundle.photos[0].userId, undefined);
+  assert.strictEqual(roBundle.notes.length, 1);
+  assert.strictEqual(roBundle.notes[0].id, 'note-public');
+  assert.ok(roBundle.photoBlobs['photo-1'].thumbDataUrl.startsWith('data:image/webp;base64,'));
+  assert.ok(roBundle.photoBlobs['photo-1'].fullDataUrl.startsWith('data:image/webp;base64,'));
+
+  await ViajeStorage.clearAll();
+  const emptyState = await ViajeStorage.loadAll();
+  assert.strictEqual(emptyState.trip, null);
+  assert.strictEqual(emptyState.photos.length, 0);
+
+  const imported = await ViajeStorage.importBackupBundle(roBundle);
+  assert.strictEqual(imported.trip.title, 'Bitácora de Prueba');
+  assert.strictEqual(imported.photos.length, 1);
+  assert.strictEqual(imported.photos[0].placeName, 'Barcelona');
+  assert.strictEqual(imported.notes.length, 1);
+  assert.strictEqual(imported.notes[0].id, 'note-public');
+
+  const restoredBlobs = await ViajeStorage.getPhotoBlobs('photo-1');
+  assert.ok(restoredBlobs && restoredBlobs.thumbBlob && restoredBlobs.fullBlob);
+  const restoredThumbDataUrl = await ViajeStorage.blobToDataUrl(restoredBlobs.thumbBlob);
+  assert.strictEqual(restoredThumbDataUrl, roBundle.photoBlobs['photo-1'].thumbDataUrl);
+});
+
+// ============================================================================
+// Runner
+// ============================================================================
+
+async function runAll() {
+  let passed = 0;
+  let failed = 0;
+
+  for (let i = 0; i < tests.length; i++) {
+    const t = tests[i];
+    try {
+      await t.fn();
+      passed += 1;
+      console.log(`PASS  ${t.name}`);
+    } catch (err) {
+      failed += 1;
+      console.error(`FAIL  ${t.name}`);
+      console.error(err && err.stack ? err.stack : err);
+    }
+  }
+
+  console.log(`\nResumen: ${passed} pasaron, ${failed} fallaron (total ${tests.length}).`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+runAll();
