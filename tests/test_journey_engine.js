@@ -1606,7 +1606,7 @@ test('geo-data: searchCitiesOnline ranks European Roma above Rome, GA and omits 
   assert.strictEqual(dusResults[0].flag, '🇩🇪');
 });
 
-test('journey-engine: parent-child excursion grouping in matchItineraryRange & clean subDestinations in buildJourney', () => {
+test('journey-engine: parent-child excursion keeps child stop visible in matchItineraryRange & synthesizes return-to-base in buildJourney', () => {
   const madridRange = {
     id: 'r-madrid',
     placeName: 'Madrid',
@@ -1625,6 +1625,7 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
     lat: 39.8628,
     lng: -4.0273,
     parentRangeId: 'r-madrid',
+    arrivalTransport: 'train',
     startAt: '2026-12-15T09:00:00',
     endAt: '2026-12-15T19:00:00'
   };
@@ -1636,18 +1637,20 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
   assert.strictEqual(madridMatch.city, 'Madrid');
   assert.strictEqual(madridMatch.subPlace, '');
   assert.strictEqual(madridMatch.parentRangeId, null);
+  assert.strictEqual(madridMatch.parentPlaceName, null);
 
   const toledoMatch = ViajeEngine.matchItineraryRange('2026-12-15T12:30:00', ranges);
   assert.ok(toledoMatch);
   assert.strictEqual(toledoMatch.rangeId, 'r-toledo');
   assert.strictEqual(toledoMatch.parentRangeId, 'r-madrid');
-  assert.strictEqual(toledoMatch.placeName, 'Madrid');
-  assert.strictEqual(toledoMatch.city, 'Madrid');
-  assert.strictEqual(toledoMatch.subPlace, 'Toledo');
+  assert.strictEqual(toledoMatch.parentPlaceName, 'Madrid');
+  assert.strictEqual(toledoMatch.placeName, 'Toledo');
+  assert.strictEqual(toledoMatch.city, 'Toledo');
+  assert.strictEqual(toledoMatch.subPlace, '');
   assert.ok(Math.abs(toledoMatch.lat - 39.8628) < 0.001);
   assert.ok(Math.abs(toledoMatch.lng - (-4.0273)) < 0.001);
 
-  // Child without coordinates falls back to parent coordinates
+  // Child without coordinates falls back to parent coordinates while keeping its own placeName
   const childNoCoords = [
     madridRange,
     {
@@ -1660,13 +1663,14 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
   ];
   const fallbackMatch = ViajeEngine.matchItineraryRange('2026-12-16T11:00:00', childNoCoords);
   assert.ok(fallbackMatch);
-  assert.strictEqual(fallbackMatch.placeName, 'Madrid');
-  assert.strictEqual(fallbackMatch.subPlace, 'Excursión Sierra');
+  assert.strictEqual(fallbackMatch.placeName, 'Excursión Sierra');
   assert.strictEqual(fallbackMatch.parentRangeId, 'r-madrid');
+  assert.strictEqual(fallbackMatch.parentPlaceName, 'Madrid');
   assert.ok(Math.abs(fallbackMatch.lat - 40.4168) < 0.001);
 
-  // buildJourney groups Madrid + Toledo photos into 1 clean stop 'Madrid' with subDestinations
+  // buildJourney keeps Toledo visible, preserves subDestinations on Madrid, and synthesizes Madrid (regreso) before Barcelona
   const journey = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
     photos: [
       {
         id: 'mad-1',
@@ -1684,6 +1688,7 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
         lat: 40.4200,
         lng: -3.6887,
         placeName: 'Madrid',
+        subPlace: 'Parque del Retiro',
         country: 'España',
         countryCode: 'ES'
       },
@@ -1695,7 +1700,8 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
         placeName: toledoMatch.placeName,
         subPlace: toledoMatch.subPlace,
         country: toledoMatch.country,
-        countryCode: toledoMatch.countryCode
+        countryCode: toledoMatch.countryCode,
+        rangeId: toledoMatch.rangeId
       },
       {
         id: 'bcn-1',
@@ -1709,20 +1715,35 @@ test('journey-engine: parent-child excursion grouping in matchItineraryRange & c
     ]
   });
 
-  assert.strictEqual(journey.stops.length, 2);
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Madrid', 'Toledo', 'Madrid', 'Barcelona']
+  );
+
   const madridStop = journey.stops[0];
   assert.strictEqual(madridStop.placeName, 'Madrid');
   assert.strictEqual(madridStop.title, 'Madrid');
-  assert.ok(!madridStop.placeName.includes('+'));
-  assert.ok(!madridStop.title.includes('+'));
-  assert.strictEqual(madridStop.photos.length, 3);
+  assert.strictEqual(madridStop.photos.length, 2);
   assert.deepStrictEqual(madridStop.subDestinations, [
-    { label: 'Madrid ciudad', count: 2, isMain: true },
-    { label: 'Toledo', count: 1, isMain: false }
+    { label: 'Madrid ciudad', count: 1, isMain: true },
+    { label: 'Parque del Retiro', count: 1, isMain: false }
   ]);
 
+  const toledoStop = journey.stops[1];
+  assert.strictEqual(toledoStop.placeName, 'Toledo');
+  assert.strictEqual(toledoStop.isExcursion, true);
+  assert.strictEqual(toledoStop.parentStopName, 'Madrid');
+  assert.strictEqual(toledoStop.parentRangeId, 'r-madrid');
+  assert.strictEqual(toledoStop.photos.length, 1);
+
+  const returnStop = journey.stops[2];
+  assert.strictEqual(returnStop.placeName, 'Madrid');
+  assert.strictEqual(returnStop.isReturnToBase, true);
+  assert.strictEqual(returnStop.returnFrom, 'Toledo');
+  assert.strictEqual(returnStop.photos.length, 0);
+
   // Single-place stop stays uncluttered
-  const bcnStop = journey.stops[1];
+  const bcnStop = journey.stops[3];
   assert.strictEqual(bcnStop.placeName, 'Barcelona');
   assert.deepStrictEqual(bcnStop.subDestinations, []);
 });
@@ -1830,8 +1851,8 @@ test('journey-engine: findNearbyParentRange suggests Madrid for Toledo (<= 90km)
   assert.strictEqual(nearBarcelona, null);
 });
 
-test('journey-engine: buildJourney folds already-located GPS Toledo photo into Madrid parent range (Madrid -> Londres)', () => {
-  const ranges = [
+test('journey-engine: excursion Toledo nested in Madrid synthesizes Toledo -> Madrid (regreso) -> Londres', () => {
+  const nestedRangesNoParentId = [
     {
       id: 'r-madrid',
       placeName: 'Madrid',
@@ -1839,8 +1860,9 @@ test('journey-engine: buildJourney folds already-located GPS Toledo photo into M
       countryCode: 'ES',
       lat: 40.4168,
       lng: -3.7038,
-      startAt: '2026-12-13T00:00:00',
-      endAt: '2026-12-15T12:00:00'
+      startAt: '2026-12-12T10:00:00',
+      endAt: '2026-12-15T16:20:00',
+      arrivalTransport: 'train'
     },
     {
       id: 'r-toledo',
@@ -1849,9 +1871,9 @@ test('journey-engine: buildJourney folds already-located GPS Toledo photo into M
       countryCode: 'ES',
       lat: 39.8628,
       lng: -4.0273,
-      parentRangeId: 'r-madrid',
-      startAt: '2026-12-14T08:00:00',
-      endAt: '2026-12-14T16:00:00'
+      startAt: '2026-12-14T00:50:00',
+      endAt: '2026-12-14T16:20:00',
+      arrivalTransport: 'bus'
     },
     {
       id: 'r-londres',
@@ -1860,59 +1882,118 @@ test('journey-engine: buildJourney folds already-located GPS Toledo photo into M
       countryCode: 'GB',
       lat: 51.5074,
       lng: -0.1278,
-      startAt: '2026-12-15T18:00:00',
-      endAt: '2026-12-18T22:00:00'
+      startAt: '2026-12-15T18:50:00',
+      endAt: '2026-12-21T15:04:00',
+      arrivalTransport: 'flight'
     }
   ];
 
-  const journey = ViajeEngine.buildJourney({
-    itineraryRanges: ranges,
+  const basePhotos = [
+    {
+      id: 'gps-madrid',
+      takenAt: '2026-12-13T11:00:00',
+      lat: 40.4168,
+      lng: -3.7038,
+      placeName: 'Madrid',
+      country: 'España',
+      countryCode: 'ES',
+      locationSource: 'exif'
+    },
+    {
+      id: 'gps-toledo',
+      takenAt: '2026-12-14T12:00:00',
+      lat: 39.8628,
+      lng: -4.0273,
+      placeName: 'Toledo',
+      country: 'España',
+      countryCode: 'ES',
+      locationSource: 'exif'
+    },
+    {
+      id: 'gps-londres',
+      takenAt: '2026-12-16T10:00:00',
+      lat: 51.5074,
+      lng: -0.1278,
+      placeName: 'Londres',
+      country: 'Reino Unido',
+      countryCode: 'GB',
+      locationSource: 'exif'
+    }
+  ];
+
+  // Case 1: Overlapping/nested range WITHOUT explicit parentRangeId and NO photo in Madrid after Toledo
+  const jNested = ViajeEngine.buildJourney({
+    itineraryRanges: nestedRangesNoParentId,
+    photos: basePhotos
+  });
+
+  assert.deepStrictEqual(
+    jNested.stops.map((s) => s.placeName),
+    ['Madrid', 'Toledo', 'Madrid', 'Londres']
+  );
+  assert.deepStrictEqual(
+    jNested.stops.map((s) => s.indexLabel),
+    ['01', '02', '03', '04']
+  );
+  assert.deepStrictEqual(
+    jNested.stops.map((s) => s.key),
+    ['madrid-1', 'toledo-1', 'madrid-2', 'londres-1']
+  );
+
+  assert.strictEqual(jNested.stops[1].isExcursion, true);
+  assert.strictEqual(jNested.stops[1].parentStopName, 'Madrid');
+  assert.strictEqual(jNested.stops[1].parentRangeId, 'r-madrid');
+
+  assert.strictEqual(jNested.stops[2].isReturnToBase, true);
+  assert.strictEqual(jNested.stops[2].returnFrom, 'Toledo');
+  assert.strictEqual(jNested.stops[2].photos.length, 0);
+  assert.strictEqual(jNested.stops[2].notes.length, 0);
+
+  assert.strictEqual(jNested.segments.length, 3);
+  assert.strictEqual(jNested.segments[0].fromPlaceName, 'Madrid');
+  assert.strictEqual(jNested.segments[0].toPlaceName, 'Toledo');
+  assert.strictEqual(jNested.segments[0].transport, 'bus');
+
+  assert.strictEqual(jNested.segments[1].fromPlaceName, 'Toledo');
+  assert.strictEqual(jNested.segments[1].toPlaceName, 'Madrid');
+  assert.strictEqual(jNested.segments[1].transport, 'bus');
+
+  assert.strictEqual(jNested.segments[2].fromPlaceName, 'Madrid');
+  assert.strictEqual(jNested.segments[2].toPlaceName, 'Londres');
+  assert.strictEqual(jNested.segments[2].transport, 'flight');
+
+  // Case 2: Explicit parentRangeId with photo taken back in Madrid after Toledo -> no duplicate return stop
+  const explicitRanges = nestedRangesNoParentId.map((r) =>
+    r.id === 'r-toledo' ? Object.assign({}, r, { parentRangeId: 'r-madrid', arrivalTransport: 'train' }) : r
+  );
+  const jWithReturnPhoto = ViajeEngine.buildJourney({
+    itineraryRanges: explicitRanges,
     photos: [
+      ...basePhotos,
       {
-        id: 'gps-toledo',
-        takenAt: '2026-12-14T12:00:00',
-        lat: 39.8628,
-        lng: -4.0273,
-        placeName: 'Toledo',
-        country: 'España',
-        countryCode: 'ES',
-        locationSource: 'exif'
-      },
-      {
-        id: 'gps-madrid',
-        takenAt: '2026-12-14T18:00:00',
+        id: 'gps-madrid-after',
+        takenAt: '2026-12-14T20:00:00',
         lat: 40.4168,
         lng: -3.7038,
         placeName: 'Madrid',
         country: 'España',
         countryCode: 'ES',
         locationSource: 'exif'
-      },
-      {
-        id: 'gps-londres',
-        takenAt: '2026-12-15T20:00:00',
-        lat: 51.5074,
-        lng: -0.1278,
-        placeName: 'Londres',
-        country: 'Reino Unido',
-        countryCode: 'GB',
-        locationSource: 'exif'
       }
     ]
   });
 
   assert.deepStrictEqual(
-    journey.stops.map((s) => s.placeName),
-    ['Madrid', 'Londres']
+    jWithReturnPhoto.stops.map((s) => s.placeName),
+    ['Madrid', 'Toledo', 'Madrid', 'Londres']
   );
-  assert.strictEqual(journey.segments.length, 1);
-  assert.strictEqual(journey.segments[0].fromName, 'Madrid');
-  assert.strictEqual(journey.segments[0].toName, 'Londres');
-  assert.strictEqual(journey.stops[0].photos.length, 2);
-  assert.deepStrictEqual(journey.stops[0].subDestinations, [
-    { label: 'Madrid ciudad', count: 1, isMain: true },
-    { label: 'Toledo', count: 1, isMain: false }
-  ]);
+  assert.ok(!jWithReturnPhoto.stops[2].isReturnToBase);
+  assert.strictEqual(jWithReturnPhoto.stops[2].photos.length, 1);
+  assert.strictEqual(jWithReturnPhoto.segments[0].transport, 'train');
+  assert.strictEqual(jWithReturnPhoto.segments[1].transport, 'train');
+  assert.strictEqual(jWithReturnPhoto.segments[2].fromPlaceName, 'Madrid');
+  assert.strictEqual(jWithReturnPhoto.segments[2].toPlaceName, 'Londres');
+  assert.strictEqual(jWithReturnPhoto.segments[2].transport, 'flight');
 });
 
 test('journey-engine: arrivalTransport on itineraryRanges and stableLegKey in stopOverrides survive inserted stops', () => {
