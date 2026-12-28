@@ -819,8 +819,14 @@
 
   function setDesktopPanels(showRail, showJournal) {
     state.desktopPanels = { rail: showRail, journal: showJournal };
-    $('route-rail').classList.toggle('collapsed', !showRail);
-    $('journal-sheet').classList.toggle('collapsed', !showJournal);
+    const rail = $('route-rail');
+    const journal = $('journal-sheet');
+    rail.classList.remove('sheet-dragging');
+    journal.classList.remove('sheet-dragging');
+    rail.style.transform = '';
+    journal.style.transform = '';
+    rail.classList.toggle('collapsed', !showRail);
+    journal.classList.toggle('collapsed', !showJournal);
     $('btn-toggle-rail').classList.toggle('is-active', showRail);
     $('btn-toggle-journal').classList.toggle('is-active', showJournal);
   }
@@ -828,8 +834,14 @@
   function setMobileView(view) {
     state.mobileView = view;
     const tourPlaying = state.globe ? state.globe.isTourPlaying() : false;
-    $('route-rail').classList.toggle('collapsed', view !== 'route');
-    $('journal-sheet').classList.toggle('collapsed', view !== 'journal');
+    const rail = $('route-rail');
+    const journal = $('journal-sheet');
+    rail.classList.remove('sheet-dragging');
+    journal.classList.remove('sheet-dragging');
+    rail.style.transform = '';
+    journal.style.transform = '';
+    rail.classList.toggle('collapsed', view !== 'route');
+    journal.classList.toggle('collapsed', view !== 'journal');
     $('mobile-zoom-stack').classList.toggle('hidden-zoom', tourPlaying);
 
     document.querySelectorAll('.m-tab[data-mtab]').forEach((btn) => {
@@ -837,6 +849,188 @@
       btn.classList.toggle('active', btn.dataset.mtab === view);
     });
     renderMobilePeekCard();
+  }
+
+  function attachSheetSwipeDismiss(sheetEl, onDismiss) {
+    if (!sheetEl || typeof onDismiss !== 'function') return;
+
+    let gesture = null;
+
+    function isInteractiveTarget(target) {
+      if (!target || typeof target.closest !== 'function') return false;
+      if (target.closest('.sheet-handle')) return false;
+      return Boolean(target.closest('button, a, input, select, textarea, label, [role="button"], .stepper-btn'));
+    }
+
+    function getScrollEl() {
+      return sheetEl.querySelector('.rail-scroll, .journal-scroll');
+    }
+
+    function canStartAt(target) {
+      if (!isMobile() || sheetEl.classList.contains('collapsed')) return null;
+      if (isInteractiveTarget(target)) return null;
+      const isHandle = Boolean(target && target.closest && target.closest('.sheet-handle'));
+      const isHeader = Boolean(target && target.closest && target.closest('.panel-head, .stop-hero'));
+      const scrollEl = getScrollEl();
+      const scrollAtTop = !scrollEl || scrollEl.scrollTop <= 0;
+      const insideScroll = Boolean(scrollEl && target && scrollEl.contains(target));
+
+      if (!isHandle && !isHeader && !scrollAtTop) return null;
+      if (!isHandle && insideScroll && !scrollAtTop) return null;
+
+      return { isHandle, isHeader, scrollEl };
+    }
+
+    function beginGesture(clientX, clientY, target, meta) {
+      const info = canStartAt(target);
+      if (!info) return null;
+      const now = performance.now();
+      return Object.assign({
+        startX: clientX,
+        startY: clientY,
+        lastY: clientY,
+        lastTime: now,
+        lastMoveTime: now,
+        dx: 0,
+        dy: 0,
+        maxAbsDy: 0,
+        vy: 0,
+        dragging: false,
+        cancelled: false,
+        touchId: null,
+        pointerId: null
+      }, info, meta || {});
+    }
+
+    function updateMove(clientX, clientY, eventForPrevent) {
+      if (!gesture || gesture.cancelled) return;
+      const dx = clientX - gesture.startX;
+      const dy = clientY - gesture.startY;
+      gesture.dx = dx;
+      gesture.dy = dy;
+      if (Math.abs(dy) > gesture.maxAbsDy) gesture.maxAbsDy = Math.abs(dy);
+
+      const scrollTopOk = !gesture.scrollEl || gesture.scrollEl.scrollTop <= 0 || !gesture.scrollEl.contains(gesture.target);
+
+      if (!gesture.dragging) {
+        if (!gesture.isHandle && (dy < -4 || (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8))) {
+          gesture.cancelled = true;
+          return;
+        }
+        if (dy > 0 && scrollTopOk && eventForPrevent && eventForPrevent.cancelable) {
+          eventForPrevent.preventDefault();
+        }
+        const threshold = (gesture.isHandle || gesture.isHeader) ? 3 : 6;
+        if (dy > threshold && dy >= Math.abs(dx) * 0.8 && scrollTopOk) {
+          gesture.dragging = true;
+          sheetEl.classList.add('sheet-dragging');
+        }
+      }
+
+      if (gesture.dragging) {
+        if (eventForPrevent && eventForPrevent.cancelable) {
+          eventForPrevent.preventDefault();
+        }
+        const now = performance.now();
+        const dt = now - gesture.lastTime;
+        if (dt >= 4) {
+          gesture.vy = (clientY - gesture.lastY) / dt;
+          gesture.lastY = clientY;
+          gesture.lastTime = now;
+        }
+        gesture.lastMoveTime = now;
+        sheetEl.style.transform = `translateY(${Math.max(0, dy)}px)`;
+      } else {
+        gesture.lastY = clientY;
+        gesture.lastTime = performance.now();
+      }
+    }
+
+    function finishGesture(isCancel) {
+      if (!gesture) return;
+      const g = gesture;
+      gesture = null;
+
+      const wasDragging = g.dragging;
+      const now = performance.now();
+      const vy = (now - g.lastMoveTime) < 120 ? g.vy : 0;
+      const dy = g.dy;
+
+      sheetEl.classList.remove('sheet-dragging');
+      if (wasDragging) {
+        void sheetEl.offsetHeight;
+      }
+      sheetEl.style.transform = '';
+
+      if (isCancel || g.cancelled) return;
+
+      const isHandleTap = g.isHandle && g.maxAbsDy < 6 && Math.abs(g.dx) < 6;
+      if (isHandleTap || dy > 85 || (dy > 35 && vy > 0.45)) {
+        onDismiss();
+      }
+    }
+
+    sheetEl.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) {
+        gesture = null;
+        return;
+      }
+      const t = e.touches[0];
+      if (gesture && gesture.touchId == null && (performance.now() - gesture.lastTime) < 80) {
+        gesture.touchId = t.identifier;
+        return;
+      }
+      gesture = beginGesture(t.clientX, t.clientY, e.target, {
+        touchId: t.identifier,
+        target: e.target
+      });
+    }, { passive: true });
+
+    sheetEl.addEventListener('touchmove', (e) => {
+      if (!gesture || gesture.touchId == null) return;
+      const t = Array.from(e.touches).find((item) => item.identifier === gesture.touchId);
+      if (!t) return;
+      updateMove(t.clientX, t.clientY, e);
+    }, { passive: false });
+
+    sheetEl.addEventListener('touchend', (e) => {
+      if (!gesture || gesture.touchId == null) return;
+      const t = Array.from(e.changedTouches).find((item) => item.identifier === gesture.touchId);
+      if (!t) return;
+      gesture.dx = t.clientX - gesture.startX;
+      gesture.dy = t.clientY - gesture.startY;
+      finishGesture(false);
+    });
+
+    sheetEl.addEventListener('touchcancel', () => {
+      if (gesture && gesture.touchId != null) finishGesture(true);
+    });
+
+    sheetEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (gesture) return;
+      gesture = beginGesture(e.clientX, e.clientY, e.target, {
+        pointerId: e.pointerId,
+        target: e.target
+      });
+    });
+
+    global.addEventListener('pointermove', (e) => {
+      if (!gesture || gesture.touchId != null || gesture.pointerId !== e.pointerId) return;
+      updateMove(e.clientX, e.clientY, e);
+    });
+
+    global.addEventListener('pointerup', (e) => {
+      if (!gesture || gesture.touchId != null || gesture.pointerId !== e.pointerId) return;
+      gesture.dx = e.clientX - gesture.startX;
+      gesture.dy = e.clientY - gesture.startY;
+      finishGesture(false);
+    });
+
+    global.addEventListener('pointercancel', (e) => {
+      if (!gesture || gesture.touchId != null || gesture.pointerId !== e.pointerId) return;
+      finishGesture(true);
+    });
   }
 
   function syncLayout() {
@@ -2044,6 +2238,9 @@
     document.querySelectorAll('[data-close-sheets]').forEach((b) => {
       b.addEventListener('click', () => setMobileView('map'));
     });
+
+    attachSheetSwipeDismiss($('route-rail'), () => setMobileView('map'));
+    attachSheetSwipeDismiss($('journal-sheet'), () => setMobileView('map'));
 
     document.querySelectorAll('[data-region]').forEach((btn) => {
       btn.addEventListener('click', () => {
