@@ -145,6 +145,36 @@
     return `${dd} ${mon} ${p.year} · ${hh}:${mm}`;
   }
 
+  function formatFullDateTime(iso) {
+    return formatDateTimeWithYear(iso);
+  }
+
+  function formatLocationSourceLabel(source) {
+    const key = String(source || '').trim().toLowerCase();
+    if (!key) return '';
+    const labels = {
+      exif: 'GPS',
+      exif_gps: 'GPS',
+      gps: 'GPS',
+      itinerary_range: 'Rango',
+      temporal: 'Vecino',
+      temporal_neighbor: 'Vecino',
+      neighbor: 'Vecino',
+      manual: 'Manual',
+      manual_map: 'Manual',
+      manual_search: 'Manual',
+      manual_chip: 'Manual',
+      vision_ai: 'IA',
+      gemini_vision: 'IA',
+      ai_vision: 'IA',
+      ocr: 'OCR',
+      filename: 'Archivo',
+      xmp: 'XMP',
+      visual_similarity: 'Visual'
+    };
+    return labels[key] || '';
+  }
+
   function formatStopDateRange(startAt, endAt) {
     const a = parseIsoParts(startAt);
     const b = parseIsoParts(endAt);
@@ -3685,7 +3715,25 @@
     $('lightbox-modal').classList.add('open');
   }
 
+  function hideLightboxRelocatePanel() {
+    const panel = $('lb-relocate-panel');
+    const searchEl = $('lb-relocate-search');
+    const resultsEl = $('lb-relocate-results');
+    const toggleBtn = $('lb-relocate-btn');
+    if (panel) panel.hidden = true;
+    if (searchEl) searchEl.value = '';
+    if (resultsEl) {
+      resultsEl.hidden = true;
+      resultsEl.innerHTML = '';
+    }
+    if (toggleBtn) {
+      toggleBtn.classList.remove('is-active');
+      toggleBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
   function closeLightbox() {
+    hideLightboxRelocatePanel();
     state.lightbox.open = false;
     $('lightbox-modal').classList.remove('open');
   }
@@ -3701,6 +3749,7 @@
   }
 
   function renderLightbox() {
+    hideLightboxRelocatePanel();
     const photo = state.photos.find((p) => p && p.id === state.lightbox.photoId);
     if (!photo) {
       closeLightbox();
@@ -3733,13 +3782,17 @@
     badges.push(`<span class="lb-pill">${escapeHtml(photo.formatLabel || photo.format || 'IMG')}</span>`);
     if (photo.camera) badges.push(`<span class="lb-pill">${escapeHtml(photo.camera)}</span>`);
     if (Number(photo.timeShiftMs) !== 0) badges.push(`<span class="lb-pill">Reloj calibrado</span>`);
+    const sourceLabel = formatLocationSourceLabel(photo.locationSource);
+    if (sourceLabel) {
+      badges.push(`<span class="lb-pill lb-pill-subtle" title="Origen de ubicación"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span>${escapeHtml(sourceLabel)}</span></span>`);
+    }
     $('lb-badges').innerHTML = badges.join('');
 
     $('lb-title').textContent = photo.title || photo.placeLabel || photo.placeName || photo.fileName || 'Captura';
     $('lb-specs').textContent = photo.cameraSpecs || (photo.width && photo.height ? `${photo.width} × ${photo.height} px` : '');
 
-    const takenLabel = formatShortDateTime(photo.takenAt);
-    const rawLabel = formatShortDateTime(photo.rawTakenAt);
+    const takenLabel = formatFullDateTime(photo.takenAt);
+    const rawLabel = formatFullDateTime(photo.rawTakenAt);
     $('lb-dates').textContent = (Number(photo.timeShiftMs) !== 0 && rawLabel)
       ? `Calibrada: ${takenLabel} · EXIF original: ${rawLabel}`
       : (takenLabel ? `Fecha: ${takenLabel}` : '');
@@ -4312,12 +4365,72 @@
       if (isReadOnly()) return;
       const p = state.photos.find((x) => x.id === state.lightbox.photoId);
       if (!p) return;
+      const panel = $('lb-relocate-panel');
+      if (!panel) return;
+      if (panel.hidden) {
+        panel.hidden = false;
+        $('lb-relocate-btn').classList.add('is-active');
+        $('lb-relocate-btn').setAttribute('aria-expanded', 'true');
+        const resultsEl = $('lb-relocate-results');
+        if (resultsEl) {
+          resultsEl.hidden = true;
+          resultsEl.innerHTML = '';
+        }
+        const searchEl = $('lb-relocate-search');
+        if (searchEl) {
+          searchEl.value = '';
+          searchEl.focus();
+        }
+      } else {
+        hideLightboxRelocatePanel();
+      }
+    });
+
+    wireWorldwideCitySearch($('lb-relocate-search'), $('lb-relocate-results'), async (c) => {
+      if (isReadOnly()) return;
+      const p = state.photos.find((x) => x.id === state.lightbox.photoId);
+      if (!p) return;
+      const placeName = c.placeName || c.name || '';
+      const ok = await assignLocationToPhoto(p.id, {
+        lat: c.lat,
+        lng: c.lng,
+        placeName,
+        city: placeName,
+        subPlace: c.subPlace || '',
+        region: c.region || '',
+        country: c.country || '',
+        countryCode: c.countryCode || '',
+        code: c.code || '',
+        flag: c.flag || '',
+        locationSource: 'manual_search',
+        confidence: 1.0
+      });
+      if (!ok) return;
+      hideLightboxRelocatePanel();
+      refreshAllUI(true);
+      if (state.lightbox.open) {
+        renderLightbox();
+      }
+      const updatedPhoto = state.photos.find((x) => x.id === p.id);
+      const cityLabel = (updatedPhoto && updatedPhoto.placeName) || placeName || 'nueva ciudad';
+      showToast(`Ubicación actualizada a ${cityLabel}`);
+    });
+
+    $('lb-relocate-globe-btn').addEventListener('click', () => {
+      if (isReadOnly()) return;
+      const p = state.photos.find((x) => x.id === state.lightbox.photoId);
+      if (!p) return;
+      hideLightboxRelocatePanel();
       startPickOnGlobe({
         mode: 'relocate',
         photoId: p.id,
         fromLightbox: true,
         bannerText: `Toca el nuevo punto en el globo 3D para: ${p.title || p.fileName}`
       });
+    });
+
+    $('lb-relocate-cancel-btn').addEventListener('click', () => {
+      hideLightboxRelocatePanel();
     });
 
     $('lb-delete-btn').addEventListener('click', async () => {
