@@ -19,23 +19,23 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=3" defer></script>
-  <script src="js/geo-data.js?v=3" defer></script>
-  <script src="js/raw-extractor.js?v=3" defer></script>
-  <script src="js/journey-engine.js?v=3" defer></script>
-  <script src="js/exif-processor.js?v=3" defer></script>
-  <script src="js/location-detector.js?v=3" defer></script>
-  <script src="js/storage.js?v=3" defer></script>
-  <script src="js/cloud.js?v=3" defer></script>
-  <script src="js/globe-view.js?v=3" defer></script>
-  <script src="js/app.js?v=3" defer></script>
+  <script src="cloud-config.js?v=4" defer></script>
+  <script src="js/geo-data.js?v=4" defer></script>
+  <script src="js/raw-extractor.js?v=4" defer></script>
+  <script src="js/journey-engine.js?v=4" defer></script>
+  <script src="js/exif-processor.js?v=4" defer></script>
+  <script src="js/location-detector.js?v=4" defer></script>
+  <script src="js/storage.js?v=4" defer></script>
+  <script src="js/cloud.js?v=4" defer></script>
+  <script src="js/globe-view.js?v=4" defer></script>
+  <script src="js/app.js?v=4" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -284,7 +284,7 @@
   </div>
 
   <!-- =========================================================================
-       MODAL 1: UPLOAD & 4-LEVEL LOCATION REVIEW TRAY
+       MODAL 1: UPLOAD, 4-LEVEL REVIEW TRAY & ITINERARY RANGES
        ========================================================================= -->
   <div id="upload-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
     <div class="modal-card modal-wide">
@@ -297,32 +297,20 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
-      <div class="modal-body">
-        <!-- Drop Zone + Dual Native iOS Overlaid File Inputs -->
-        <div id="upload-dropzone" class="upload-dropzone">
-          <div class="upload-drop-icon" aria-hidden="true">
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
-            </svg>
-          </div>
-          <div class="upload-drop-copy">
-            <strong>Arrastra tus fotos aquí</strong> o elige desde tu iPhone / computador.<br />
-            <span class="muted-text">Compatible con JPG, HEIC, PNG, WebP y RAW (.CR3, .CR2, .ARW, .RAF, .NEF, .DNG, .ORF, .RW2).</span>
-          </div>
-          <div class="upload-input-row">
-            <label class="btn btn-primary file-overlay-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-              <span>Elegir de Fototeca (JPG / HEIC)</span>
-              <input id="input-upload-gallery" type="file" accept="image/*" multiple />
-            </label>
-            <label class="btn file-overlay-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-              <span>Elegir archivo RAW / Archivos</span>
-              <input id="input-upload-files" type="file" multiple />
-            </label>
-          </div>
-        </div>
 
+      <div class="settings-tabs upload-tabs" role="tablist">
+        <button class="u-tab active" type="button" data-utab="upload">Subir archivos</button>
+        <button class="u-tab" type="button" data-utab="review">
+          <span>Bandeja de revisión</span>
+          <span id="review-tab-badge" class="badge-pill" hidden>0</span>
+        </button>
+        <button class="u-tab" type="button" data-utab="ranges">
+          <span>Rangos por fecha</span>
+          <span id="ranges-count-badge" class="badge-pill">0</span>
+        </button>
+      </div>
+
+      <div class="modal-body">
         <!-- Batch Progress Bar -->
         <div id="upload-progress-wrap" class="progress-card" hidden>
           <div class="progress-head">
@@ -334,25 +322,107 @@
           </div>
         </div>
 
-        <!-- Quick Tools Bar -->
-        <div class="toolbar-row">
-          <button id="btn-open-clock-from-upload" class="btn btn-sm" type="button">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            <span>Calibrar reloj de cámara</span>
-          </button>
-          <button id="btn-batch-temporal-match" class="btn btn-sm" type="button">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>Auto-ubicar por hora (Nivel 2)</span>
-          </button>
+        <!-- Tab 1: Subir archivos -->
+        <div class="u-pane active" data-upane="upload">
+          <!-- Drop Zone + Dual Native iOS Overlaid File Inputs -->
+          <div id="upload-dropzone" class="upload-dropzone">
+            <div class="upload-drop-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="upload-drop-copy">
+              <strong>Arrastra tus fotos aquí</strong> o elige desde tu iPhone / computador.<br />
+              <span class="muted-text">Compatible con JPG, HEIC, PNG, WebP y RAW (.CR3, .CR2, .ARW, .RAF, .NEF, .DNG, .ORF, .RW2).</span>
+            </div>
+            <div class="upload-input-row">
+              <label class="btn btn-primary file-overlay-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                <span>Elegir de Fototeca (JPG / HEIC)</span>
+                <input id="input-upload-gallery" type="file" accept="image/*" multiple />
+              </label>
+              <label class="btn file-overlay-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>Elegir archivo RAW / Archivos</span>
+                <input id="input-upload-files" type="file" multiple />
+              </label>
+            </div>
+          </div>
         </div>
 
-        <!-- Review Tray (Pending + Suggested Photos) -->
-        <div class="review-section">
-          <div class="section-head">
-            <span class="eyebrow">Bandeja de Revisión / Pendientes</span>
-            <span id="review-tray-count" class="eyebrow" style="color:var(--accent)">0 pendiente(s)</span>
+        <!-- Tab 2: Bandeja de revisión -->
+        <div class="u-pane" data-upane="review">
+          <!-- Quick Tools Bar -->
+          <div class="toolbar-row">
+            <button id="btn-open-clock-from-upload" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>Calibrar reloj de cámara</span>
+            </button>
+            <button id="btn-batch-temporal-match" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span>Auto-ubicar por hora (Nivel 2)</span>
+            </button>
+            <button id="btn-open-ranges-from-review" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <span>Definir rangos por fecha</span>
+            </button>
           </div>
-          <div id="review-tray-list" class="review-tray-list"></div>
+
+          <!-- Review Tray (Pending + Suggested Photos) -->
+          <div class="review-section">
+            <div class="section-head">
+              <span class="eyebrow">Bandeja de Revisión / Pendientes</span>
+              <span id="review-tray-count" class="eyebrow" style="color:var(--accent)">0 pendiente(s)</span>
+            </div>
+            <div id="review-tray-list" class="review-tray-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Rangos por fecha -->
+        <div class="u-pane" data-upane="ranges">
+          <p class="muted-text" style="margin:0;">Define en qué fechas y horas estuviste en cada ciudad. Las fotos viejas o RAW sin GPS que caigan dentro de un rango se ubicarán solas automáticamente.</p>
+
+          <div class="callout-card range-form-card">
+            <div class="field-grid-2">
+              <div class="field-group">
+                <label class="field-label" for="range-city-search">Ciudad o pueblo</label>
+                <input id="range-city-search" class="input-clean" type="text" placeholder="Ej: Roma, Talca, Barcelona, Hallstatt..." autocomplete="off" />
+                <div id="range-city-results" class="city-results" hidden></div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="range-subplace">Sub-lugar (opcional)</label>
+                <input id="range-subplace" class="input-clean" type="text" placeholder="Opcional: Ciudad del Vaticano, El Born..." />
+              </div>
+            </div>
+
+            <div class="field-grid-2" style="margin-top:10px;">
+              <div class="field-group">
+                <label class="field-label" for="range-start-dt">Desde (fecha y hora)</label>
+                <input id="range-start-dt" class="input-clean input-dt" type="datetime-local" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="range-end-dt">Hasta (fecha y hora)</label>
+                <input id="range-end-dt" class="input-clean input-dt" type="datetime-local" />
+              </div>
+            </div>
+
+            <div class="modal-actions-end" style="margin-top:10px;">
+              <button id="btn-add-range" class="btn btn-primary btn-sm" type="button">Agregar rango</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row">
+            <button id="btn-auto-ranges" class="btn btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+              <span>Auto-llenar desde fotos con GPS</span>
+            </button>
+            <button id="btn-apply-ranges" class="btn btn-sm btn-primary" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>Aplicar rangos a pendientes</span>
+            </button>
+          </div>
+
+          <div id="ranges-list" class="ranges-list"></div>
         </div>
       </div>
     </div>
@@ -424,9 +494,9 @@
       </div>
       <div class="modal-body">
         <div class="field-group">
-          <label class="field-label" for="cp-city-search">Buscar ciudad (Chile &amp; Europa)</label>
+          <label class="field-label" for="cp-city-search">Buscar ciudad o lugar (todo el mundo)</label>
           <div class="city-search-row">
-            <input id="cp-city-search" class="input-clean" type="text" placeholder="Ej: Talca, Barcelona, París, Roma..." autocomplete="off" />
+            <input id="cp-city-search" class="input-clean" type="text" placeholder="Ej: Talca, Barcelona, Ciudad del Vaticano, Hallstatt..." autocomplete="off" />
             <button id="btn-cp-pick-globe" class="btn btn-sm" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
               <span>Marcar en globo 3D</span>

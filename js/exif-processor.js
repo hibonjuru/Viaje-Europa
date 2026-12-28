@@ -10,6 +10,7 @@
   var HEIC_CDN_URL = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';
   var heicLoaderPromise = null;
   var webpSupportCached = null;
+  var lastNetworkTime = 0;
 
   function getGeo() {
     return root.ViajeGeo || null;
@@ -698,29 +699,95 @@
     return '';
   }
 
+  function formatWallClockDate(d) {
+    var yyyy = String(d.getFullYear()).padStart(4, '0');
+    var mm = String(d.getMonth() + 1).padStart(2, '0');
+    var dd = String(d.getDate()).padStart(2, '0');
+    var hh = String(d.getHours()).padStart(2, '0');
+    var mi = String(d.getMinutes()).padStart(2, '0');
+    var ss = String(d.getSeconds()).padStart(2, '0');
+    return yyyy + '-' + mm + '-' + dd + 'T' + hh + ':' + mi + ':' + ss;
+  }
+
   function normalizeExifDate(val) {
     if (!val) return null;
-    if (val instanceof Date && !Number.isNaN(val.getTime())) {
-      return val.toISOString();
+    if (val instanceof Date) {
+      return Number.isNaN(val.getTime()) ? null : formatWallClockDate(val);
     }
     if (typeof val === 'number' && Number.isFinite(val)) {
       var dNum = new Date(val);
-      return Number.isNaN(dNum.getTime()) ? null : dNum.toISOString();
+      return Number.isNaN(dNum.getTime()) ? null : formatWallClockDate(dNum);
     }
     if (typeof val === 'string') {
-      var s = val.trim();
+      var s = val.replace(/\0/g, '').trim();
       if (!s) return null;
-      // Convert EXIF "YYYY:MM:DD HH:MM:SS" -> "YYYY-MM-DDTHH:MM:SS"
-      var exifMatch = s.match(/^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(.*)$/);
-      if (exifMatch) {
-        s = exifMatch[1] + '-' + exifMatch[2] + '-' + exifMatch[3] + 'T' + exifMatch[4] + ':' + exifMatch[5] + ':' + exifMatch[6] + (exifMatch[7] || '');
+      // Match EXIF "YYYY:MM:DD HH:MM:SS" or ISO "YYYY-MM-DDTHH:MM:SS" with optional fractional seconds & optional TZ
+      var m = s.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?([Zz]|[+-]\d{2}:?\d{2})?$/);
+      if (m) {
+        var yr = m[1];
+        var mo = m[2];
+        var da = m[3];
+        var hh = m[4] || '00';
+        var mi = m[5] || '00';
+        var ss = m[6] || '00';
+        var tz = m[7] || '';
+        if (!tz) {
+          var moN = Number(mo);
+          var daN = Number(da);
+          var hhN = Number(hh);
+          var miN = Number(mi);
+          var ssN = Number(ss);
+          if (moN < 1 || moN > 12 || daN < 1 || daN > 31 || hhN > 23 || miN > 59 || ssN > 59) {
+            return null;
+          }
+          return yr + '-' + mo + '-' + da + 'T' + hh + ':' + mi + ':' + ss;
+        }
+        var dTz = new Date(yr + '-' + mo + '-' + da + 'T' + hh + ':' + mi + ':' + ss + tz);
+        return Number.isNaN(dTz.getTime()) ? null : dTz.toISOString();
       }
       var d = new Date(s);
       if (!Number.isNaN(d.getTime())) {
-        return d.toISOString();
+        return formatWallClockDate(d);
       }
     }
     return null;
+  }
+
+  function shiftTimestampConsistent(rawTakenAt, timeShiftMs) {
+    if (!rawTakenAt) return rawTakenAt;
+    var shift = Number(timeShiftMs) || 0;
+    if (shift === 0) return rawTakenAt;
+    var engine = getEngine();
+    var str = String(rawTakenAt).trim();
+    var hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str);
+    var baseMs = (engine && typeof engine.parseDateMs === 'function')
+      ? engine.parseDateMs(str)
+      : NaN;
+    if (!Number.isFinite(baseMs)) {
+      if (!hasTz) {
+        var m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/);
+        if (m) {
+          baseMs = Date.UTC(
+            Number(m[1]),
+            Number(m[2]) - 1,
+            Number(m[3]),
+            Number(m[4] || 0),
+            Number(m[5] || 0),
+            Number(m[6] || 0),
+            Number((m[7] || '0').padEnd(3, '0'))
+          );
+        }
+      }
+      if (!Number.isFinite(baseMs)) {
+        baseMs = Date.parse(str);
+      }
+    }
+    if (!Number.isFinite(baseMs)) return rawTakenAt;
+    var shifted = new Date(baseMs + shift);
+    if (!hasTz && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(str)) {
+      return shifted.toISOString().slice(0, 19);
+    }
+    return shifted.toISOString();
   }
 
   function cleanCameraName(make, model) {
@@ -736,6 +803,9 @@
   }
 
   function isValidLatLng(lat, lng) {
+    if (lat === null || lat === undefined || lng === null || lng === undefined || lat === '' || lng === '') {
+      return false;
+    }
     if (typeof lat !== 'number' || typeof lng !== 'number') return false;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
     if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
@@ -744,7 +814,94 @@
     if (geo && typeof geo.isValidCoords === 'function') {
       return geo.isValidCoords(lat, lng);
     }
+    var engine = getEngine();
+    if (engine && typeof engine.hasValidCoords === 'function') {
+      return engine.hasValidCoords({ lat: lat, lng: lng });
+    }
     return true;
+  }
+
+  function isAirportCityEntry(c) {
+    if (!c) return false;
+    if (c.isAirport || c.type === 'airport') return true;
+    var name = String(c.name || c.city || '').toLowerCase();
+    return name.indexOf('aeropuerto') === 0 || /\bairport\b/.test(name);
+  }
+
+  function findNearestNonAirportCity(geo, lat, lng, maxKm) {
+    if (!geo) return null;
+    var limitKm = typeof maxKm === 'number'
+      ? maxKm
+      : (typeof geo.DEFAULT_NEAREST_MAX_KM === 'number' ? geo.DEFAULT_NEAREST_MAX_KM : 60);
+    if (typeof geo.findNearestCity === 'function') {
+      var nearest = geo.findNearestCity(lat, lng, limitKm, { excludeAirports: true });
+      var nearCity = nearest && nearest.city && typeof nearest.city === 'object' ? nearest.city : nearest;
+      if (nearCity && !isAirportCityEntry(nearCity)) {
+        return nearest;
+      }
+    }
+    if (Array.isArray(geo.CITIES) && typeof geo.distanceKm === 'function') {
+      var bestCity = null;
+      var bestDist = Infinity;
+      var target = { lat: lat, lng: lng };
+      for (var i = 0; i < geo.CITIES.length; i++) {
+        var c = geo.CITIES[i];
+        if (isAirportCityEntry(c)) continue;
+        var d = geo.distanceKm(target, c);
+        if (d < bestDist) {
+          bestDist = d;
+          bestCity = c;
+        }
+      }
+      if (bestCity && bestDist <= limitKm) {
+        return { city: bestCity, distanceKm: Number(bestDist.toFixed(2)) };
+      }
+    }
+    return null;
+  }
+
+  function normalizePlaceRecord(geo, rawRes, lat, lng) {
+    var src = rawRes || {};
+    var placeName = src.placeName || src.city || src.name || src.town || src.village || null;
+    var city = src.city || src.placeName || src.name || src.town || src.village || null;
+    var base = {
+      placeName: placeName,
+      city: city,
+      subPlace: src.subPlace || null,
+      region: src.region || null,
+      country: src.country || null,
+      countryCode: src.countryCode || null,
+      code: src.code || null,
+      flag: src.flag || null,
+      source: src.source || null,
+      cacheable: src.cacheable
+    };
+    if (geo && typeof geo.normalizePlaceResult === 'function') {
+      try {
+        var norm = geo.normalizePlaceResult(src, lat, lng);
+        if (norm && typeof norm === 'object') {
+          base.placeName = norm.placeName || norm.city || base.placeName || null;
+          base.city = norm.placeName || norm.city || base.city || null;
+          base.subPlace = (norm.subPlace !== undefined && norm.subPlace !== null && norm.subPlace !== '') ? norm.subPlace : (base.subPlace || null);
+          base.region = norm.region || base.region || null;
+          base.country = norm.country || base.country || null;
+          base.countryCode = norm.countryCode || base.countryCode || null;
+          base.code = norm.code || base.code || null;
+          base.flag = norm.flag || base.flag || null;
+          if (norm.source && !base.source) base.source = norm.source;
+          if (norm.cacheable !== undefined && base.cacheable === undefined) base.cacheable = norm.cacheable;
+        }
+      } catch (_normErr) {
+        /* fallback to base */
+      }
+    }
+    if (!base.flag && base.countryCode && geo && typeof geo.countryCodeToFlag === 'function') {
+      base.flag = geo.countryCodeToFlag(base.countryCode);
+    }
+    base.placeLabel = base.placeName && base.country
+      ? base.placeName + ', ' + base.country
+      : (base.placeName || base.country || null);
+    return base;
   }
 
   function computeFallbackFingerprint(fileName, fileSize, rawTakenAt, bytes) {
@@ -923,10 +1080,11 @@
       normalizeExifDate(mergedExif.ModifyDate) ||
       normalizeExifDate(mergedExif.takenAt);
 
+    var exifOffset = mergedExif.OffsetTimeOriginal || mergedExif.OffsetTime || null;
     var hintDate = normalizeExifDate(filenameHints.date || filenameHints.takenAt);
     var fileModDate = (file && file.lastModified) ? normalizeExifDate(file.lastModified) : null;
 
-    var rawTakenAt = exifDate || hintDate || fileModDate || new Date().toISOString();
+    var rawTakenAt = exifDate || hintDate || fileModDate || formatWallClockDate(new Date());
     var dateSource = exifDate ? 'exif' : (hintDate ? 'filename' : (fileModDate ? 'file_modified' : 'import_time'));
 
     var offsets = opts.cameraClockOffsets || {};
@@ -935,10 +1093,7 @@
       timeShiftMs = offsets[camera];
     }
 
-    var takenAtMs = Date.parse(rawTakenAt);
-    var takenAt = Number.isFinite(takenAtMs)
-      ? new Date(takenAtMs + timeShiftMs).toISOString()
-      : rawTakenAt;
+    var takenAt = shiftTimestampConsistent(rawTakenAt, timeShiftMs);
 
     var xmpCity = mergedExif.xmpCity || mergedExif.City || mergedExif.city || mergedExif['photoshop:City'] || null;
     var xmpCountry = mergedExif.xmpCountry || mergedExif.Country || mergedExif.country || mergedExif['photoshop:Country'] || null;
@@ -996,21 +1151,29 @@
     }
 
     var city = null;
+    var placeName = null;
+    var subPlace = null;
     var country = null;
     var countryCode = null;
     var region = null;
     var code = null;
     var flag = null;
-    if (lat !== null && lng !== null && geo && typeof geo.findNearestCity === 'function') {
-      var nearest = geo.findNearestCity(lat, lng, 80);
+    var placeLabel = null;
+    if (lat !== null && lng !== null && geo) {
+      var maxNearestKm = typeof geo.DEFAULT_NEAREST_MAX_KM === 'number' ? geo.DEFAULT_NEAREST_MAX_KM : 60;
+      var nearest = findNearestNonAirportCity(geo, lat, lng, maxNearestKm);
       var nearCity = nearest && nearest.city && typeof nearest.city === 'object' ? nearest.city : nearest;
-      if (nearCity && (nearest.distanceKm === undefined || nearest.distanceKm <= 80)) {
-        city = nearCity.name || (typeof nearCity.city === 'string' ? nearCity.city : null);
-        country = nearCity.country || null;
-        countryCode = nearCity.countryCode || null;
-        region = nearCity.region || null;
-        code = nearCity.code || null;
-        flag = nearCity.flag || null;
+      if (nearCity && (!nearest || nearest.distanceKm === undefined || nearest.distanceKm <= maxNearestKm)) {
+        var normNear = normalizePlaceRecord(geo, nearCity, lat, lng);
+        city = normNear.city || null;
+        placeName = normNear.placeName || city || null;
+        subPlace = normNear.subPlace || null;
+        country = normNear.country || null;
+        countryCode = normNear.countryCode || null;
+        region = normNear.region || null;
+        code = normNear.code || null;
+        flag = normNear.flag || null;
+        placeLabel = normNear.placeLabel || null;
       }
     }
 
@@ -1030,6 +1193,7 @@
       height: height,
       takenAt: takenAt,
       rawTakenAt: rawTakenAt,
+      exifOffset: exifOffset,
       timeShiftMs: timeShiftMs,
       dateSource: dateSource,
       camera: camera,
@@ -1049,13 +1213,14 @@
       locationSource: lat !== null && lng !== null ? 'exif' : 'unknown',
       locationConfidence: lat !== null && lng !== null ? 0.99 : 0,
       city: city,
-      placeName: city || null,
+      placeName: placeName || city || null,
+      subPlace: subPlace,
       region: region,
       country: country,
       countryCode: countryCode,
       code: code,
       flag: flag,
-      placeLabel: city && country ? city + ', ' + country : (city || null),
+      placeLabel: placeLabel || (city && country ? city + ', ' + country : (city || null)),
       visualSignature: visualSignature,
       fingerprint: fingerprint,
       createdAt: nowIso,
@@ -1086,9 +1251,10 @@
 
   /**
    * Batch reverse-geocodes photos grouped by ViajeGeo.gridCellKey(lat, lng, 2):
-   * - Checks IndexedDB geocode_cache via storageApi.getGeocode(cellKey)
-   * - Calls ViajeGeo.reverseGeocodeNominatim with 1050ms throttle between network calls
-   * - Falls back to ViajeGeo.findNearestCity
+   * - Checks IndexedDB geocode_cache via storageApi.getGeocode(cellKey) (ignoring any local-fallback)
+   * - Prefers ViajeGeo.reverseGeocodeOnline (falls back to reverseGeocodeNominatim) with >= 1100ms module-scope throttle
+   * - Never writes local-fallback or cacheable===false results to geocode_cache
+   * - Falls back to ViajeGeo.findNearestCity (excluding airports)
    */
   async function batchReverseGeocode(photos, storageApi, options) {
     var opts = options || {};
@@ -1099,7 +1265,7 @@
     for (var i = 0; i < list.length; i++) {
       var p = list[i];
       if (!p || !isValidLatLng(p.lat, p.lng)) continue;
-      if (!opts.force && (p.city || p.placeName) && p.country && p.geocodeResolved) continue;
+      if (!opts.force && (p.city || p.placeName) && p.country && p.geocodeResolved && p.geocodeSource !== 'local-fallback') continue;
 
       var cellKey = (geo && typeof geo.gridCellKey === 'function')
         ? geo.gridCellKey(p.lat, p.lng, 2)
@@ -1119,8 +1285,10 @@
     var cacheHits = 0;
     var networkCalls = 0;
     var fallbackCount = 0;
-    var lastNetworkTime = 0;
-    var throttleMs = typeof opts.throttleMs === 'number' ? opts.throttleMs : 1050;
+    var throttleMs = typeof opts.throttleMs === 'number' ? Math.max(0, opts.throttleMs) : 1100;
+    var fetchFn = opts.fetchFn || root.fetch;
+    var hasOnline = Boolean(geo && typeof geo.reverseGeocodeOnline === 'function');
+    var hasNominatim = Boolean(geo && typeof geo.reverseGeocodeNominatim === 'function');
 
     var entries = Array.from(groups.values());
     for (var gIdx = 0; gIdx < entries.length; gIdx++) {
@@ -1131,8 +1299,15 @@
       if (storageApi && typeof storageApi.getGeocode === 'function') {
         try {
           var cached = await storageApi.getGeocode(group.cellKey);
-          if (cached && (cached.city || cached.placeName || cached.country)) {
-            resolved = cached;
+          if (
+            cached &&
+            (cached.city || cached.placeName || cached.country) &&
+            cached.source !== 'local-fallback' &&
+            cached.cacheable !== false
+          ) {
+            resolved = normalizePlaceRecord(geo, cached, group.lat, group.lng);
+            resolved.source = cached.source || resolved.source || 'cache';
+            resolved.cacheable = cached.cacheable !== false;
             fromCache = true;
             cacheHits++;
           }
@@ -1141,7 +1316,7 @@
         }
       }
 
-      if (!resolved && geo && typeof geo.reverseGeocodeNominatim === 'function') {
+      if (!resolved && (hasOnline || hasNominatim)) {
         var elapsed = Date.now() - lastNetworkTime;
         if (lastNetworkTime > 0 && elapsed < throttleMs) {
           await sleep(throttleMs - elapsed);
@@ -1149,50 +1324,49 @@
         try {
           lastNetworkTime = Date.now();
           networkCalls++;
-          var nomRes = await geo.reverseGeocodeNominatim(group.lat, group.lng);
-          if (nomRes && (nomRes.placeName || nomRes.city || nomRes.country)) {
-            var nomCity = nomRes.placeName || nomRes.city || nomRes.town || nomRes.village || null;
-            resolved = {
-              city: nomCity,
-              placeName: nomCity,
-              region: nomRes.region || null,
-              country: nomRes.country || null,
-              countryCode: nomRes.countryCode || null,
-              code: nomRes.code || null,
-              flag: nomRes.flag || null,
-              placeLabel: nomCity && nomRes.country ? nomCity + ', ' + nomRes.country : (nomCity || nomRes.country || null),
-              source: nomRes.source || 'nominatim'
-            };
+          var geoCallOpts = throttleMs === 0 ? { skipThrottle: true } : undefined;
+          var apiRes = hasOnline
+            ? await geo.reverseGeocodeOnline(group.lat, group.lng, fetchFn, geoCallOpts)
+            : await geo.reverseGeocodeNominatim(group.lat, group.lng, fetchFn, geoCallOpts);
+          if (apiRes && (apiRes.placeName || apiRes.city || apiRes.country)) {
+            resolved = normalizePlaceRecord(geo, apiRes, group.lat, group.lng);
+            resolved.source = apiRes.source || resolved.source || 'nominatim';
+            if (apiRes.cacheable !== undefined) {
+              resolved.cacheable = apiRes.cacheable;
+            } else {
+              resolved.cacheable = resolved.source !== 'local-fallback';
+            }
+            if (resolved.source === 'local-fallback') {
+              fallbackCount++;
+            }
           }
         } catch (_nomErr) {
           resolved = null;
         }
       }
 
-      if (!resolved && geo && typeof geo.findNearestCity === 'function') {
-        var near = geo.findNearestCity(group.lat, group.lng);
+      if (!resolved && geo) {
+        var maxKm = typeof geo.DEFAULT_NEAREST_MAX_KM === 'number' ? geo.DEFAULT_NEAREST_MAX_KM : 60;
+        var near = findNearestNonAirportCity(geo, group.lat, group.lng, maxKm) ||
+          (typeof geo.findNearestCity === 'function' ? geo.findNearestCity(group.lat, group.lng) : null);
         var nearCity = near && near.city && typeof near.city === 'object' ? near.city : near;
         if (nearCity) {
           fallbackCount++;
-          var nearName = nearCity.name || (typeof nearCity.city === 'string' ? nearCity.city : null);
-          resolved = {
-            city: nearName,
-            placeName: nearName,
-            region: nearCity.region || null,
-            country: nearCity.country || null,
-            countryCode: nearCity.countryCode || null,
-            code: nearCity.code || null,
-            flag: nearCity.flag || null,
-            placeLabel: nearName && nearCity.country
-              ? nearName + ', ' + nearCity.country
-              : (nearName || null),
-            source: 'nearest_city'
-          };
+          resolved = normalizePlaceRecord(geo, nearCity, group.lat, group.lng);
+          resolved.source = 'local-fallback';
+          resolved.cacheable = false;
         }
       }
 
       if (resolved) {
-        if (!fromCache && storageApi && typeof storageApi.setGeocode === 'function') {
+        var isLocalFallback = resolved.source === 'local-fallback' || resolved.source === 'nearest_city';
+        if (
+          !fromCache &&
+          !isLocalFallback &&
+          resolved.cacheable !== false &&
+          storageApi &&
+          typeof storageApi.setGeocode === 'function'
+        ) {
           try {
             await storageApi.setGeocode(group.cellKey, resolved);
           } catch (_cacheWriteErr) {
@@ -1202,18 +1376,28 @@
 
         for (var j = 0; j < group.photos.length; j++) {
           var photo = group.photos[j];
+          var resolvedPlace = resolved.placeName || resolved.city || photo.placeName || photo.city || null;
           var resolvedCity = resolved.city || resolved.placeName || photo.city || photo.placeName || null;
+          photo.placeName = resolvedPlace;
           photo.city = resolvedCity;
-          photo.placeName = resolvedCity;
+          photo.subPlace = resolved.subPlace !== undefined && resolved.subPlace !== null
+            ? resolved.subPlace
+            : (photo.subPlace || null);
           photo.region = resolved.region || photo.region || null;
           photo.country = resolved.country || photo.country || null;
           photo.countryCode = resolved.countryCode || photo.countryCode || null;
           photo.code = resolved.code || photo.code || null;
           photo.flag = resolved.flag || photo.flag || null;
           photo.placeLabel = resolved.placeLabel ||
-            (photo.city && photo.country ? photo.city + ', ' + photo.country : photo.city || photo.country || null);
+            (photo.placeName && photo.country ? photo.placeName + ', ' + photo.country : photo.placeName || photo.country || null);
           photo.geocodeCellKey = group.cellKey;
-          photo.geocodeResolved = true;
+          if (isLocalFallback) {
+            photo.geocodeResolved = false;
+            photo.geocodeSource = 'local-fallback';
+          } else {
+            photo.geocodeResolved = true;
+            photo.geocodeSource = resolved.source || 'nominatim';
+          }
           photo.updatedAt = new Date().toISOString();
         }
       }
@@ -1236,13 +1420,60 @@
     };
   }
 
+  /**
+   * Re-attempts reverse geocoding for any photos still carrying geocodeSource === 'local-fallback'.
+   */
+  async function retryFallbackGeocodes(photos, storageApi, opts) {
+    var list = Array.isArray(photos) ? photos : [];
+    var targets = [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (!p || p.deletedAt || !isValidLatLng(p.lat, p.lng)) continue;
+      if (p.geocodeSource === 'local-fallback') {
+        targets.push(p);
+      }
+    }
+    if (targets.length === 0) {
+      return {
+        photos: list,
+        retriedCount: 0,
+        resolvedCount: 0,
+        cellsProcessed: 0,
+        cacheHits: 0,
+        networkCalls: 0,
+        fallbackCount: 0
+      };
+    }
+
+    var retryOpts = Object.assign({}, opts || {}, { force: true });
+    var res = await batchReverseGeocode(targets, storageApi, retryOpts);
+    var resolvedCount = 0;
+    for (var j = 0; j < targets.length; j++) {
+      if (targets[j].geocodeResolved && targets[j].geocodeSource !== 'local-fallback') {
+        resolvedCount++;
+      }
+    }
+
+    return {
+      photos: list,
+      retriedCount: targets.length,
+      resolvedCount: resolvedCount,
+      cellsProcessed: res.cellsProcessed,
+      cacheHits: res.cacheHits,
+      networkCalls: res.networkCalls,
+      fallbackCount: res.fallbackCount
+    };
+  }
+
   var api = {
     readFileBytes: readFileBytes,
     computeVisualSignature: computeVisualSignature,
     cosineSimilarity: cosineSimilarity,
     compressImageToBlobs: compressImageToBlobs,
     processPhotoFile: processPhotoFile,
-    batchReverseGeocode: batchReverseGeocode
+    batchReverseGeocode: batchReverseGeocode,
+    retryFallbackGeocodes: retryFallbackGeocodes,
+    normalizeExifDate: normalizeExifDate
   };
 
   root.ViajeExif = api;

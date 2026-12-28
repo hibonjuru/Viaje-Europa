@@ -1160,10 +1160,41 @@
       }
     }
 
-    // 4. Match known city names in filename
+    // 4. Match known city names and landmark aliases in filename
     if (ViajeGeo && Array.isArray(ViajeGeo.CITIES)) {
+      const LANDMARK_ALIASES = [
+        { term: 'sagrada familia', city: 'Barcelona' },
+        { term: 'park guell', city: 'Barcelona' },
+        { term: 'parc guell', city: 'Barcelona' },
+        { term: 'la rambla', city: 'Barcelona' },
+        { term: 'el born', city: 'Barcelona' },
+        { term: 'coliseo', city: 'Roma' },
+        { term: 'colosseo', city: 'Roma' },
+        { term: 'vaticano', city: 'Roma' },
+        { term: 'vatican', city: 'Roma' },
+        { term: 'trastevere', city: 'Roma' },
+        { term: 'fontana di trevi', city: 'Roma' },
+        { term: 'torre eiffel', city: 'París' },
+        { term: 'eiffel', city: 'París' },
+        { term: 'louvre', city: 'París' },
+        { term: 'montmartre', city: 'París' },
+        { term: 'notre dame', city: 'París' },
+        { term: 'retiro', city: 'Madrid' },
+        { term: 'puerta del sol', city: 'Madrid' },
+        { term: 'puerta de alcala', city: 'Madrid' },
+        { term: 'big ben', city: 'Londres' },
+        { term: 'westminster', city: 'Londres' },
+        { term: 'tower bridge', city: 'Londres' }
+      ];
+
       const stem = base.replace(/\.[^.]+$/, '');
-      const normStem = ViajeGeo.normalizeText(stem).replace(/[^a-z0-9]+/g, ' ').trim();
+      const splitStem = stem
+        .replace(/[_\-]+/g, ' ')
+        .replace(/([a-z\u00C0-\u024F])([A-Z\u00C0-\u024F])/g, '$1 $2')
+        .replace(/([A-Z\u00C0-\u024F]+)([A-Z\u00C0-\u024F][a-z\u00C0-\u024F])/g, '$1 $2')
+        .replace(/([a-zA-Z\u00C0-\u024F])(\d)/g, '$1 $2')
+        .replace(/(\d)([a-zA-Z\u00C0-\u024F])/g, '$1 $2');
+      const normStem = ViajeGeo.normalizeText(splitStem).replace(/[^a-z0-9]+/g, ' ').trim();
       const paddedStem = ` ${normStem} `;
       let bestMatch = null;
       let bestTermLen = 0;
@@ -1179,6 +1210,27 @@
             bestTermLen = normTerm.length;
           }
         }
+      }
+
+      for (let i = 0; i < LANDMARK_ALIASES.length; i++) {
+        const entry = LANDMARK_ALIASES[i];
+        const normTerm = ViajeGeo.normalizeText(entry.term).replace(/[^a-z0-9]+/g, ' ').trim();
+        if (normTerm.length < 4) continue;
+        if (paddedStem.includes(` ${normTerm} `) && normTerm.length > bestTermLen) {
+          const targetCity =
+            typeof ViajeGeo.findCityByName === 'function'
+              ? ViajeGeo.findCityByName(entry.city)
+              : null;
+          if (targetCity) {
+            bestMatch = targetCity;
+            bestTermLen = normTerm.length;
+          }
+        }
+      }
+
+      if (bestMatch && bestMatch.isAirport && bestMatch.metroCity && typeof ViajeGeo.findCityByName === 'function') {
+        const metro = ViajeGeo.findCityByName(bestMatch.metroCity);
+        if (metro) bestMatch = metro;
       }
 
       if (bestMatch) {
