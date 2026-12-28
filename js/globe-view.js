@@ -608,11 +608,14 @@
       };
 
       this.tour = {
+        state: 'idle', // 'idle' | 'playing' | 'paused'
         playing: false,
         legIndex: 0,
         segIndex: 0,
         phase: 'stay', // 'stay' | 'transit'
         phaseStart: 0,
+        pausedElapsed: 0,
+        pausedProgress: 0,
         stayDuration: 2300,
         transitDuration: 2600,
         t: 0
@@ -770,8 +773,8 @@
     // -----------------------------------------------------------------------
     setJourney(journey, activeStopKey = null) {
       const normalized = normalizeJourney(journey);
-      const prevPlaying = this.tour.playing;
-      if (prevPlaying && normalized.stops.length === 0) {
+      const prevActive = this.tour.state !== 'idle';
+      if (prevActive && normalized.stops.length === 0) {
         this.stopTour('empty');
       }
 
@@ -884,7 +887,7 @@
             e.stopPropagation();
             if (this.pickMode) return;
             if (this.cam.pinching || performance.now() - this.lastGestureSuppressTime < 260) return;
-            if (this.tour.playing) this.stopTour('user-gesture');
+            if (this.tour.state === 'playing') this.pauseTour('user-gesture');
             this.setActiveStop(s.key, { fly: true });
             if (this.onSelectStop) this.onSelectStop(s.key, s);
           };
@@ -988,7 +991,7 @@
     }
 
     focusRegion(region) {
-      if (this.tour.playing) this.stopTour('manual');
+      if (this.tour.state === 'playing') this.pauseTour('user-gesture');
       if (region === 'chile') {
         const chileStops = this.stops.filter((s) => s.lat < -17 && s.lat > -56 && s.lng < -66 && s.lng > -76);
         if (chileStops.length >= 2) {
@@ -1050,7 +1053,11 @@
     }
 
     setPickMode(enabled) {
-      this.pickMode = Boolean(enabled);
+      const next = Boolean(enabled);
+      if (next && this.tour.state === 'playing') {
+        this.pauseTour('pick-mode');
+      }
+      this.pickMode = next;
       this.canvas.style.cursor = this.pickMode ? 'crosshair' : '';
       if (this.stageEl) {
         this.stageEl.classList.toggle('is-pick-mode', this.pickMode);
@@ -1067,8 +1074,20 @@
     // -----------------------------------------------------------------------
     // TWO-PHASE CINEMATIC TOUR WITH ADAPTIVE ZOOM CURVES
     // -----------------------------------------------------------------------
+    getTourState() {
+      return this.tour.state;
+    }
+
     isTourPlaying() {
-      return this.tour.playing;
+      return this.tour.state === 'playing';
+    }
+
+    isTourPaused() {
+      return this.tour.state === 'paused';
+    }
+
+    isTourActive() {
+      return this.tour.state !== 'idle';
     }
 
     _getStopTourZoom(stop) {
@@ -1140,28 +1159,151 @@
       }
       if (this.pickMode) this.setPickMode(false);
       const idx = clamp(Math.floor(Number(startIndex) || 0), 0, this.stops.length - 1);
+      this.tour.state = 'playing';
       this.tour.playing = true;
+      this.tour.pausedElapsed = 0;
+      this.tour.pausedProgress = 0;
       this._enterTourStay(idx, performance.now());
       return true;
     }
 
+    pauseTour(reason = 'manual') {
+      if (this.tour.state !== 'playing') return false;
+      const elapsed = Math.max(0, performance.now() - this.tour.phaseStart);
+      this.tour.pausedElapsed = elapsed;
+      this.tour.state = 'paused';
+      this.tour.playing = false;
+
+      const leg = this.segments[this.tour.segIndex] || null;
+      const isTransit = this.tour.phase === 'transit';
+      const from = isTransit && leg
+        ? (leg.fromStop || this.stops.find((s) => s.key === leg.fromKey) || null)
+        : null;
+      const to = isTransit && leg
+        ? (leg.toStop || this.stops.find((s) => s.key === leg.toKey) || null)
+        : null;
+      const phaseDenom = isTransit
+        ? this.tour.transitDuration
+        : (this.tour.segIndex >= this.segments.length ? 2800 : this.tour.stayDuration);
+
+      if (this.onTourUpdate) {
+        this.onTourUpdate({
+          state: 'paused',
+          playing: false,
+          paused: true,
+          phase: this.tour.phase,
+          phaseChanged: true,
+          stopIndex: this.tour.legIndex,
+          legIndex: this.tour.legIndex,
+          totalStops: this.stops.length,
+          stop: this.stops[this.tour.legIndex] || null,
+          segIndex: this.tour.segIndex,
+          segment: leg,
+          fromStop: from,
+          toStop: to,
+          progress: this.tour.pausedProgress,
+          phaseProgress: Math.min(1, elapsed / Math.max(1, phaseDenom)),
+          t: this.tour.t,
+          reason
+        });
+      }
+      return true;
+    }
+
+    resumeTour() {
+      if (this.tour.state !== 'paused') return false;
+      if (this.stops.length === 0) {
+        this.stopTour('empty');
+        return false;
+      }
+      if (this.pickMode) this.setPickMode(false);
+
+      this.tour.phaseStart = performance.now() - this.tour.pausedElapsed;
+      this.tour.state = 'playing';
+      this.tour.playing = true;
+
+      let stop = this.stops[this.tour.legIndex] || null;
+      let leg = null;
+      let from = null;
+      let to = null;
+
+      if (this.tour.phase === 'stay') {
+        if (!stop) {
+          this.stopTour('empty');
+          return false;
+        }
+        this.setActiveStop(stop.key, { fly: false });
+        this.flyTo(stop.lat, stop.lng, this._getStopTourZoom(stop));
+      } else if (this.tour.phase === 'transit') {
+        leg = this.segments[this.tour.segIndex] || null;
+        from = leg ? (leg.fromStop || this.stops.find((s) => s.key === leg.fromKey) || null) : null;
+        to = leg ? (leg.toStop || this.stops.find((s) => s.key === leg.toKey) || null) : null;
+        if (!leg || !from || !to) {
+          this.stopTour('completed');
+          return false;
+        }
+        stop = stop || from;
+        this.cam.velLat = 0;
+        this.cam.velLng = 0;
+        this._configureVehicleEl(leg);
+        if (this.vehicleEl) {
+          this.vehicleEl.style.display = 'block';
+        }
+      }
+
+      const phaseDenom = this.tour.phase === 'transit'
+        ? this.tour.transitDuration
+        : (this.tour.segIndex >= this.segments.length ? 2800 : this.tour.stayDuration);
+
+      if (this.onTourUpdate) {
+        this.onTourUpdate({
+          state: 'playing',
+          playing: true,
+          paused: false,
+          phase: this.tour.phase,
+          phaseChanged: true,
+          stopIndex: this.tour.legIndex,
+          legIndex: this.tour.legIndex,
+          totalStops: this.stops.length,
+          stop,
+          segIndex: this.tour.segIndex,
+          segment: this.tour.phase === 'transit' ? leg : null,
+          fromStop: from,
+          toStop: to,
+          progress: this.tour.pausedProgress,
+          phaseProgress: Math.min(1, this.tour.pausedElapsed / Math.max(1, phaseDenom)),
+          t: this.tour.t
+        });
+      }
+      return true;
+    }
+
     stopTour(reason = 'manual') {
-      if (!this.tour.playing) {
+      if (this.tour.state === 'idle') {
         if (this.vehicleEl) this.vehicleEl.style.display = 'none';
         return;
       }
+      this.tour.state = 'idle';
       this.tour.playing = false;
+      this.tour.legIndex = 0;
+      this.tour.segIndex = 0;
       this.tour.phase = 'stay';
+      this.tour.phaseStart = 0;
+      this.tour.pausedElapsed = 0;
+      this.tour.pausedProgress = 0;
       this.tour.t = 0;
       if (this.vehicleEl) this.vehicleEl.style.display = 'none';
 
       if (this.onTourUpdate) {
         this.onTourUpdate({
+          state: 'idle',
           playing: false,
+          paused: false,
           phase: 'idle',
           phaseChanged: true,
           stopIndex: this.tour.legIndex,
           legIndex: this.tour.legIndex,
+          segIndex: this.tour.segIndex,
           totalStops: this.stops.length,
           progress: 0,
           phaseProgress: 0,
@@ -1180,7 +1322,7 @@
 
     jumpTourStop(delta) {
       if (this.stops.length === 0) return;
-      if (!this.tour.playing) {
+      if (this.tour.state === 'idle') {
         const curIdx = this.stops.findIndex((s) => s.key === this.activeStopKey);
         const base = curIdx >= 0 ? curIdx : 0;
         const nextIdx = (base + delta + this.stops.length) % this.stops.length;
@@ -1192,7 +1334,50 @@
         return;
       }
       const nextIdx = (this.tour.legIndex + delta + this.stops.length) % this.stops.length;
-      this._enterTourStay(nextIdx, performance.now());
+      if (this.tour.state === 'playing') {
+        this._enterTourStay(nextIdx, performance.now());
+        return;
+      }
+      const nextStop = this.stops[nextIdx];
+      if (!nextStop) {
+        this.stopTour('empty');
+        return;
+      }
+      this.tour.legIndex = nextIdx;
+      this.tour.segIndex = this._resolveSegIndexForStop(nextIdx, nextStop);
+      this.tour.phase = 'stay';
+      this.tour.phaseStart = performance.now();
+      this.tour.pausedElapsed = 0;
+      this.tour.t = 0;
+      if (this.vehicleEl) this.vehicleEl.style.display = 'none';
+
+      this.setActiveStop(nextStop.key, { fly: false });
+      this.flyTo(nextStop.lat, nextStop.lng, this._getStopTourZoom(nextStop));
+
+      const totalUnits = Math.max(1, this.segments.length || (this.stops.length - 1));
+      const pct = this.tour.segIndex >= totalUnits ? 100 : Math.max(3, (this.tour.segIndex / totalUnits) * 100);
+      this.tour.pausedProgress = pct;
+
+      if (this.onTourUpdate) {
+        this.onTourUpdate({
+          state: 'paused',
+          playing: false,
+          paused: true,
+          phase: 'stay',
+          phaseChanged: true,
+          stopIndex: nextIdx,
+          legIndex: nextIdx,
+          segIndex: this.tour.segIndex,
+          totalStops: this.stops.length,
+          progress: pct,
+          phaseProgress: 0,
+          t: 0,
+          stop: nextStop,
+          fromStop: null,
+          toStop: null,
+          segment: null
+        });
+      }
     }
 
     _resolveSegIndexForStop(idx, stop) {
@@ -1206,6 +1391,20 @@
       return clamp(idx, 0, this.segments.length);
     }
 
+    _configureVehicleEl(leg) {
+      if (!this.vehicleEl || !leg) return;
+      const modeVar = `var(--route-${leg.mode}, var(--accent))`;
+      this.vehicleEl.style.setProperty('--vehicle-color', modeVar);
+      this.vehicleEl.innerHTML = `
+        <div class="tour-vehicle-disc">
+          <div class="tour-vehicle-icon">${VEHICLE_ICONS[leg.mode] || VEHICLE_ICONS.flight}</div>
+          ${leg.mode !== 'flight' ? '<div class="tour-vehicle-chevron"></div>' : ''}
+        </div>
+      `;
+      this.vehicleEl._iconEl = this.vehicleEl.querySelector('.tour-vehicle-icon');
+      this.vehicleEl._chevEl = this.vehicleEl.querySelector('.tour-vehicle-chevron');
+    }
+
     _enterTourStay(idx, nowMs, nextSegIdx) {
       const stop = this.stops[idx];
       if (!stop) {
@@ -1217,6 +1416,7 @@
       this.tour.segIndex = nextSegIdx !== undefined ? nextSegIdx : this._resolveSegIndexForStop(idx, stop);
       this.tour.phase = 'stay';
       this.tour.phaseStart = nowMs;
+      this.tour.pausedElapsed = 0;
       this.tour.t = 0;
       if (this.vehicleEl) this.vehicleEl.style.display = 'none';
 
@@ -1225,14 +1425,18 @@
 
       const totalUnits = Math.max(1, this.segments.length || (this.stops.length - 1));
       const pct = this.tour.segIndex >= totalUnits ? 100 : Math.max(3, (this.tour.segIndex / totalUnits) * 100);
+      this.tour.pausedProgress = pct;
 
       if (this.onTourUpdate) {
         this.onTourUpdate({
-          playing: true,
+          state: this.tour.state,
+          playing: this.tour.state === 'playing',
+          paused: this.tour.state === 'paused',
           phase: 'stay',
           phaseChanged: true,
           stopIndex: idx,
           legIndex: idx,
+          segIndex: this.tour.segIndex,
           totalStops: this.stops.length,
           progress: pct,
           phaseProgress: 0,
@@ -1259,32 +1463,26 @@
       this.tour.segIndex = segIdx;
       this.tour.phase = 'transit';
       this.tour.phaseStart = nowMs;
+      this.tour.pausedElapsed = 0;
       this.tour.t = 0;
       this.tour.transitDuration = leg.km > 2500 ? 4000 : leg.km > 900 ? 2800 : 2500;
 
-      if (this.vehicleEl) {
-        const modeVar = `var(--route-${leg.mode}, var(--accent))`;
-        this.vehicleEl.style.setProperty('--vehicle-color', modeVar);
-        this.vehicleEl.innerHTML = `
-          <div class="tour-vehicle-disc">
-            <div class="tour-vehicle-icon">${VEHICLE_ICONS[leg.mode] || VEHICLE_ICONS.flight}</div>
-            ${leg.mode !== 'flight' ? '<div class="tour-vehicle-chevron"></div>' : ''}
-          </div>
-        `;
-        this.vehicleEl._iconEl = this.vehicleEl.querySelector('.tour-vehicle-icon');
-        this.vehicleEl._chevEl = this.vehicleEl.querySelector('.tour-vehicle-chevron');
-      }
+      this._configureVehicleEl(leg);
 
       const totalUnits = Math.max(1, this.segments.length || (this.stops.length - 1));
       const pct = ((segIdx + 0.16) / totalUnits) * 100;
+      this.tour.pausedProgress = pct;
 
       if (this.onTourUpdate) {
         this.onTourUpdate({
-          playing: true,
+          state: this.tour.state,
+          playing: this.tour.state === 'playing',
+          paused: this.tour.state === 'paused',
           phase: 'transit',
           phaseChanged: true,
           stopIndex: this.tour.legIndex,
           legIndex: this.tour.legIndex,
+          segIndex: this.tour.segIndex,
           totalStops: this.stops.length,
           progress: pct,
           phaseProgress: 0,
@@ -1320,19 +1518,23 @@
       const isLight = this._isLight;
 
       // 1. Two-phase cinematic tour state machine
-      if (this.tour.playing && this.stops.length > 0) {
+      if (this.tour.state === 'playing' && this.stops.length > 0) {
         const totalUnits = Math.max(1, this.segments.length);
         const elapsed = Math.max(0, now - this.tour.phaseStart);
 
         if (this.tour.phase === 'stay') {
           if (this.tour.segIndex >= this.segments.length) {
+            this.tour.pausedProgress = 100;
             if (this.onTourUpdate) {
               this.onTourUpdate({
+                state: this.tour.state,
                 playing: true,
+                paused: false,
                 phase: 'stay',
                 phaseChanged: false,
                 stopIndex: this.tour.legIndex,
                 legIndex: this.tour.legIndex,
+                segIndex: this.tour.segIndex,
                 totalStops: this.stops.length,
                 progress: 100,
                 phaseProgress: Math.min(1, elapsed / 2800),
@@ -1350,13 +1552,17 @@
           } else {
             const stayFrac = Math.min(1, elapsed / this.tour.stayDuration);
             const pct = Math.max(3, ((this.tour.segIndex + 0.16 * stayFrac) / totalUnits) * 100);
+            this.tour.pausedProgress = pct;
             if (this.onTourUpdate) {
               this.onTourUpdate({
+                state: this.tour.state,
                 playing: true,
+                paused: false,
                 phase: 'stay',
                 phaseChanged: false,
                 stopIndex: this.tour.legIndex,
                 legIndex: this.tour.legIndex,
+                segIndex: this.tour.segIndex,
                 totalStops: this.stops.length,
                 progress: pct,
                 phaseProgress: stayFrac,
@@ -1389,13 +1595,17 @@
             this.cam.targetZoom = this._getTransitZoom(from, to, leg, this.tour.t);
 
             const pct = Math.min(100, ((this.tour.segIndex + 0.16 + 0.84 * this.tour.t) / totalUnits) * 100);
+            this.tour.pausedProgress = pct;
             if (this.onTourUpdate) {
               this.onTourUpdate({
+                state: this.tour.state,
                 playing: true,
+                paused: false,
                 phase: 'transit',
                 phaseChanged: false,
                 stopIndex: this.tour.legIndex,
                 legIndex: this.tour.legIndex,
+                segIndex: this.tour.segIndex,
                 totalStops: this.stops.length,
                 progress: pct,
                 phaseProgress: rawT,
@@ -1443,7 +1653,7 @@
           }
         }
 
-        const followRate = this.tour.playing && this.tour.phase === 'transit' ? 10.5 : 5.0;
+        const followRate = this.tour.state === 'playing' && this.tour.phase === 'transit' ? 10.5 : 5.0;
         const camEase = 1 - Math.exp(-followRate * dt);
         this.cam.lat += (this.cam.targetLat - this.cam.lat) * camEase;
         const dLng = ((((this.cam.targetLng - this.cam.lng + 540) % 360) + 360) % 360) - 180;
@@ -1670,7 +1880,7 @@
                 ? 0.002 / Math.min(4, Math.max(1, this.cam.zoom * 0.25))
                 : 0.004 / Math.min(4, Math.max(1, this.cam.zoom * 0.25));
         const steps = leg.km > 1500 ? 64 : leg.km > 400 ? 40 : 28;
-        const isLiveTransit = this.tour.playing && this.tour.phase === 'transit' && i === this.tour.segIndex;
+        const isLiveTransit = this.tour.state !== 'idle' && this.tour.phase === 'transit' && i === this.tour.segIndex;
 
         ctx.save();
         ctx.beginPath();
@@ -1688,7 +1898,7 @@
           } else {
             on = false;
           }
-          if (!leg.isReturnArc && !this.tour.playing && Math.abs(t - ((phase + i * 0.17) % 1)) < 0.032 && !occluded) {
+          if (!leg.isReturnArc && this.tour.state === 'idle' && Math.abs(t - ((phase + i * 0.17) % 1)) < 0.032 && !occluded) {
             bead = p;
           }
         }
@@ -2061,7 +2271,7 @@
             this.lastTapTime = 0;
           }
         } else if (this.activePointers.size >= 2) {
-          if (this.tour.playing) this.stopTour('user-gesture');
+          if (this.tour.state === 'playing') this.pauseTour('user-gesture');
           this.hadPinchInGesture = true;
           this.cam.dragging = false;
           this.cam.pinching = true;
@@ -2083,7 +2293,7 @@
         ptr.y = e.clientY;
         if (!ptr.moved && Math.hypot(e.clientX - ptr.startX, e.clientY - ptr.startY) > 6) {
           ptr.moved = true;
-          if (this.tour.playing) this.stopTour('user-gesture');
+          if (this.tour.state === 'playing') this.pauseTour('user-gesture');
           this.lastGestureSuppressTime = performance.now();
           try { this.stageEl.setPointerCapture(e.pointerId); } catch (_) {}
         }
@@ -2186,7 +2396,7 @@
             const sy = e.clientY - rect.top;
             const coords = this.screenToLatLng(sx, sy);
             if (coords) {
-              if (this.tour.playing) this.stopTour('user-gesture');
+              if (this.tour.state === 'playing') this.pauseTour('user-gesture');
               this.onPickCoords({
                 lat: Number(coords.lat.toFixed(6)),
                 lng: Number(coords.lng.toFixed(6))

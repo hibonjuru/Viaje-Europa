@@ -38,25 +38,7 @@
     });
   }
 
-  /**
-   * Resiliently reads a File or Blob into a Uint8Array without relying on bare FileReader.
-   * Order: Uint8Array/ArrayBuffer -> file.arrayBuffer() -> Response(file).arrayBuffer()
-   *        -> file.stream() -> guarded FileReader.
-   */
-  async function readFileBytes(file) {
-    if (!file) {
-      throw new TypeError('No file or blob provided to readFileBytes.');
-    }
-    if (file instanceof Uint8Array) {
-      return file;
-    }
-    if (typeof ArrayBuffer !== 'undefined' && file instanceof ArrayBuffer) {
-      return new Uint8Array(file);
-    }
-    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(file)) {
-      return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
-    }
-
+  async function readFileBytesAsync(file) {
     if (typeof file.arrayBuffer === 'function') {
       try {
         var ab1 = await file.arrayBuffer();
@@ -122,6 +104,77 @@
   }
 
   /**
+   * Resiliently reads a File or Blob into a Uint8Array without relying on bare FileReader.
+   * Order: Uint8Array/ArrayBuffer -> file.arrayBuffer() -> Response(file).arrayBuffer()
+   *        -> file.stream() -> guarded FileReader.
+   * Guarded by a timeout (25s mobile / 40s desktop by default) for stalled iCloud downloads.
+   */
+  async function readFileBytes(file, opts) {
+    if (!file) {
+      throw new TypeError('No file or blob provided to readFileBytes.');
+    }
+    if (file instanceof Uint8Array) {
+      return file;
+    }
+    if (typeof ArrayBuffer !== 'undefined' && file instanceof ArrayBuffer) {
+      return new Uint8Array(file);
+    }
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(file)) {
+      return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+    }
+
+    var options = opts || {};
+    var defaultTimeoutMs = isMobileDevice() ? 25000 : 40000;
+    var timeoutMs = (typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0)
+      ? options.timeoutMs
+      : defaultTimeoutMs;
+
+    var timerId = null;
+    var timeoutPromise = new Promise(function (_resolve, reject) {
+      timerId = setTimeout(function () {
+        var err = new Error('ICLOUD_TIMEOUT: El archivo tardó demasiado en descargarse (posiblemente en iCloud)');
+        err.code = 'ICLOUD_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([readFileBytesAsync(file), timeoutPromise]);
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    }
+  }
+
+  function buildQuickPreFingerprint(file) {
+    if (!file) return '::0::0';
+    var rawName = file.name || file.fileName || '';
+    var cleanName = String(rawName)
+      .split(/[\\/]/)
+      .pop()
+      .trim()
+      .toLowerCase();
+    var rawSize = file.size !== undefined ? file.size : file.fileSize;
+    var sizeNum = Number(rawSize);
+    var cleanSize = Number.isFinite(sizeNum) ? Math.max(0, Math.round(sizeNum)) : 0;
+    var modNum = Number(file.lastModified);
+    var cleanMod = (file.lastModified && Number.isFinite(modNum)) ? Math.round(modNum) : 0;
+    return cleanName + '::' + cleanSize + '::' + cleanMod;
+  }
+
+  function releaseCanvas(canvas) {
+    if (!canvas) return;
+    try {
+      canvas.width = 0;
+      canvas.height = 0;
+    } catch (_err) {
+      /* noop */
+    }
+  }
+
+  /**
    * Computes pure math cosine similarity in [0, 1] between two numeric vectors.
    */
   function cosineSimilarity(vecA, vecB) {
@@ -176,16 +229,20 @@
     var size = 48;
     var canvas = createCanvas(size, size);
     if (!canvas) return null;
-    var ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
+    try {
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
 
-    ctx.drawImage(imgOrCanvas, 0, 0, size, size);
-    var imgData = ctx.getImageData(0, 0, size, size);
-    return {
-      data: imgData.data,
-      width: size,
-      height: size
-    };
+      ctx.drawImage(imgOrCanvas, 0, 0, size, size);
+      var imgData = ctx.getImageData(0, 0, size, size);
+      return {
+        data: imgData.data,
+        width: size,
+        height: size
+      };
+    } finally {
+      releaseCanvas(canvas);
+    }
   }
 
   /**
@@ -326,8 +383,9 @@
 
   function supportsWebP() {
     if (webpSupportCached !== null) return webpSupportCached;
+    var canvas = null;
     try {
-      var canvas = createCanvas(2, 2);
+      canvas = createCanvas(2, 2);
       if (!canvas || typeof canvas.toDataURL !== 'function') {
         webpSupportCached = false;
         return false;
@@ -336,6 +394,8 @@
       webpSupportCached = typeof dataUrl === 'string' && dataUrl.indexOf('data:image/webp') === 0;
     } catch (_err) {
       webpSupportCached = false;
+    } finally {
+      releaseCanvas(canvas);
     }
     return webpSupportCached;
   }
@@ -620,6 +680,7 @@
     }
     var opts = options || {};
     var rejectPureBlack = opts.rejectPureBlack !== false;
+    var skipAiThumb = Boolean(opts.skipAiThumb);
     var defaultMaxFull = isMobileDevice() ? 1600 : 1920;
     var maxFullDim = typeof opts.maxFullDim === 'number'
       ? Math.min(1920, opts.maxFullDim)
@@ -627,13 +688,16 @@
 
     async function renderWithMode(forceImageElement) {
       var decoded = await decodeSourceBlob(sourceBlob, forceImageElement);
+      var thumbCanvas = null;
+      var fullCanvas = null;
+      var aiCanvas = null;
       try {
         var width = decoded.width;
         var height = decoded.height;
         var useWebP = supportsWebP();
         var outputMime = useWebP ? 'image/webp' : 'image/jpeg';
 
-        var thumbCanvas = renderResizedCanvas(decoded.drawable, width, height, 360);
+        thumbCanvas = renderResizedCanvas(decoded.drawable, width, height, 360);
         if (rejectPureBlack && isCanvasPureBlack(thumbCanvas)) {
           var errThumbBlack = new Error('Decoded thumbnail rendered as pure black.');
           errThumbBlack.code = 'PURE_BLACK_DECODE';
@@ -641,7 +705,7 @@
           throw errThumbBlack;
         }
 
-        var fullCanvas = renderResizedCanvas(decoded.drawable, width, height, maxFullDim);
+        fullCanvas = renderResizedCanvas(decoded.drawable, width, height, maxFullDim);
         if (rejectPureBlack && isFullCanvasBlackSampled(fullCanvas)) {
           var errFullBlack = new Error('Decoded full canvas rendered as pure black.');
           errFullBlack.code = 'PURE_BLACK_DECODE';
@@ -649,14 +713,24 @@
           throw errFullBlack;
         }
 
-        var aiCanvas = renderResizedCanvas(fullCanvas, fullCanvas.width, fullCanvas.height, 512);
         var visualSignature = computeVisualSignature(thumbCanvas);
-
         var thumbBlob = await canvasToBlob(thumbCanvas, outputMime, 0.80);
+        releaseCanvas(thumbCanvas);
+        thumbCanvas = null;
+
+        var aiThumbBase64 = null;
+        if (!skipAiThumb) {
+          aiCanvas = renderResizedCanvas(fullCanvas, fullCanvas.width, fullCanvas.height, 512);
+          var aiBlob = await canvasToBlob(aiCanvas, 'image/jpeg', 0.72);
+          releaseCanvas(aiCanvas);
+          aiCanvas = null;
+          var aiBytes = await readFileBytes(aiBlob);
+          aiThumbBase64 = uint8ToBase64(aiBytes);
+        }
+
         var fullBlob = await canvasToBlob(fullCanvas, outputMime, 0.82);
-        var aiBlob = await canvasToBlob(aiCanvas, 'image/jpeg', 0.72);
-        var aiBytes = await readFileBytes(aiBlob);
-        var aiThumbBase64 = uint8ToBase64(aiBytes);
+        releaseCanvas(fullCanvas);
+        fullCanvas = null;
 
         return {
           thumbBlob: thumbBlob,
@@ -667,7 +741,19 @@
           height: height
         };
       } finally {
-        decoded.cleanup();
+        releaseCanvas(aiCanvas);
+        releaseCanvas(thumbCanvas);
+        releaseCanvas(fullCanvas);
+        if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
+          try {
+            decoded.drawable.close();
+          } catch (_closeErr) {
+            /* noop */
+          }
+        }
+        if (decoded && typeof decoded.cleanup === 'function') {
+          decoded.cleanup();
+        }
       }
     }
 
@@ -676,6 +762,44 @@
     } catch (firstErr) {
       if (firstErr && firstErr.method === 'bitmap') {
         return await renderWithMode(true);
+      }
+      throw firstErr;
+    }
+  }
+
+  async function generateAiThumbFromBlob(blob) {
+    if (!blob) return null;
+
+    async function renderAi(forceImageElement) {
+      var decoded = await decodeSourceBlob(blob, forceImageElement);
+      var aiCanvas = null;
+      try {
+        aiCanvas = renderResizedCanvas(decoded.drawable, decoded.width, decoded.height, 512);
+        var aiBlob = await canvasToBlob(aiCanvas, 'image/jpeg', 0.72);
+        releaseCanvas(aiCanvas);
+        aiCanvas = null;
+        var aiBytes = await readFileBytes(aiBlob);
+        return uint8ToBase64(aiBytes);
+      } finally {
+        releaseCanvas(aiCanvas);
+        if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
+          try {
+            decoded.drawable.close();
+          } catch (_closeErr) {
+            /* noop */
+          }
+        }
+        if (decoded && typeof decoded.cleanup === 'function') {
+          decoded.cleanup();
+        }
+      }
+    }
+
+    try {
+      return await renderAi(false);
+    } catch (firstErr) {
+      if (firstErr && firstErr.method === 'bitmap') {
+        return await renderAi(true);
       }
       throw firstErr;
     }
@@ -788,6 +912,61 @@
       return shifted.toISOString().slice(0, 19);
     }
     return shifted.toISOString();
+  }
+
+  function parseWallOrIsoMs(rawTakenAt) {
+    if (rawTakenAt == null || rawTakenAt === '') return NaN;
+    if (typeof rawTakenAt === 'number') return Number.isFinite(rawTakenAt) ? rawTakenAt : NaN;
+    if (rawTakenAt instanceof Date) return rawTakenAt.getTime();
+    var engine = getEngine();
+    var str = String(rawTakenAt).trim();
+    if (!str) return NaN;
+    var ms = (engine && typeof engine.parseDateMs === 'function')
+      ? engine.parseDateMs(str)
+      : NaN;
+    if (!Number.isFinite(ms)) {
+      var hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str);
+      if (!hasTz) {
+        var m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/);
+        if (m) {
+          ms = Date.UTC(
+            Number(m[1]),
+            Number(m[2]) - 1,
+            Number(m[3]),
+            Number(m[4] || 0),
+            Number(m[5] || 0),
+            Number(m[6] || 0),
+            Number((m[7] || '0').padEnd(3, '0'))
+          );
+        }
+      }
+      if (!Number.isFinite(ms)) {
+        ms = Date.parse(str);
+      }
+    }
+    return ms;
+  }
+
+  function shouldApplyCameraClockOffset(rawTakenAt, offsetMs, dateSource, nowMs) {
+    if (!offsetMs || !Number.isFinite(offsetMs) || Math.abs(offsetMs) < 60000) {
+      return false;
+    }
+    if (dateSource && dateSource !== 'exif') {
+      return false;
+    }
+    var rawMs = parseWallOrIsoMs(rawTakenAt);
+    if (!Number.isFinite(rawMs)) {
+      return false;
+    }
+    var refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+    var DAY_MS = 86400000;
+    if (offsetMs < -DAY_MS) {
+      return rawMs > refNow + DAY_MS * 2;
+    }
+    if (offsetMs > DAY_MS * 30) {
+      return rawMs < refNow - DAY_MS * 30;
+    }
+    return true;
   }
 
   function cleanCameraName(make, model) {
@@ -965,7 +1144,7 @@
     var fileName = (file && file.name) || opts.fileName || 'photo.jpg';
     var fileSize = (file && typeof file.size === 'number') ? file.size : 0;
 
-    var bytes = await readFileBytes(file);
+    var bytes = await readFileBytes(file, { timeoutMs: opts.readTimeoutMs });
     if (!fileSize) fileSize = bytes.byteLength;
 
     var formatInfo = (raw && typeof raw.detectFormatFromBytes === 'function')
@@ -1088,12 +1267,20 @@
     var dateSource = exifDate ? 'exif' : (hintDate ? 'filename' : (fileModDate ? 'file_modified' : 'import_time'));
 
     var offsets = opts.cameraClockOffsets || {};
+    var candidateOffset = (camera && typeof offsets[camera] === 'number' && Number.isFinite(offsets[camera]))
+      ? offsets[camera]
+      : 0;
     var timeShiftMs = 0;
-    if (camera && typeof offsets[camera] === 'number' && Number.isFinite(offsets[camera])) {
-      timeShiftMs = offsets[camera];
+    var skippedClockOffset = false;
+    if (candidateOffset) {
+      if (shouldApplyCameraClockOffset(rawTakenAt, candidateOffset, dateSource, opts.nowMs)) {
+        timeShiftMs = candidateOffset;
+      } else {
+        skippedClockOffset = true;
+      }
     }
 
-    var takenAt = shiftTimestampConsistent(rawTakenAt, timeShiftMs);
+    var takenAt = timeShiftMs ? shiftTimestampConsistent(rawTakenAt, timeShiftMs) : rawTakenAt;
 
     var xmpCity = mergedExif.xmpCity || mergedExif.City || mergedExif.city || mergedExif['photoshop:City'] || null;
     var xmpCountry = mergedExif.xmpCountry || mergedExif.Country || mergedExif.country || mergedExif['photoshop:Country'] || null;
@@ -1117,13 +1304,17 @@
     var width = mergedExif.ExifImageWidth || mergedExif.ImageWidth || null;
     var height = mergedExif.ExifImageHeight || mergedExif.ImageHeight || null;
     var compressionError = null;
+    var skipAiThumb = Boolean(opts.skipAiThumb);
 
     if (!opts.skipCompression) {
       var compressed = null;
       var lastCompErr = null;
       for (var cIdx = 0; cIdx < decodeCandidates.length; cIdx++) {
         try {
-          compressed = await compressImageToBlobs(decodeCandidates[cIdx], { rejectPureBlack: true });
+          compressed = await compressImageToBlobs(decodeCandidates[cIdx], {
+            rejectPureBlack: true,
+            skipAiThumb: skipAiThumb
+          });
           break;
         } catch (compErr) {
           lastCompErr = compErr;
@@ -1132,7 +1323,10 @@
 
       if (!compressed && !shouldExtractEmbedded && lastCompErr && lastCompErr.code === 'PURE_BLACK_DECODE') {
         try {
-          compressed = await compressImageToBlobs(nativeSourceBlob, { rejectPureBlack: false });
+          compressed = await compressImageToBlobs(nativeSourceBlob, {
+            rejectPureBlack: false,
+            skipAiThumb: skipAiThumb
+          });
         } catch (fallbackErr) {
           lastCompErr = fallbackErr;
         }
@@ -1226,6 +1420,9 @@
       createdAt: nowIso,
       updatedAt: nowIso
     };
+    if (skippedClockOffset) {
+      photo.skippedClockOffset = true;
+    }
 
     return {
       photo: photo,
@@ -1467,9 +1664,12 @@
 
   var api = {
     readFileBytes: readFileBytes,
+    buildQuickPreFingerprint: buildQuickPreFingerprint,
     computeVisualSignature: computeVisualSignature,
     cosineSimilarity: cosineSimilarity,
     compressImageToBlobs: compressImageToBlobs,
+    generateAiThumbFromBlob: generateAiThumbFromBlob,
+    shouldApplyCameraClockOffset: shouldApplyCameraClockOffset,
     processPhotoFile: processPhotoFile,
     batchReverseGeocode: batchReverseGeocode,
     retryFallbackGeocodes: retryFallbackGeocodes,

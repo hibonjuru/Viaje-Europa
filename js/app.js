@@ -25,10 +25,19 @@
     edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
     star: '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
     clock: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
-    chevronDown: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>'
+    chevronDown: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+    play: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    pause: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+    playMobile: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    pauseMobile: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
   };
 
   const MONTHS_ES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
+
+  let uploadAbortRequested = false;
+  let lastFailedUploadFiles = [];
+  let uploadInProgress = false;
+  let uploadProgressHideTimer = null;
 
   const state = {
     trip: null,
@@ -209,9 +218,10 @@
     }
   }
 
-  function cachePhotoBlobs(photoId, blobs) {
+  function cachePhotoBlobs(photoId, blobs, options) {
     revokePhotoUrls(photoId);
     if (!blobs) return;
+    const thumbOnly = Boolean(options && options.thumbOnly);
     const entry = {
       thumbUrl: null,
       fullUrl: null,
@@ -222,7 +232,7 @@
       entry.thumbUrl = URL.createObjectURL(blobs.thumbBlob);
       entry.ownedThumb = true;
     }
-    if (blobs.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    if ((!thumbOnly || !entry.thumbUrl) && blobs.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       entry.fullUrl = URL.createObjectURL(blobs.fullBlob);
       entry.ownedFull = true;
     }
@@ -234,6 +244,7 @@
   async function hydrateAllPhotoUrlsFromStorage() {
     clearAllPhotoUrls();
     const list = state.photos || [];
+    const thumbOnly = isMobile() || list.length > 20;
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       if (!p || !p.id || p.deletedAt) continue;
@@ -241,7 +252,7 @@
       try {
         const rec = await global.ViajeStorage.getPhotoBlobs(p.id);
         if (rec && (rec.thumbBlob || rec.fullBlob)) {
-          cachePhotoBlobs(p.id, rec);
+          cachePhotoBlobs(p.id, rec, { thumbOnly });
         }
       } catch (_err) {
         /* ignore */
@@ -278,6 +289,39 @@
     if (cached && cached.fullUrl) return cached.fullUrl;
     if (photo.fullUrl) return photo.fullUrl;
     if (photo.fullDataUrl) return photo.fullDataUrl;
+    return getPhotoThumbUrl(photo);
+  }
+
+  async function ensurePhotoFullUrl(photo) {
+    if (!photo || !photo.id) return '';
+    const cached = state.photoUrlCache.get(photo.id);
+    if (cached && cached.fullUrl) return cached.fullUrl;
+    if (photo.fullUrl) return photo.fullUrl;
+    if (photo.fullDataUrl) return photo.fullDataUrl;
+    try {
+      const rec = await global.ViajeStorage.getPhotoBlobs(photo.id);
+      if (rec && rec.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const entry = state.photoUrlCache.get(photo.id) || {
+          thumbUrl: null,
+          fullUrl: null,
+          ownedThumb: false,
+          ownedFull: false
+        };
+        if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
+          try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+        }
+        entry.fullUrl = URL.createObjectURL(rec.fullBlob);
+        entry.ownedFull = true;
+        if (!entry.thumbUrl && rec.thumbBlob) {
+          entry.thumbUrl = URL.createObjectURL(rec.thumbBlob);
+          entry.ownedThumb = true;
+        }
+        state.photoUrlCache.set(photo.id, entry);
+        return entry.fullUrl;
+      }
+    } catch (_err) {
+      /* fallback to thumb */
+    }
     return getPhotoThumbUrl(photo);
   }
 
@@ -736,7 +780,7 @@
 
     el.querySelectorAll('[data-stop-key]').forEach((row) => {
       row.addEventListener('click', () => {
-        if (state.globe && state.globe.isTourPlaying()) state.globe.stopTour('manual');
+        if (state.globe && state.globe.isTourPlaying()) state.globe.pauseTour('read-journal');
         selectStop(row.dataset.stopKey, true);
         if (isMobile()) setMobileView('map');
       });
@@ -748,7 +792,7 @@
     if (!peekEl) return;
     const stops = state.journey ? state.journey.stops : [];
     const s = stops.find((x) => x.key === state.activeStopKey) || stops[0] || null;
-    const tourPlaying = state.globe ? state.globe.isTourPlaying() : false;
+    const tourActive = state.globe ? state.globe.isTourActive() : false;
 
     if (!s) {
       peekEl.classList.add('hidden-peek');
@@ -775,7 +819,7 @@
           ? `Excursión desde ${s.parentStopName} · ${s.photos.length} foto(s) · ${s.dateLabel}`
           : `${s.notes.length} relato(s) · ${s.photos.length} foto(s) · ${s.dateLabel}`);
 
-    const shouldHide = state.mobileView !== 'map' || tourPlaying;
+    const shouldHide = state.mobileView !== 'map' || tourActive;
     peekEl.classList.toggle('hidden-peek', shouldHide);
   }
 
@@ -1178,7 +1222,10 @@
   }
 
   function stepStop(delta) {
-    if (state.globe && state.globe.isTourPlaying()) state.globe.stopTour('manual');
+    if (state.globe && state.globe.isTourActive()) {
+      state.globe.jumpTourStop(delta);
+      return;
+    }
     const stops = state.journey ? state.journey.stops : [];
     if (stops.length === 0) return;
     const idx = stops.findIndex((s) => s.key === state.activeStopKey);
@@ -1204,8 +1251,11 @@
   function setMobileView(view) {
     state.mobileView = view;
     const tourPlaying = state.globe ? state.globe.isTourPlaying() : false;
+    const tourPaused = state.globe ? state.globe.isTourPaused() : false;
+    const tourActive = state.globe ? state.globe.isTourActive() : false;
     const rail = $('route-rail');
     const journal = $('journal-sheet');
+    const tourEl = $('tour-overlay');
     rail.classList.remove('sheet-dragging');
     journal.classList.remove('sheet-dragging');
     rail.style.transform = '';
@@ -1213,6 +1263,14 @@
     rail.classList.toggle('collapsed', view !== 'route');
     journal.classList.toggle('collapsed', view !== 'journal');
     $('mobile-zoom-stack').classList.toggle('hidden-zoom', tourPlaying);
+
+    if (tourEl) {
+      if (tourPaused && view !== 'map') {
+        tourEl.classList.remove('visible');
+      } else if (tourActive && view === 'map') {
+        tourEl.classList.add('visible');
+      }
+    }
 
     document.querySelectorAll('.m-tab[data-mtab]').forEach((btn) => {
       if (btn.dataset.mtab === 'tour') return;
@@ -1419,31 +1477,96 @@
     const tourEl = $('tour-overlay');
     const zoomStackEl = $('mobile-zoom-stack');
     const peekEl = $('mobile-peek-card');
+    const playLabelEl = $('label-play');
+    const playIconEl = $('icon-play');
+    const stopDockBtn = $('btn-tour-stop');
+    const mTabTour = $('m-tab-tour');
+    const mTourLabel = $('m-tour-label');
+    const mTourIcon = $('m-tour-icon');
+    const hudPauseBtn = $('tour-pause-btn');
+    const kickerEl = $('tour-kicker');
 
-    if (!info || !info.playing || info.phase === 'idle') {
-      tourEl.classList.remove('visible');
-      zoomStackEl.classList.remove('hidden-zoom');
-      $('label-play').textContent = 'Reproducir';
-      $('m-tour-label').textContent = 'Tour';
-      $('m-tab-tour').classList.remove('playing');
+    if (!info || info.state === 'idle' || info.phase === 'idle') {
+      if (tourEl) tourEl.classList.remove('visible', 'is-paused');
+      if (zoomStackEl) zoomStackEl.classList.remove('hidden-zoom');
+      if (playLabelEl) playLabelEl.textContent = 'Reproducir';
+      if (playIconEl) playIconEl.innerHTML = ICONS.play;
+      if (stopDockBtn) stopDockBtn.hidden = true;
+      if (mTourLabel) mTourLabel.textContent = 'Tour';
+      if (mTabTour) mTabTour.classList.remove('playing', 'paused');
+      if (mTourIcon) mTourIcon.innerHTML = ICONS.playMobile;
+      if (hudPauseBtn) {
+        hudPauseBtn.classList.remove('is-paused');
+        hudPauseBtn.setAttribute('aria-label', 'Pausar tour');
+        hudPauseBtn.setAttribute('title', 'Pausar tour');
+        hudPauseBtn.innerHTML = ICONS.pause;
+      }
+      if (kickerEl) delete kickerEl.dataset.baseKicker;
       renderMobilePeekCard();
       return;
     }
 
-    $('label-play').textContent = 'Detener';
-    $('m-tour-label').textContent = 'Parar';
-    $('m-tab-tour').classList.add('playing');
-    zoomStackEl.classList.add('hidden-zoom');
-    peekEl.classList.add('hidden-peek');
+    const isPaused = Boolean(info.paused || info.state === 'paused');
+
+    if (tourEl) {
+      tourEl.classList.toggle('is-paused', isPaused);
+      if (isMobile() && state.mobileView !== 'map') {
+        tourEl.classList.remove('visible');
+      } else {
+        tourEl.classList.add('visible');
+      }
+    }
+    if (zoomStackEl) zoomStackEl.classList.toggle('hidden-zoom', !isPaused);
+    if (peekEl) peekEl.classList.add('hidden-peek');
+    if (stopDockBtn) stopDockBtn.hidden = false;
+
+    if (isPaused) {
+      if (playLabelEl) playLabelEl.textContent = 'Reanudar';
+      if (playIconEl) playIconEl.innerHTML = ICONS.play;
+      if (mTourLabel) mTourLabel.textContent = 'Reanudar';
+      if (mTabTour) {
+        mTabTour.classList.remove('playing');
+        mTabTour.classList.add('paused');
+      }
+      if (mTourIcon) mTourIcon.innerHTML = ICONS.playMobile;
+      if (hudPauseBtn) {
+        hudPauseBtn.classList.add('is-paused');
+        hudPauseBtn.setAttribute('aria-label', 'Reanudar tour');
+        hudPauseBtn.setAttribute('title', 'Reanudar tour');
+        hudPauseBtn.innerHTML = ICONS.play;
+      }
+    } else {
+      if (playLabelEl) playLabelEl.textContent = 'Pausar';
+      if (playIconEl) playIconEl.innerHTML = ICONS.pause;
+      if (mTourLabel) mTourLabel.textContent = 'Pausar';
+      if (mTabTour) {
+        mTabTour.classList.add('playing');
+        mTabTour.classList.remove('paused');
+      }
+      if (mTourIcon) mTourIcon.innerHTML = ICONS.pauseMobile;
+      if (hudPauseBtn) {
+        hudPauseBtn.classList.remove('is-paused');
+        hudPauseBtn.setAttribute('aria-label', 'Pausar tour');
+        hudPauseBtn.setAttribute('title', 'Pausar tour');
+        hudPauseBtn.innerHTML = ICONS.pause;
+      }
+    }
+
+    if (kickerEl && kickerEl.dataset.baseKicker) {
+      kickerEl.textContent = isPaused
+        ? `${kickerEl.dataset.baseKicker} · EN PAUSA`
+        : kickerEl.dataset.baseKicker;
+    }
 
     const fillEl = $('tour-progress-fill');
-    fillEl.style.width = `${Math.min(100, Math.max(2, info.progress || 0)).toFixed(2)}%`;
+    if (fillEl) {
+      fillEl.style.width = `${Math.min(100, Math.max(2, info.progress || 0)).toFixed(2)}%`;
+    }
 
     if (!info.phaseChanged) return;
 
     const imgEl = $('tour-img');
     const badgeEl = $('tour-icon-badge');
-    const kickerEl = $('tour-kicker');
 
     if (info.phase === 'stay' && info.stop) {
       const s = info.stop;
@@ -1464,8 +1587,10 @@
         badgeEl.style.borderColor = 'var(--accent)';
       }
 
+      const baseKicker = `PARADA ${s.indexLabel} DE ${String(info.totalStops).padStart(2, '0')}`;
       kickerEl.style.color = 'var(--accent)';
-      kickerEl.textContent = `PARADA ${s.indexLabel} DE ${String(info.totalStops).padStart(2, '0')}`;
+      kickerEl.dataset.baseKicker = baseKicker;
+      kickerEl.textContent = isPaused ? `${baseKicker} · EN PAUSA` : baseKicker;
       $('tour-coords').textContent = s.dms || '';
       $('tour-city').textContent = s.country ? `${s.city}, ${s.country}` : s.city;
       const firstNote = Array.isArray(s.notes) && s.notes[0] ? (s.notes[0].body || s.notes[0].text || '') : '';
@@ -1475,8 +1600,10 @@
         ? `Regreso desde ${rawStop.returnFrom || 'excursión'}`
         : (rawStop.isExcursion && rawStop.parentStopName ? `Excursión desde ${rawStop.parentStopName}` : '');
       $('tour-quote').textContent = firstNote || firstCaption || excursionHint || s.dateLabel || '';
-      fillEl.style.background = 'var(--accent)';
-      tourEl.classList.add('visible');
+      if (fillEl) fillEl.style.background = 'var(--accent)';
+      if (tourEl && !(isMobile() && state.mobileView !== 'map')) {
+        tourEl.classList.add('visible');
+      }
     } else if (info.phase === 'transit' && info.segment) {
       const leg = info.segment;
       const modeVar = `var(--route-${leg.mode}, var(--accent))`;
@@ -1487,22 +1614,31 @@
       badgeEl.style.borderColor = modeVar;
 
       const isReturnArc = Boolean(leg.isReturnArc || (leg.raw && leg.raw.isReturnArc));
+      const baseKicker = `${isReturnArc ? 'REGRESO A BASE' : 'EN RUTA'} · ${String(leg.label || 'VIAJE').toUpperCase()} · ${Math.round(leg.km).toLocaleString('es-CL')} KM`;
       kickerEl.style.color = modeVar;
-      kickerEl.textContent = `${isReturnArc ? 'REGRESO A BASE' : 'EN RUTA'} · ${String(leg.label || 'VIAJE').toUpperCase()} · ${Math.round(leg.km).toLocaleString('es-CL')} KM`;
+      kickerEl.dataset.baseKicker = baseKicker;
+      kickerEl.textContent = isPaused ? `${baseKicker} · EN PAUSA` : baseKicker;
       $('tour-coords').textContent = leg.routeName || leg.label;
       $('tour-city').textContent = `${info.fromStop.city} → ${info.toStop.city}`;
       $('tour-quote').textContent = isReturnArc
         ? `Regreso a ${info.toStop.city} tras excursión en ${info.fromStop.city}`
         : `Rumbo a ${info.toStop.city}${info.toStop.country ? ' (' + info.toStop.country + ')' : ''} · ${info.toStop.dateLabel || ''}`;
-      fillEl.style.background = modeVar;
-      tourEl.classList.add('visible');
+      if (fillEl) fillEl.style.background = modeVar;
+      if (tourEl && !(isMobile() && state.mobileView !== 'map')) {
+        tourEl.classList.add('visible');
+      }
     }
   }
 
   function toggleTour() {
     if (!state.globe) return;
     if (state.globe.isTourPlaying()) {
-      state.globe.stopTour('manual');
+      state.globe.pauseTour('manual');
+      return;
+    }
+    if (state.globe.isTourPaused()) {
+      if (isMobile()) setMobileView('map');
+      state.globe.resumeTour();
       return;
     }
     const stops = state.journey ? state.journey.stops : [];
@@ -1785,8 +1921,24 @@
     const ranges = (state.trip && Array.isArray(state.trip.itineraryRanges))
       ? state.trip.itineraryRanges.slice()
       : [];
+    const draft = state.rangeDraftCity;
+    const hasDraftCoords = Boolean(draft && global.ViajeEngine.hasValidCoords(draft.lat, draft.lng));
+
     const topLevel = ranges
-      .filter((r) => r && !r.parentRangeId && (!excludeRangeId || String(r.id) !== String(excludeRangeId)))
+      .filter((r) => {
+        if (!r || r.parentRangeId) return false;
+        if (excludeRangeId && String(r.id) === String(excludeRangeId)) return false;
+        if (hasDraftCoords && global.ViajeEngine.hasValidCoords(r.lat, r.lng) && global.ViajeGeo && typeof global.ViajeGeo.distanceKm === 'function') {
+          const distKm = global.ViajeGeo.distanceKm(
+            { lat: Number(draft.lat), lng: Number(draft.lng) },
+            { lat: Number(r.lat), lng: Number(r.lng) }
+          );
+          if (Number.isFinite(distKm) && distKm > 150) {
+            return false;
+          }
+        }
+        return true;
+      })
       .sort((a, b) => {
         const aMs = Number.isFinite(a.startMs) ? a.startMs : global.ViajeEngine.parseDateMs(a.startAt);
         const bMs = Number.isFinite(b.startMs) ? b.startMs : global.ViajeEngine.parseDateMs(b.startAt);
@@ -2380,230 +2532,280 @@
 
   async function handleFileUpload(fileList) {
     if (isReadOnly()) return;
+    if (uploadInProgress) {
+      showToast('Ya hay una subida en curso');
+      return;
+    }
     const files = Array.from(fileList || []).filter((f) => f && f.size >= 0);
     if (files.length === 0) return;
 
-    const trip = await ensureTripRecord();
-    if (!Array.isArray(trip.itineraryRanges)) trip.itineraryRanges = [];
+    uploadInProgress = true;
+    uploadAbortRequested = false;
+    if (uploadProgressHideTimer) {
+      clearTimeout(uploadProgressHideTimer);
+      uploadProgressHideTimer = null;
+    }
 
     const progWrap = $('upload-progress-wrap');
     const progLabel = $('upload-progress-label');
     const progPct = $('upload-progress-pct');
     const progFill = $('upload-progress-fill');
+    const cancelBtn = $('btn-upload-cancel');
+    const retryWrap = $('upload-retry-wrap');
+    const retryText = $('upload-retry-text');
 
-    progWrap.hidden = false;
-    progPct.textContent = '0%';
-    progFill.style.width = '0%';
+    try {
+      const trip = await ensureTripRecord();
+      if (!Array.isArray(trip.itineraryRanges)) trip.itineraryRanges = [];
 
-    const existingFingerprints = new Set(
-      state.photos.filter((p) => p && !p.deletedAt && p.fingerprint).map((p) => p.fingerprint)
-    );
+      if (retryWrap) retryWrap.hidden = true;
+      if (progWrap) progWrap.hidden = false;
+      if (progPct) progPct.textContent = '0%';
+      if (progFill) progFill.style.width = '0%';
+      if (cancelBtn) {
+        cancelBtn.hidden = false;
+        cancelBtn.disabled = false;
+        const cancelSpan = cancelBtn.querySelector('span');
+        if (cancelSpan) cancelSpan.textContent = 'Detener y conservar';
+      }
 
-    let duplicates = 0;
-    const processedItems = [];
+      const existingQuickKeys = new Set(
+        state.photos
+          .filter((p) => p && !p.deletedAt && p.quickPreFingerprint)
+          .map((p) => p.quickPreFingerprint)
+      );
+      const existingFingerprints = new Set(
+        state.photos
+          .filter((p) => p && !p.deletedAt && p.fingerprint)
+          .map((p) => p.fingerprint)
+      );
 
-    // -----------------------------------------------------------------------
-    // PHASE 1: Read & Compress All Files
-    // -----------------------------------------------------------------------
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const pct = Math.round(((i + 0.25) / files.length) * 45);
-      progLabel.textContent = `Leyendo ${i + 1} / ${files.length}...`;
-      progPct.textContent = `${pct}%`;
-      progFill.style.width = `${pct}%`;
+      let added = 0;
+      let skippedDuplicates = 0;
+      let failedCount = 0;
+      const failedFiles = [];
+      const gpsPhotoIds = [];
+      const unlocatedPhotoIds = [];
+      const thumbOnlyCache = isMobile() || files.length > 10;
+      const readTimeoutMs = isMobile() ? 25000 : 40000;
 
-      try {
-        const processed = await global.ViajeExif.processPhotoFile(file, {
-          cameraClockOffsets: state.cameraClockOffsets,
-          tripId: trip.id
-        });
-        const photo = processed.photo;
+      // ---------------------------------------------------------------------
+      // PHASE A: Streaming 1-by-1 Pre-filter, Compress, Level 1/2 & Save to IDB
+      // ---------------------------------------------------------------------
+      for (let i = 0; i < files.length; i++) {
+        if (uploadAbortRequested) break;
+        const file = files[i];
+        const pct = Math.round((i / files.length) * 60);
+        if (progLabel) progLabel.textContent = `Guardadas ${added}/${files.length} · Leyendo ${i + 1}/${files.length}...`;
+        if (progPct) progPct.textContent = `${pct}%`;
+        if (progFill) progFill.style.width = `${pct}%`;
 
-        if (photo.fingerprint && existingFingerprints.has(photo.fingerprint)) {
-          duplicates += 1;
+        const quickKey = (global.ViajeExif && typeof global.ViajeExif.buildQuickPreFingerprint === 'function')
+          ? global.ViajeExif.buildQuickPreFingerprint(file)
+          : '';
+        if (quickKey && quickKey !== '::0::0' && existingQuickKeys.has(quickKey)) {
+          skippedDuplicates += 1;
           continue;
         }
-        if (photo.fingerprint) existingFingerprints.add(photo.fingerprint);
 
-        if (processed.aiThumbBase64) {
-          state.aiThumbCache.set(photo.id, processed.aiThumbBase64);
+        try {
+          const processed = await global.ViajeExif.processPhotoFile(file, {
+            cameraClockOffsets: state.cameraClockOffsets,
+            tripId: trip.id,
+            skipAiThumb: true,
+            readTimeoutMs
+          });
+          const photo = processed.photo;
+          if (quickKey) {
+            photo.quickPreFingerprint = quickKey;
+          }
+
+          if (photo.fingerprint && existingFingerprints.has(photo.fingerprint)) {
+            skippedDuplicates += 1;
+            if (quickKey && quickKey !== '::0::0') existingQuickKeys.add(quickKey);
+            continue;
+          }
+
+          const cascade = await global.ViajeDetector.detectLocationCascade(
+            photo,
+            buildDetectorContext(photo, {
+              enableOcr: false,
+              enableVisionAI: false
+            })
+          );
+          await applyDetectionResultToPhoto(photo, cascade);
+
+          const blobs = (processed.thumbBlob || processed.fullBlob)
+            ? { thumbBlob: processed.thumbBlob || null, fullBlob: processed.fullBlob || null }
+            : null;
+          await global.ViajeStorage.putPhoto(photo, blobs);
+          if (blobs) {
+            cachePhotoBlobs(photo.id, blobs, { thumbOnly: thumbOnlyCache });
+          }
+
+          state.photos.push(photo);
+          if (photo.fingerprint) existingFingerprints.add(photo.fingerprint);
+          if (quickKey && quickKey !== '::0::0') existingQuickKeys.add(quickKey);
+          added += 1;
+
+          if (global.ViajeEngine.hasValidCoords(photo.lat, photo.lng)) {
+            gpsPhotoIds.push(photo.id);
+          } else if (!cascade.resolved) {
+            unlocatedPhotoIds.push(photo.id);
+          }
+        } catch (err) {
+          failedCount += 1;
+          failedFiles.push(file);
+          console.warn('Error processing file:', file && file.name, err);
         }
 
-        processedItems.push({
-          photo,
-          thumbBlob: processed.thumbBlob || null,
-          fullBlob: processed.fullBlob || null,
-          aiThumbBase64: processed.aiThumbBase64 || null,
-          rawMeta: processed.rawMeta || null
-        });
-      } catch (err) {
-        console.warn('Error processing file:', file.name, err);
+        const donePct = Math.round(((i + 1) / files.length) * 60);
+        if (progLabel) {
+          progLabel.textContent = `Guardadas ${added}/${files.length}${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}...`;
+        }
+        if (progPct) progPct.textContent = `${donePct}%`;
+        if (progFill) progFill.style.width = `${donePct}%`;
+
+        await new Promise((r) => setTimeout(r, 0));
+        if (uploadAbortRequested) break;
       }
 
-      const donePct = Math.round(((i + 1) / files.length) * 45);
-      progPct.textContent = `${donePct}%`;
-      progFill.style.width = `${donePct}%`;
-    }
+      // Immediate UI refresh so saved photos appear right away
+      refreshAllUI(added > 0);
 
-    if (processedItems.length === 0) {
-      progLabel.textContent = duplicates > 0
-        ? `Completado · ${duplicates} duplicada(s) omitida(s)`
-        : 'No se procesaron archivos válidos';
-      progPct.textContent = '100%';
-      progFill.style.width = '100%';
-      setTimeout(() => {
-        progWrap.hidden = true;
-      }, 2200);
-      if (duplicates > 0) {
-        showToast(`${duplicates} foto(s) ya existían en la bitácora`);
-      }
-      return;
-    }
-
-    // -----------------------------------------------------------------------
-    // PHASE 2: Single Batch Reverse Geocode for All GPS Photos
-    // -----------------------------------------------------------------------
-    const gpsItems = [];
-    const nonGpsItems = [];
-    for (const item of processedItems) {
-      if (global.ViajeEngine.hasValidCoords(item.photo.lat, item.photo.lng)) {
-        gpsItems.push(item);
-      } else {
-        nonGpsItems.push(item);
-      }
-    }
-
-    if (gpsItems.length > 0) {
-      progLabel.textContent = 'Detectando ciudades en el mapa...';
-      progPct.textContent = '55%';
-      progFill.style.width = '55%';
-      await global.ViajeExif.batchReverseGeocode(
-        gpsItems.map((x) => x.photo),
-        global.ViajeStorage,
-        {
-          onProgress: (info) => {
-            if (info && info.totalCells > 0) {
-              const p = 55 + Math.round((info.completedCells / info.totalCells) * 15);
-              progPct.textContent = `${p}%`;
-              progFill.style.width = `${p}%`;
+      // ---------------------------------------------------------------------
+      // PHASE B: Deferred Reverse Geocoding for GPS Photos
+      // ---------------------------------------------------------------------
+      if (!uploadAbortRequested && gpsPhotoIds.length > 0) {
+        const gpsIdSet = new Set(gpsPhotoIds);
+        const gpsPhotos = state.photos.filter((p) => p && !p.deletedAt && gpsIdSet.has(p.id));
+        if (gpsPhotos.length > 0) {
+          if (progLabel) progLabel.textContent = 'Detectando ciudades en el mapa...';
+          if (progPct) progPct.textContent = '65%';
+          if (progFill) progFill.style.width = '65%';
+          await global.ViajeExif.batchReverseGeocode(gpsPhotos, global.ViajeStorage, {
+            onProgress: (info) => {
+              if (info && info.totalCells > 0) {
+                const p = 65 + Math.round((info.completedCells / info.totalCells) * 15);
+                if (progPct) progPct.textContent = `${p}%`;
+                if (progFill) progFill.style.width = `${p}%`;
+              }
             }
+          });
+          for (const gp of gpsPhotos) {
+            await global.ViajeStorage.updatePhoto(gp);
           }
         }
+      }
+
+      // ---------------------------------------------------------------------
+      // PHASE C: Deferred Level 3 (Vision AI / OCR) for Unlocated Photos
+      // ---------------------------------------------------------------------
+      const geminiKey = global.ViajeDetector.getStoredGeminiKey();
+      const shouldRunLevel3 = Boolean(
+        (state.aiPrefs.enableVisionAI && geminiKey) || state.aiPrefs.enableOcr
       );
-    }
 
-    // -----------------------------------------------------------------------
-    // PHASE 3: Level 1 (GPS/XMP/Archivo) + Level 2A (Ranges) + Level 2B (Neighbors)
-    // -----------------------------------------------------------------------
-    progLabel.textContent = 'Ubicando por itinerario y cercanía temporal...';
-    progPct.textContent = '74%';
-    progFill.style.width = '74%';
+      if (!uploadAbortRequested && unlocatedPhotoIds.length > 0 && shouldRunLevel3) {
+        for (let i = 0; i < unlocatedPhotoIds.length; i++) {
+          if (uploadAbortRequested) break;
+          const pid = unlocatedPhotoIds[i];
+          const photo = state.photos.find((p) => p && !p.deletedAt && p.id === pid);
+          if (!photo || global.ViajeEngine.hasValidCoords(photo.lat, photo.lng)) continue;
 
-    // 3a. Add all GPS-resolved photos (Level 1) into state.photos + IndexedDB first
-    for (const item of gpsItems) {
-      const cascade1 = await global.ViajeDetector.detectLocationCascade(
-        item.photo,
-        buildDetectorContext(item.photo, {
-          aiThumbBase64: item.aiThumbBase64,
-          enableOcr: false,
-          enableVisionAI: false
-        })
-      );
-      await applyDetectionResultToPhoto(item.photo, cascade1, { aiThumbBase64: item.aiThumbBase64 });
+          if (progLabel) progLabel.textContent = `Analizando visualmente ${i + 1} / ${unlocatedPhotoIds.length}...`;
+          const pct = 80 + Math.round(((i + 0.5) / unlocatedPhotoIds.length) * 18);
+          if (progPct) progPct.textContent = `${pct}%`;
+          if (progFill) progFill.style.width = `${pct}%`;
 
-      const blobs = (item.thumbBlob || item.fullBlob)
-        ? { thumbBlob: item.thumbBlob, fullBlob: item.fullBlob }
-        : null;
-      await global.ViajeStorage.putPhoto(item.photo, blobs);
-      if (blobs) cachePhotoBlobs(item.photo.id, blobs);
-      state.photos.push(item.photo);
-    }
+          let sourceBlob = null;
+          let aiThumbBase64 = null;
+          try {
+            const rec = await global.ViajeStorage.getPhotoBlobs(pid);
+            sourceBlob = rec ? (rec.fullBlob || rec.thumbBlob || null) : null;
+            if (
+              state.aiPrefs.enableVisionAI &&
+              geminiKey &&
+              sourceBlob &&
+              global.ViajeExif &&
+              typeof global.ViajeExif.generateAiThumbFromBlob === 'function'
+            ) {
+              aiThumbBase64 = await global.ViajeExif.generateAiThumbFromBlob(sourceBlob);
+            }
 
-    // 3b. Run Level 1 + 2A (Itinerary Ranges) + 2B (Temporal Neighbors) on non-GPS items BEFORE Vision AI
-    const stillUnlocatedItems = [];
-    for (const item of nonGpsItems) {
-      const cascade2 = await global.ViajeDetector.detectLocationCascade(
-        item.photo,
-        buildDetectorContext(item.photo, {
-          aiThumbBase64: item.aiThumbBase64,
-          enableOcr: false,
-          enableVisionAI: false
-        })
-      );
-      await applyDetectionResultToPhoto(item.photo, cascade2, { aiThumbBase64: item.aiThumbBase64 });
+            const cascade3 = await global.ViajeDetector.detectLocationCascade(
+              photo,
+              buildDetectorContext(photo, {
+                aiThumbBase64,
+                visualData: {
+                  visualSignature: photo.visualSignature,
+                  fullBlob: sourceBlob
+                },
+                enableOcr: Boolean(state.aiPrefs.enableOcr),
+                enableVisionAI: Boolean(state.aiPrefs.enableVisionAI && geminiKey),
+                geminiApiKey: geminiKey
+              })
+            );
+            await applyDetectionResultToPhoto(photo, cascade3);
+            await global.ViajeStorage.updatePhoto(photo);
+          } catch (err3) {
+            console.warn('Error in deferred Level 3 detection:', photo.fileName, err3);
+          } finally {
+            aiThumbBase64 = null;
+            sourceBlob = null;
+          }
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
 
-      if (cascade2.resolved) {
-        const blobs = (item.thumbBlob || item.fullBlob)
-          ? { thumbBlob: item.thumbBlob, fullBlob: item.fullBlob }
-          : null;
-        await global.ViajeStorage.putPhoto(item.photo, blobs);
-        if (blobs) cachePhotoBlobs(item.photo.id, blobs);
-        state.photos.push(item.photo);
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (progPct) progPct.textContent = '100%';
+      if (progFill) progFill.style.width = '100%';
+      if (progLabel) {
+        if (uploadAbortRequested) {
+          progLabel.textContent = `Detenido · ${added} guardadas${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}`;
+        } else if (added > 0 || skippedDuplicates > 0) {
+          progLabel.textContent = `Completado · ${added} guardadas${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}`;
+        } else {
+          progLabel.textContent = 'No se procesaron archivos válidos';
+        }
+      }
+      uploadProgressHideTimer = setTimeout(() => {
+        if (progWrap) progWrap.hidden = true;
+        uploadProgressHideTimer = null;
+      }, 2400);
+
+      refreshAllUI(added > 0);
+      renderReviewTray();
+      renderItineraryRanges();
+
+      if (failedFiles.length > 0) {
+        lastFailedUploadFiles = failedFiles.slice();
+        if (retryText) {
+          retryText.textContent = `${added} guardadas · ${skippedDuplicates} omitidas · ${failedFiles.length} pendientes de iCloud`;
+        }
+        if (retryWrap) retryWrap.hidden = false;
       } else {
-        stillUnlocatedItems.push(item);
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // PHASE 4: Level 3 Vision AI / OCR ONLY for Still-Unlocated Photos
-    // -----------------------------------------------------------------------
-    const geminiKey = global.ViajeDetector.getStoredGeminiKey();
-    const shouldRunLevel3 = Boolean(
-      (state.aiPrefs.enableVisionAI && geminiKey) || state.aiPrefs.enableOcr
-    );
-
-    for (let i = 0; i < stillUnlocatedItems.length; i++) {
-      const item = stillUnlocatedItems[i];
-      if (shouldRunLevel3) {
-        progLabel.textContent = `Analizando visualmente ${i + 1} / ${stillUnlocatedItems.length}...`;
-        const pct = 80 + Math.round(((i + 0.5) / stillUnlocatedItems.length) * 18);
-        progPct.textContent = `${pct}%`;
-        progFill.style.width = `${pct}%`;
-
-        const cascade3 = await global.ViajeDetector.detectLocationCascade(
-          item.photo,
-          buildDetectorContext(item.photo, {
-            aiThumbBase64: item.aiThumbBase64,
-            visualData: {
-              visualSignature: item.photo.visualSignature,
-              fullBlob: item.fullBlob || item.thumbBlob || null
-            },
-            enableOcr: Boolean(state.aiPrefs.enableOcr),
-            enableVisionAI: Boolean(state.aiPrefs.enableVisionAI && geminiKey),
-            geminiApiKey: geminiKey
-          })
-        );
-        await applyDetectionResultToPhoto(item.photo, cascade3, { aiThumbBase64: item.aiThumbBase64 });
+        lastFailedUploadFiles = [];
+        if (retryWrap) retryWrap.hidden = true;
       }
 
-      const blobs = (item.thumbBlob || item.fullBlob)
-        ? { thumbBlob: item.thumbBlob, fullBlob: item.fullBlob }
-        : null;
-      await global.ViajeStorage.putPhoto(item.photo, blobs);
-      if (blobs) cachePhotoBlobs(item.photo.id, blobs);
-      state.photos.push(item.photo);
-    }
-
-    const added = processedItems.length;
-    progLabel.textContent = `Completado · ${added} añadida(s)${duplicates ? `, ${duplicates} duplicada(s) omitida(s)` : ''}`;
-    progPct.textContent = '100%';
-    progFill.style.width = '100%';
-    setTimeout(() => {
-      progWrap.hidden = true;
-    }, 2400);
-
-    refreshAllUI(added > 0);
-    renderReviewTray();
-    renderItineraryRanges();
-
-    if (added > 0) {
-      const pendingNow = state.journey ? state.journey.pendingPhotos.length : 0;
-      if (pendingNow > 0) {
-        activateUploadTab('review');
+      if (uploadAbortRequested) {
+        showToast(`Subida detenida · ${added} foto(s) conservada(s)`);
+      } else if (added > 0) {
+        const pendingNow = state.journey ? state.journey.pendingPhotos.length : 0;
+        if (pendingNow > 0 && failedFiles.length === 0) {
+          activateUploadTab('review');
+        }
+        showToast(`${added} foto(s) importada(s)${pendingNow ? ` · ${pendingNow} en Bandeja de Revisión` : ''}${failedCount ? ` · ${failedCount} pendiente(s)` : ''}`);
+      } else if (skippedDuplicates > 0 && failedFiles.length === 0) {
+        showToast(`${skippedDuplicates} foto(s) ya existían en la bitácora`);
+      } else if (failedFiles.length > 0) {
+        showToast(`${failedFiles.length} archivo(s) fallaron o tardaron en descargar de iCloud`);
       }
-      showToast(`${added} foto(s) importada(s)${pendingNow ? ` · ${pendingNow} en Bandeja de Revisión` : ''}`);
-    } else if (duplicates > 0) {
-      showToast(`${duplicates} foto(s) ya existían en la bitácora`);
+    } finally {
+      uploadInProgress = false;
+      if (cancelBtn) cancelBtn.hidden = true;
     }
   }
 
@@ -2953,15 +3155,17 @@
       const quickStops = stops.slice(0, 8);
       const quickCities = (det.quickCandidates || []).slice(0, 6);
       const dtVal = toDatetimeLocalValue(p.takenAt || p.rawTakenAt);
+      const isNoExifDate = p.dateSource === 'file_modified' || p.dateSource === 'import_time';
 
       return `
         <article class="review-card" data-review-id="${escapeHtml(p.id)}">
           <div class="review-card-head">
-            ${thumb ? `<img class="review-thumb" src="${escapeHtml(thumb)}" alt="" />` : `<div class="review-thumb stop-thumb-fallback">RAW</div>`}
+            ${thumb ? `<img class="review-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" />` : `<div class="review-thumb stop-thumb-fallback">RAW</div>`}
             <div class="review-meta">
               <div class="review-filename">${escapeHtml(p.fileName || p.title || 'Fotografía')}</div>
               <div class="review-sub">
-                ${escapeHtml(p.format || 'IMG')} · ${escapeHtml(p.camera || 'Cámara desconocida')} · ${escapeHtml(formatShortDateTime(p.takenAt || p.rawTakenAt) || 'Sin fecha')}
+                <span>${escapeHtml(p.format || 'IMG')} · ${escapeHtml(p.camera || 'Cámara desconocida')} · ${escapeHtml(formatShortDateTime(p.takenAt || p.rawTakenAt) || 'Sin fecha')}</span>
+                ${isNoExifDate ? '<span class="badge-no-exif">Fecha sin EXIF</span>' : ''}
               </div>
               <div class="toolbar-row" style="margin-top:6px;">
                 <button class="btn btn-sm" type="button" data-analyze-ai="${escapeHtml(p.id)}">Analizar imagen (Visión IA / OCR)</button>
@@ -3201,6 +3405,74 @@
     }
   }
 
+  function renderSavedClockOffsets() {
+    const wrapEl = $('clock-saved-offsets-wrap');
+    const listEl = $('clock-saved-offsets-list');
+    if (!wrapEl || !listEl) return;
+
+    const entries = Object.entries(state.cameraClockOffsets || {})
+      .filter(([, delta]) => typeof delta === 'number' && Number.isFinite(delta) && delta !== 0);
+
+    if (entries.length === 0) {
+      wrapEl.hidden = true;
+      listEl.innerHTML = '';
+      return;
+    }
+
+    wrapEl.hidden = false;
+    listEl.innerHTML = entries.map(([camera, deltaMs]) => {
+      const camLabel = camera === '__ALL__' ? 'Todas las fotos RAW' : camera;
+      const deltaLabel = global.ViajeEngine.formatDeltaHuman(deltaMs);
+      return `
+        <div class="saved-offset-item">
+          <div class="saved-offset-info">
+            <div class="saved-offset-cam">${escapeHtml(camLabel)}</div>
+            <div class="saved-offset-delta">${escapeHtml(deltaLabel)}</div>
+          </div>
+          <button class="btn btn-sm btn-danger-soft" type="button" data-clear-camera-offset="${escapeHtml(camera)}">Quitar desfase y restaurar fotos actuales</button>
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('[data-clear-camera-offset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const camera = btn.dataset.clearCameraOffset;
+        if (!camera) return;
+
+        delete state.cameraClockOffsets[camera];
+        await global.ViajeStorage.saveCameraClockOffsets(state.cameraClockOffsets);
+
+        let restoredCount = 0;
+        for (const p of state.photos) {
+          if (!p || p.deletedAt) continue;
+          const matchesCam = camera === '__ALL__' || (p.camera || 'Cámara desconocida') === camera;
+          if (!matchesCam || Number(p.timeShiftMs) === 0) continue;
+
+          const shouldKeep = global.ViajeExif &&
+            typeof global.ViajeExif.shouldApplyCameraClockOffset === 'function' &&
+            global.ViajeExif.shouldApplyCameraClockOffset(p.rawTakenAt, p.timeShiftMs, p.dateSource || 'exif');
+
+          if (!shouldKeep) {
+            p.takenAt = p.rawTakenAt || p.takenAt;
+            p.timeShiftMs = 0;
+            p.suspiciousFutureClock = global.ViajeEngine.isSuspiciousFutureDate(p.takenAt);
+            p.updatedAt = new Date().toISOString();
+            await global.ViajeStorage.updatePhoto(p);
+            restoredCount += 1;
+          }
+        }
+
+        refreshAllUI(true);
+        renderSavedClockOffsets();
+        if (typeof $('cal-camera-select')?.onchange === 'function') {
+          $('cal-camera-select').onchange();
+        }
+        const camLabel = camera === '__ALL__' ? 'Todas las fotos RAW' : camera;
+        showToast(`Desfase quitado de ${camLabel} · ${restoredCount} foto(s) restaurada(s)`);
+      });
+    });
+  }
+
   function openClockCalibrator(preferredCamera) {
     const select = $('cal-camera-select');
     const cameras = getUniqueCameras();
@@ -3233,6 +3505,7 @@
 
     select.onchange = syncSampleForCamera;
     syncSampleForCamera();
+    renderSavedClockOffsets();
     openModal('clock-modal');
   }
 
@@ -3347,6 +3620,9 @@
   // PHOTO LIGHTBOX
   // =========================================================================
   function openLightbox(photoId, stopPhotoIds) {
+    if (state.globe && state.globe.isTourPlaying()) {
+      state.globe.pauseTour('read-journal');
+    }
     const allLocated = state.journey ? state.journey.locatedPhotos : state.photos.filter((p) => !p.deletedAt);
     const listIds = Array.isArray(stopPhotoIds) && stopPhotoIds.length > 0
       ? stopPhotoIds
@@ -3386,6 +3662,20 @@
     const imgEl = $('lb-img');
     imgEl.src = getPhotoFullUrl(photo);
     imgEl.alt = photo.title || photo.caption || photo.fileName || 'Fotografía';
+    if (!photo.fullUrl && !photo.fullDataUrl) {
+      const cached = state.photoUrlCache.get(photo.id);
+      if (!cached || !cached.fullUrl) {
+        const targetPhotoId = photo.id;
+        ensurePhotoFullUrl(photo).then((fullUrl) => {
+          if (fullUrl && state.lightbox.open && state.lightbox.photoId === targetPhotoId) {
+            const curImg = $('lb-img');
+            if (curImg && curImg.src !== fullUrl) {
+              curImg.src = fullUrl;
+            }
+          }
+        });
+      }
+    }
 
     const badges = [];
     badges.push(`<span class="lb-pill">${escapeHtml(photo.formatLabel || photo.format || 'IMG')}</span>`);
@@ -3630,7 +3920,11 @@
       });
     });
     $('btn-toggle-journal').addEventListener('click', () => {
-      setDesktopPanels(!$('route-rail').classList.contains('collapsed'), $('journal-sheet').classList.contains('collapsed'));
+      const openingJournal = $('journal-sheet').classList.contains('collapsed');
+      if (openingJournal && state.globe && state.globe.isTourPlaying()) {
+        state.globe.pauseTour('read-journal');
+      }
+      setDesktopPanels(!$('route-rail').classList.contains('collapsed'), openingJournal);
     });
     $('btn-cinema').addEventListener('click', () => {
       const any = !$('route-rail').classList.contains('collapsed') || !$('journal-sheet').classList.contains('collapsed');
@@ -3641,7 +3935,9 @@
       btn.addEventListener('click', () => {
         const k = btn.dataset.mtab;
         if (k === 'tour') { toggleTour(); return; }
-        if (state.globe && state.globe.isTourPlaying()) state.globe.stopTour('manual');
+        if ((k === 'journal' || k === 'route') && state.globe && state.globe.isTourPlaying()) {
+          state.globe.pauseTour('read-journal');
+        }
         setMobileView(k);
       });
     });
@@ -3649,11 +3945,31 @@
     $('mobile-peek-card').addEventListener('click', () => setMobileView('journal'));
     $('peek-prev').addEventListener('click', (e) => { e.stopPropagation(); stepStop(-1); });
     $('peek-next').addEventListener('click', (e) => { e.stopPropagation(); stepStop(1); });
-    $('dock-prev').addEventListener('click', () => stepStop(-1));
-    $('dock-next').addEventListener('click', () => stepStop(1));
+    $('dock-prev').addEventListener('click', () => {
+      if (state.globe && state.globe.isTourActive()) state.globe.jumpTourStop(-1);
+      else stepStop(-1);
+    });
+    $('dock-next').addEventListener('click', () => {
+      if (state.globe && state.globe.isTourActive()) state.globe.jumpTourStop(1);
+      else stepStop(1);
+    });
     $('tour-prev').addEventListener('click', (e) => { e.stopPropagation(); state.globe?.jumpTourStop(-1); });
     $('tour-next').addEventListener('click', (e) => { e.stopPropagation(); state.globe?.jumpTourStop(1); });
+    $('tour-pause-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleTour(); });
+    $('tour-stop-btn').addEventListener('click', (e) => { e.stopPropagation(); state.globe?.stopTour('manual'); });
+    $('tour-open-journal-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.globe && state.globe.isTourPlaying()) {
+        state.globe.pauseTour('read-journal');
+      }
+      if (isMobile()) {
+        setMobileView('journal');
+      } else {
+        setDesktopPanels(state.desktopPanels.rail, true);
+      }
+    });
     $('btn-play').addEventListener('click', toggleTour);
+    $('btn-tour-stop').addEventListener('click', () => state.globe?.stopTour('manual'));
 
     document.querySelectorAll('[data-close-sheets]').forEach((b) => {
       b.addEventListener('click', () => setMobileView('map'));
@@ -3665,7 +3981,6 @@
     document.querySelectorAll('[data-region]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (state.globe) {
-          state.globe.stopTour('manual');
           state.globe.focusRegion(btn.dataset.region);
         }
         if (isMobile()) setMobileView('map');
@@ -3694,8 +4009,15 @@
         else if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); }
         return;
       }
-      if (e.key === 'ArrowLeft') { e.preventDefault(); stepStop(-1); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); stepStop(1); }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (state.globe && state.globe.isTourActive()) state.globe.jumpTourStop(-1);
+        else stepStop(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (state.globe && state.globe.isTourActive()) state.globe.jumpTourStop(1);
+        else stepStop(1);
+      }
     });
 
     // Top-level action triggers
@@ -3768,6 +4090,7 @@
         const prevName = state.rangeDraftCity.placeName || state.rangeDraftCity.name || '';
         if (cur !== prevName) {
           state.rangeDraftCity = null;
+          populateRangeParentSelect(state.editingRangeId);
           updateRangeParentSuggestion(null);
         }
       }
@@ -3784,10 +4107,28 @@
         subEl.value = c.subPlace;
       }
       $('range-city-results').hidden = true;
+      populateRangeParentSelect(state.editingRangeId);
       updateRangeParentSuggestion(c);
     });
 
-    // Upload inputs + drag-and-drop
+    // Upload inputs + drag-and-drop + cancel/retry
+    $('btn-upload-cancel')?.addEventListener('click', () => {
+      if (!uploadInProgress) return;
+      uploadAbortRequested = true;
+      const btn = $('btn-upload-cancel');
+      if (btn) {
+        btn.disabled = true;
+        const lbl = btn.querySelector('span');
+        if (lbl) lbl.textContent = 'Deteniendo...';
+      }
+      const progLbl = $('upload-progress-label');
+      if (progLbl) progLbl.textContent = 'Deteniendo y conservando guardadas...';
+    });
+    $('btn-upload-retry')?.addEventListener('click', () => {
+      if (uploadInProgress || lastFailedUploadFiles.length === 0) return;
+      const retryList = lastFailedUploadFiles.slice();
+      handleFileUpload(retryList);
+    });
     $('input-upload-gallery').addEventListener('change', (e) => {
       handleFileUpload(e.target.files);
       e.target.value = '';
