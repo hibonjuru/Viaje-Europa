@@ -756,12 +756,27 @@ button, label, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-c
   opacity: 0.75;
 }
 .leg-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: inherit;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
   background: var(--surface-hover);
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s var(--ease-out-expo);
+}
+.leg-pill.is-clickable {
+  cursor: pointer;
+}
+.leg-pill.is-clickable:hover {
+  background: var(--surface-solid);
+  border-color: var(--border-strong);
+}
+.leg-pill.is-clickable:active {
+  transform: scale(0.96);
 }
 
 /* Country Chapters (Por País rail mode) */
@@ -2062,6 +2077,19 @@ select.input-clean option {
   background: var(--ok-soft);
   color: var(--ok);
   font-weight: 600;
+}
+.range-transport-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
 }
 @media (max-width: 520px) {
   .range-card {

@@ -40,6 +40,14 @@
       .replace(/^-+|-+$/g, '') || 'parada';
   }
 
+  function normalizeLegKeyPart(v) {
+    return slugify(v);
+  }
+
+  function buildStableLegKey(fromPlaceName, toPlaceName) {
+    return `leg:${normalizeLegKeyPart(fromPlaceName)}->${normalizeLegKeyPart(toPlaceName)}`;
+  }
+
   function parseDateMs(value) {
     if (value == null || value === '') return NaN;
     if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
@@ -605,12 +613,166 @@
     });
   }
 
+  function normalizeRangePlaceName(range) {
+    if (!range || typeof range !== 'object') return '';
+    const rawName = range.placeName || range.city || range.name || range.label || '';
+    if (!rawName) return '';
+    if (ViajeGeo && typeof ViajeGeo.normalizePlaceResult === 'function') {
+      const norm = ViajeGeo.normalizePlaceResult({
+        placeName: rawName,
+        region: range.region,
+        country: range.country,
+        countryCode: range.countryCode,
+        code: range.code,
+        flag: range.flag
+      });
+      if (norm && norm.placeName) return normalizeStr(norm.placeName);
+    }
+    return normalizeStr(rawName);
+  }
+
+  function resolveTopParentRange(range, rangeById) {
+    if (!range || !rangeById) return null;
+    let cur = range;
+    const seen = new Set();
+    for (let depth = 0; depth < 4; depth++) {
+      const pid = cur.parentRangeId != null ? String(cur.parentRangeId).trim() : '';
+      if (!pid || pid === String(cur.id) || seen.has(pid)) break;
+      const next = rangeById.get(pid);
+      if (!next) return depth > 0 ? cur : null;
+      seen.add(pid);
+      cur = next;
+    }
+    return cur !== range ? cur : null;
+  }
+
+  function findChildRangeMatchForPhoto(photo, normPlace, itineraryRanges, rangeById) {
+    if (!photo || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) return null;
+    const photoMs = parseDateMs(photo.takenAt || photo.rawTakenAt || photo.createdAt);
+    const photoPlaceNorm = normalizeStr((normPlace && normPlace.placeName) || photo.placeName || photo.city || '');
+    const photoSubNorm = normalizeStr((normPlace && normPlace.subPlace) || photo.subPlace || '');
+
+    let best = null;
+    let bestByRangeId = false;
+    let bestDuration = Infinity;
+
+    for (let i = 0; i < itineraryRanges.length; i++) {
+      const r = itineraryRanges[i];
+      if (!r || typeof r !== 'object') continue;
+      const pid = r.parentRangeId != null ? String(r.parentRangeId).trim() : '';
+      if (!pid) continue;
+      const parent = resolveTopParentRange(r, rangeById);
+      if (!parent) continue;
+
+      const byRangeId =
+        photo.rangeId != null &&
+        photo.rangeId !== '' &&
+        r.id != null &&
+        String(photo.rangeId) === String(r.id);
+
+      const childPlaceNorm = normalizeRangePlaceName(r);
+      const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
+      const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
+      const startMs = parseDateMs(startVal);
+      const endMs = parseDateMs(endVal);
+
+      let byPlaceAndTime = false;
+      if (
+        childPlaceNorm &&
+        (photoPlaceNorm === childPlaceNorm || photoSubNorm === childPlaceNorm) &&
+        Number.isFinite(photoMs) &&
+        Number.isFinite(startMs) &&
+        Number.isFinite(endMs) &&
+        endMs >= startMs &&
+        photoMs >= startMs &&
+        photoMs <= endMs
+      ) {
+        byPlaceAndTime = true;
+      }
+
+      if (!byRangeId && !byPlaceAndTime) continue;
+
+      const duration = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : Infinity;
+      if (
+        !best ||
+        (byRangeId && !bestByRangeId) ||
+        (byRangeId === bestByRangeId && duration < bestDuration)
+      ) {
+        best = { childRange: r, parentRange: parent };
+        bestByRangeId = byRangeId;
+        bestDuration = duration;
+      }
+    }
+
+    return best;
+  }
+
+  function findArrivalTransportForStop(toStop, itineraryRanges) {
+    if (!toStop || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) return null;
+    const toPlaceNorm = normalizeStr(toStop.placeName);
+    if (!toPlaceNorm) return null;
+
+    const toStartMs = Number.isFinite(toStop.startMs) ? toStop.startMs : parseDateMs(toStop.startAt);
+    const toEndMs = Number.isFinite(toStop.endMs) ? toStop.endMs : parseDateMs(toStop.endAt);
+
+    let bestMode = null;
+    let bestContainsStart = false;
+    let bestDuration = Infinity;
+
+    for (let i = 0; i < itineraryRanges.length; i++) {
+      const r = itineraryRanges[i];
+      if (!r || typeof r !== 'object') continue;
+      if (r.parentRangeId && String(r.parentRangeId).trim() !== '') continue;
+
+      const mode = r.arrivalTransport ? String(r.arrivalTransport).trim() : '';
+      if (!mode || !TRANSPORT_MODES[mode]) continue;
+
+      const rPlaceNorm = normalizeRangePlaceName(r);
+      if (!rPlaceNorm || rPlaceNorm !== toPlaceNorm) continue;
+
+      const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
+      const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
+      const rStartMs = parseDateMs(startVal);
+      const rEndMs = parseDateMs(endVal);
+
+      let containsStart = false;
+      if (Number.isFinite(toStartMs) && Number.isFinite(rStartMs) && Number.isFinite(rEndMs) && rEndMs >= rStartMs) {
+        containsStart = toStartMs >= rStartMs && toStartMs <= rEndMs;
+        const effEnd = Number.isFinite(toEndMs) ? toEndMs : toStartMs;
+        const overlaps = rStartMs <= effEnd && rEndMs >= toStartMs;
+        if (!containsStart && !overlaps) continue;
+      }
+
+      const duration = Number.isFinite(rStartMs) && Number.isFinite(rEndMs) && rEndMs >= rStartMs ? rEndMs - rStartMs : Infinity;
+      if (
+        !bestMode ||
+        (containsStart && !bestContainsStart) ||
+        (containsStart === bestContainsStart && duration < bestDuration)
+      ) {
+        bestMode = mode;
+        bestContainsStart = containsStart;
+        bestDuration = duration;
+      }
+    }
+
+    return bestMode;
+  }
+
   function buildJourney(params) {
     const opts = params || {};
     const photos = Array.isArray(opts.photos) ? opts.photos : [];
     const notes = Array.isArray(opts.notes) ? opts.notes : [];
     const stopOverrides = opts.stopOverrides || {};
+    const itineraryRanges = Array.isArray(opts.itineraryRanges) ? opts.itineraryRanges : [];
     const clusterRadiusKm = opts.clusterRadiusKm === undefined ? 22 : Number(opts.clusterRadiusKm);
+
+    const rangeById = new Map();
+    for (let i = 0; i < itineraryRanges.length; i++) {
+      const r = itineraryRanges[i];
+      if (r && r.id != null && r.id !== '') {
+        rangeById.set(String(r.id), r);
+      }
+    }
 
     const activePhotos = photos.filter((p) => p && !p.deletedAt);
     const activeNotes = notes.filter((n) => n && !n.deletedAt);
@@ -656,18 +818,75 @@
     for (let i = 0; i < locatedPhotos.length; i++) {
       const p = locatedPhotos[i];
       const normPlace = normalizeTimelinePlace(p);
-      timelineItems.push({
-        kind: 'photo',
-        data: p,
-        lat: Number(p.lat),
-        lng: Number(p.lng),
-        placeName: normPlace.placeName || '',
-        subPlace: normPlace.subPlace || '',
-        normMeta: normPlace,
-        timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
-        iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
-        seq: i
-      });
+      const childFold = findChildRangeMatchForPhoto(p, normPlace, itineraryRanges, rangeById);
+
+      if (childFold && childFold.parentRange) {
+        const parent = childFold.parentRange;
+        const child = childFold.childRange;
+        const parentCoords = resolveRangeCoords(parent, itineraryRanges, 0);
+        const refLat = parentCoords ? parentCoords.lat : Number(p.lat);
+        const refLng = parentCoords ? parentCoords.lng : Number(p.lng);
+        const rawSub =
+          child.subPlace ||
+          child.placeName ||
+          child.city ||
+          child.name ||
+          child.label ||
+          normPlace.subPlace ||
+          '';
+        const parentMeta = resolvePlaceMetadata(refLat, refLng, {
+          placeName: parent.placeName || parent.city || parent.name || parent.label || '',
+          subPlace: rawSub,
+          region: parent.region,
+          country: parent.country,
+          countryCode: parent.countryCode,
+          code: parent.code,
+          flag: parent.flag
+        });
+        const effectiveSub =
+          parentMeta.subPlace ||
+          (normalizeStr(rawSub) !== normalizeStr(parentMeta.placeName) ? rawSub : '');
+        const effectivePhoto = Object.assign({}, p, {
+          placeName: parentMeta.placeName,
+          city: parentMeta.placeName,
+          subPlace: effectiveSub,
+          region: parentMeta.region || p.region || '',
+          country: parentMeta.country || p.country || '',
+          countryCode: parentMeta.countryCode || p.countryCode || '',
+          code: parentMeta.code || p.code || '',
+          flag: parentMeta.flag || p.flag || ''
+        });
+
+        timelineItems.push({
+          kind: 'photo',
+          data: effectivePhoto,
+          lat: Number(p.lat),
+          lng: Number(p.lng),
+          clusterLat: parentCoords ? parentCoords.lat : Number(p.lat),
+          clusterLng: parentCoords ? parentCoords.lng : Number(p.lng),
+          placeName: parentMeta.placeName || '',
+          subPlace: effectiveSub || '',
+          normMeta: parentMeta,
+          timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
+          iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
+          seq: i
+        });
+      } else {
+        timelineItems.push({
+          kind: 'photo',
+          data: p,
+          lat: Number(p.lat),
+          lng: Number(p.lng),
+          clusterLat: Number(p.lat),
+          clusterLng: Number(p.lng),
+          placeName: normPlace.placeName || '',
+          subPlace: normPlace.subPlace || '',
+          normMeta: normPlace,
+          timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
+          iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
+          seq: i
+        });
+      }
     }
 
     const nonLocatedNotes = [];
@@ -680,6 +899,8 @@
           data: n,
           lat: Number(n.lat),
           lng: Number(n.lng),
+          clusterLat: Number(n.lat),
+          clusterLng: Number(n.lng),
           placeName: normPlace.placeName || '',
           subPlace: normPlace.subPlace || '',
           normMeta: normPlace,
@@ -703,6 +924,8 @@
     const clusters = [];
     for (let i = 0; i < timelineItems.length; i++) {
       const item = timelineItems[i];
+      const itemLat = item.clusterLat !== undefined ? item.clusterLat : item.lat;
+      const itemLng = item.clusterLng !== undefined ? item.clusterLng : item.lng;
       const itemPlaceNorm = normalizeStr(item.placeName);
       const lastCluster = clusters.length > 0 ? clusters[clusters.length - 1] : null;
 
@@ -711,7 +934,7 @@
         const dist = ViajeGeo
           ? ViajeGeo.distanceKm(
               { lat: lastCluster.centroidLat, lng: lastCluster.centroidLng },
-              { lat: item.lat, lng: item.lng }
+              { lat: itemLat, lng: itemLng }
             )
           : 0;
         const samePlace =
@@ -726,17 +949,17 @@
       if (!belongsToLast) {
         const cluster = {
           items: [item],
-          sumLat: item.lat,
-          sumLng: item.lng,
-          centroidLat: item.lat,
-          centroidLng: item.lng,
+          sumLat: itemLat,
+          sumLng: itemLng,
+          centroidLat: itemLat,
+          centroidLng: itemLng,
           placeNorms: new Set(itemPlaceNorm ? [itemPlaceNorm] : [])
         };
         clusters.push(cluster);
       } else {
         lastCluster.items.push(item);
-        lastCluster.sumLat += item.lat;
-        lastCluster.sumLng += item.lng;
+        lastCluster.sumLat += itemLat;
+        lastCluster.sumLng += itemLng;
         lastCluster.centroidLat = lastCluster.sumLat / lastCluster.items.length;
         lastCluster.centroidLng = lastCluster.sumLng / lastCluster.items.length;
         if (itemPlaceNorm) lastCluster.placeNorms.add(itemPlaceNorm);
@@ -926,20 +1149,45 @@
       const to = stops[i + 1];
       const rawKm = ViajeGeo ? ViajeGeo.distanceKm(from, to) : 0;
       const km = Math.round(rawKm);
-      const override = stopOverrides[from.key] || stopOverrides[from.indexLabel] || {};
+      const stableKey = buildStableLegKey(from.placeName, to.placeName);
+      const toPlaceKey = normalizeLegKeyPart(to.placeName);
+
+      const stableOverride = stopOverrides[stableKey];
+      const fromOverride = stopOverrides[from.key] || stopOverrides[from.indexLabel];
+
+      const stableTransport =
+        stableOverride && stableOverride.nextTransport && TRANSPORT_MODES[stableOverride.nextTransport]
+          ? stableOverride.nextTransport
+          : null;
+
+      const fromTransport =
+        fromOverride &&
+        fromOverride.nextTransport &&
+        TRANSPORT_MODES[fromOverride.nextTransport] &&
+        (!fromOverride.nextTransportTo || fromOverride.nextTransportTo === toPlaceKey)
+          ? fromOverride.nextTransport
+          : null;
+
+      const rangeArrivalTransport = findArrivalTransportForStop(to, itineraryRanges);
+
       const transport =
-        (override.nextTransport && TRANSPORT_MODES[override.nextTransport] ? override.nextTransport : null) ||
+        stableTransport ||
+        fromTransport ||
+        rangeArrivalTransport ||
         inferTransportMode(rawKm);
 
       totalKm += km;
       segments.push({
         id: `seg-${from.indexLabel}-${to.indexLabel}`,
+        stableKey,
         fromKey: from.key,
         toKey: to.key,
         fromIndex: from.index,
         toIndex: to.index,
         fromName: from.title,
         toName: to.title,
+        fromPlaceName: from.placeName,
+        toPlaceName: to.placeName,
         fromCode: from.code,
         toCode: to.code,
         fromLatLng: { lat: from.lat, lng: from.lng },
@@ -1647,6 +1895,8 @@
   const api = {
     TRANSPORT_MODES,
     inferTransportMode,
+    normalizeLegKeyPart,
+    buildStableLegKey,
     parseDateMs,
     buildPhotoFingerprint,
     computeClockDeltaMs,

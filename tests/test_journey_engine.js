@@ -1830,6 +1830,179 @@ test('journey-engine: findNearbyParentRange suggests Madrid for Toledo (<= 90km)
   assert.strictEqual(nearBarcelona, null);
 });
 
+test('journey-engine: buildJourney folds already-located GPS Toledo photo into Madrid parent range (Madrid -> Londres)', () => {
+  const ranges = [
+    {
+      id: 'r-madrid',
+      placeName: 'Madrid',
+      country: 'España',
+      countryCode: 'ES',
+      lat: 40.4168,
+      lng: -3.7038,
+      startAt: '2026-12-13T00:00:00',
+      endAt: '2026-12-15T12:00:00'
+    },
+    {
+      id: 'r-toledo',
+      placeName: 'Toledo',
+      country: 'España',
+      countryCode: 'ES',
+      lat: 39.8628,
+      lng: -4.0273,
+      parentRangeId: 'r-madrid',
+      startAt: '2026-12-14T08:00:00',
+      endAt: '2026-12-14T16:00:00'
+    },
+    {
+      id: 'r-londres',
+      placeName: 'Londres',
+      country: 'Reino Unido',
+      countryCode: 'GB',
+      lat: 51.5074,
+      lng: -0.1278,
+      startAt: '2026-12-15T18:00:00',
+      endAt: '2026-12-18T22:00:00'
+    }
+  ];
+
+  const journey = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
+    photos: [
+      {
+        id: 'gps-toledo',
+        takenAt: '2026-12-14T12:00:00',
+        lat: 39.8628,
+        lng: -4.0273,
+        placeName: 'Toledo',
+        country: 'España',
+        countryCode: 'ES',
+        locationSource: 'exif'
+      },
+      {
+        id: 'gps-madrid',
+        takenAt: '2026-12-14T18:00:00',
+        lat: 40.4168,
+        lng: -3.7038,
+        placeName: 'Madrid',
+        country: 'España',
+        countryCode: 'ES',
+        locationSource: 'exif'
+      },
+      {
+        id: 'gps-londres',
+        takenAt: '2026-12-15T20:00:00',
+        lat: 51.5074,
+        lng: -0.1278,
+        placeName: 'Londres',
+        country: 'Reino Unido',
+        countryCode: 'GB',
+        locationSource: 'exif'
+      }
+    ]
+  });
+
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Madrid', 'Londres']
+  );
+  assert.strictEqual(journey.segments.length, 1);
+  assert.strictEqual(journey.segments[0].fromName, 'Madrid');
+  assert.strictEqual(journey.segments[0].toName, 'Londres');
+  assert.strictEqual(journey.stops[0].photos.length, 2);
+  assert.deepStrictEqual(journey.stops[0].subDestinations, [
+    { label: 'Madrid ciudad', count: 1, isMain: true },
+    { label: 'Toledo', count: 1, isMain: false }
+  ]);
+});
+
+test('journey-engine: arrivalTransport on itineraryRanges and stableLegKey in stopOverrides survive inserted stops', () => {
+  const ranges = [
+    {
+      id: 'r-curico',
+      placeName: 'Curicó',
+      lat: -34.9828,
+      lng: -71.2394,
+      startAt: '2026-12-10T08:00:00',
+      endAt: '2026-12-10T11:00:00',
+      arrivalTransport: 'car'
+    },
+    {
+      id: 'r-santiago',
+      placeName: 'Santiago',
+      lat: -33.4489,
+      lng: -70.6693,
+      startAt: '2026-12-10T13:00:00',
+      endAt: '2026-12-10T22:00:00',
+      arrivalTransport: 'bus'
+    },
+    {
+      id: 'r-londres',
+      placeName: 'Londres',
+      lat: 51.5074,
+      lng: -0.1278,
+      startAt: '2026-12-11T15:00:00',
+      endAt: '2026-12-14T20:00:00',
+      arrivalTransport: 'flight'
+    }
+  ];
+
+  const basePhotos = [
+    { id: 'p-talca', takenAt: '2026-12-10T06:45:00', lat: -35.4264, lng: -71.6554, placeName: 'Talca' },
+    { id: 'p-curico', takenAt: '2026-12-10T09:00:00', lat: -34.9828, lng: -71.2394, placeName: 'Curicó' },
+    { id: 'p-santiago', takenAt: '2026-12-10T15:00:00', lat: -33.4489, lng: -70.6693, placeName: 'Santiago' },
+    { id: 'p-londres', takenAt: '2026-12-11T17:00:00', lat: 51.5074, lng: -0.1278, placeName: 'Londres' },
+    { id: 'p-paris', takenAt: '2026-12-15T10:00:00', lat: 48.8566, lng: 2.3522, placeName: 'París' }
+  ];
+
+  const legLondresParis = ViajeEngine.buildStableLegKey('Londres', 'París');
+  assert.strictEqual(legLondresParis, 'leg:londres->paris');
+
+  const stopOverrides = {
+    [legLondresParis]: { nextTransport: 'train' }
+  };
+
+  const j1 = ViajeEngine.buildJourney({
+    photos: basePhotos,
+    itineraryRanges: ranges,
+    stopOverrides
+  });
+
+  assert.deepStrictEqual(
+    j1.segments.map((s) => s.transport),
+    ['car', 'bus', 'flight', 'train']
+  );
+
+  // Insert an earlier stop (Linares before Talca, plus a second Santiago visit earlier) -> indices & keys shift!
+  const withEarlierStops = [
+    { id: 'p-linares', takenAt: '2026-12-09T18:00:00', lat: -35.8454, lng: -71.5979, placeName: 'Linares' },
+    { id: 'p-stgo-pre', takenAt: '2026-12-09T21:00:00', lat: -33.4489, lng: -70.6693, placeName: 'Santiago' },
+    ...basePhotos
+  ];
+
+  const j2 = ViajeEngine.buildJourney({
+    photos: withEarlierStops,
+    itineraryRanges: ranges,
+    stopOverrides
+  });
+
+  assert.deepStrictEqual(
+    j2.stops.map((s) => s.placeName),
+    ['Linares', 'Santiago', 'Talca', 'Curicó', 'Santiago', 'Londres', 'París']
+  );
+  // Check exact transport modes on the shifted legs:
+  // Talca->Curicó ('car' via range), Curicó->Santiago ('bus' via range),
+  // Santiago->Londres ('flight' via range), Londres->París ('train' via stableLegKey)
+  const segTalcaCurico = j2.segments.find((s) => s.fromPlaceName === 'Talca' && s.toPlaceName === 'Curicó');
+  const segCuricoStgo = j2.segments.find((s) => s.fromPlaceName === 'Curicó' && s.toPlaceName === 'Santiago');
+  const segStgoLondres = j2.segments.find((s) => s.fromPlaceName === 'Santiago' && s.toPlaceName === 'Londres');
+  const segLondresParis = j2.segments.find((s) => s.fromPlaceName === 'Londres' && s.toPlaceName === 'París');
+
+  assert.strictEqual(segTalcaCurico.transport, 'car');
+  assert.strictEqual(segCuricoStgo.transport, 'bus');
+  assert.strictEqual(segStgoLondres.transport, 'flight');
+  assert.strictEqual(segLondresParis.transport, 'train');
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

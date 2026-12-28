@@ -895,7 +895,8 @@
           flag: norm2A.flag,
           confidence: 0.96,
           locationSource: 'itinerary_range',
-          rangeId: rangeMatch.id || null,
+          rangeId: rangeMatch.rangeId || rangeMatch.id || null,
+          parentRangeId: rangeMatch.parentRangeId || null,
           reasoning: rangeMatch.reasoning || ('Coincide con rango de itinerario' + (norm2A.placeName ? ' (' + norm2A.placeName + ')' : '') + '.'),
           label: norm2A.placeName
             ? (norm2A.country ? norm2A.placeName + ', ' + norm2A.country : norm2A.placeName)
