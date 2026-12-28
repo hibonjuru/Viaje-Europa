@@ -2046,15 +2046,35 @@ button, label, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-c
     opacity: 0;
     pointer-events: none;
   }
+  .route-rail.sheet-dragging,
+  .journal-sheet.sheet-dragging,
+  .sheet-dragging {
+    transition: none !important;
+  }
 
   .sheet-handle {
     display: block;
+    position: relative;
+    width: 100%;
+    padding: 12px 0 8px;
+    margin: 0;
+    flex-shrink: 0;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .sheet-handle::after {
+    content: "";
+    display: block;
     width: 38px;
     height: 4px;
+    margin: 0 auto;
     border-radius: 99px;
     background: var(--border-strong);
-    margin: 10px auto 2px;
-    flex-shrink: 0;
+  }
+  .sheet-handle:active {
+    cursor: grabbing;
   }
   .sheet-close-btn {
     display: inline-flex;
