@@ -960,8 +960,12 @@
     }
     var refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
     var DAY_MS = 86400000;
+    var engine = getEngine();
+    var FUTURE_MARGIN_MS = (engine && Number.isFinite(engine.FUTURE_CLOCK_THRESHOLD_MS))
+      ? engine.FUTURE_CLOCK_THRESHOLD_MS
+      : 8 * 3600 * 1000;
     if (offsetMs < -DAY_MS) {
-      return rawMs > refNow + DAY_MS * 2;
+      return rawMs > refNow + FUTURE_MARGIN_MS;
     }
     if (offsetMs > DAY_MS * 30) {
       return rawMs < refNow - DAY_MS * 30;

@@ -2015,6 +2015,20 @@ button, label, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-c
   color: var(--accent);
   margin-top: 2px;
 }
+.saved-offset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.saved-offset-clear-btn {
+  color: var(--ink-secondary);
+  background: transparent;
+}
+.saved-offset-clear-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
 
 /* Settings & Upload Tabs */
 .settings-tabs,

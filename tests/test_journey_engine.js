@@ -350,9 +350,11 @@ test('journey-engine: camera clock calibration, suspicious future date, apply & 
   assert.strictEqual(ViajeEngine.formatDeltaHuman(deltaMs), '−60 días, 0 h, 0 min');
   assert.strictEqual(ViajeEngine.formatDeltaHuman(0), '0 min');
 
+  assert.strictEqual(ViajeEngine.FUTURE_CLOCK_THRESHOLD_MS, 8 * 3600 * 1000);
   const refNow = Date.parse('2026-12-28T12:00:00Z');
   assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2027-02-26T20:01:00', refNow), true);
-  assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2026-12-28T20:01:00', refNow), false);
+  assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2026-12-28T20:01:00', refNow), true); // +8h 01m > 8h
+  assert.strictEqual(ViajeEngine.isSuspiciousFutureDate('2026-12-28T16:00:00', refNow), false); // +4h tolerated
 
   const photos = [
     { id: 'f1', camera: 'FUJIFILM X-T5', takenAt: '2027-02-26T20:01:00', rawTakenAt: '2027-02-26T20:01:00' },
@@ -2650,6 +2652,79 @@ test('location-detector: Level 2B does NOT silently auto-resolve file_modified o
   assert.strictEqual(resImportTime.needsConfirmation, true);
   assert.strictEqual(resImportTime.level, 2);
   assert.ok(/EXIF/i.test(resImportTime.candidate.reasoning || ''));
+});
+
+test('journey-engine & exif-processor: 8h future threshold filters mixed FUJIFILM X-T5 batch without touching real dates or +4h timezone shift', () => {
+  const refNow = Date.parse('2026-12-28T22:00:00Z');
+  const deltaMs = -60 * 86400000;
+
+  const mixedBatch = [
+    {
+      id: 'fuji-future-2027',
+      camera: 'FUJIFILM X-T5',
+      dateSource: 'exif',
+      rawTakenAt: '2027-02-26T20:01:00',
+      takenAt: '2027-02-26T20:01:00'
+    },
+    {
+      id: 'fuji-chile-tz-plus4h',
+      camera: 'FUJIFILM X-T5',
+      dateSource: 'exif',
+      rawTakenAt: '2026-12-29T02:00:00Z', // +4h over refNow (regreso a Chile)
+      takenAt: '2026-12-29T02:00:00Z'
+    },
+    {
+      id: 'fuji-today-lightroom',
+      camera: 'FUJIFILM X-T5',
+      dateSource: 'exif',
+      rawTakenAt: '2026-12-28T15:00:00',
+      takenAt: '2026-12-28T15:00:00'
+    },
+    {
+      id: 'fuji-yesterday-lightroom',
+      camera: 'FUJIFILM X-T5',
+      dateSource: 'exif',
+      rawTakenAt: '2026-12-27T18:00:00',
+      takenAt: '2026-12-27T18:00:00'
+    }
+  ];
+
+  const res = ViajeEngine.applyClockOffsetToPhotos(mixedBatch, 'FUJIFILM X-T5', deltaMs, {
+    nowMs: refNow,
+    onlyOutOfRange: true
+  });
+
+  assert.strictEqual(res.updatedCount, 1);
+  assert.strictEqual(res.skippedCount, 3);
+  assert.strictEqual(res.count, 1);
+
+  assert.strictEqual(res.photos[0].takenAt, '2026-12-28T20:01:00');
+  assert.strictEqual(res.photos[0].timeShiftMs, deltaMs);
+
+  assert.strictEqual(res.photos[1].takenAt, '2026-12-29T02:00:00Z');
+  assert.strictEqual(res.photos[1].timeShiftMs, undefined);
+
+  assert.strictEqual(res.photos[2].takenAt, '2026-12-28T15:00:00');
+  assert.strictEqual(res.photos[2].timeShiftMs, undefined);
+
+  assert.strictEqual(res.photos[3].takenAt, '2026-12-27T18:00:00');
+  assert.strictEqual(res.photos[3].timeShiftMs, undefined);
+
+  // shouldShiftPhotoByClockOffset direct checks
+  assert.strictEqual(ViajeEngine.shouldShiftPhotoByClockOffset(mixedBatch[0], deltaMs, { nowMs: refNow }), true);
+  assert.strictEqual(ViajeEngine.shouldShiftPhotoByClockOffset(mixedBatch[1], deltaMs, { nowMs: refNow }), false);
+  assert.strictEqual(ViajeEngine.shouldShiftPhotoByClockOffset(mixedBatch[2], deltaMs, { nowMs: refNow }), false);
+  assert.strictEqual(ViajeEngine.shouldShiftPhotoByClockOffset(mixedBatch[3], deltaMs, { nowMs: refNow }), false);
+
+  // shouldApplyCameraClockOffset 8h margin checks (+4h -> false, +10h -> true)
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2026-12-29T02:00:00Z', deltaMs, 'exif', refNow),
+    false
+  );
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2026-12-29T08:00:00Z', deltaMs, 'exif', refNow),
+    true
+  );
 });
 
 // ============================================================================
