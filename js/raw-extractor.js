@@ -318,14 +318,97 @@
     return -1;
   }
 
-  function scanLargestJpegInRange(bytes, startOffset, endOffset, minBytes) {
+  function inspectJpegCandidate(rawSlice) {
+    const slice = toUint8Array(rawSlice);
+    const base = {
+      valid: false,
+      hasSof: false,
+      structurallyValid: false,
+      sofMarker: null,
+      precision: null,
+      width: 0,
+      height: 0,
+      components: 0,
+      pixels: 0,
+      byteLength: slice.length
+    };
+    if (slice.length < 12 || slice[0] !== 0xff || slice[1] !== 0xd8 || slice[2] !== 0xff) {
+      return base;
+    }
+
+    let pos = 2;
+    while (pos + 1 < slice.length) {
+      if (slice[pos] !== 0xff) {
+        return base;
+      }
+      while (pos < slice.length && slice[pos] === 0xff) {
+        pos += 1;
+      }
+      if (pos >= slice.length) break;
+
+      const marker = slice[pos++];
+      if (marker === 0x00 || marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) {
+        return Object.assign({}, base, { structurallyValid: true });
+      }
+      if (pos + 2 > slice.length) {
+        return base;
+      }
+      const segLen = readU16BE(slice, pos);
+      if (segLen < 2 || pos + segLen > slice.length) {
+        return base;
+      }
+
+      const isSof =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+
+      if (isSof) {
+        if (segLen < 8 || pos + 8 > slice.length) {
+          return Object.assign({}, base, { hasSof: true, sofMarker: marker });
+        }
+        const precision = slice[pos + 2];
+        const height = readU16BE(slice, pos + 3);
+        const width = readU16BE(slice, pos + 5);
+        const components = slice[pos + 7];
+        const isBrowserSof = marker === 0xc0 || marker === 0xc1 || marker === 0xc2;
+        const valid =
+          isBrowserSof &&
+          precision === 8 &&
+          (components === 3 || components === 1) &&
+          width > 0 &&
+          height > 0;
+
+        return {
+          valid,
+          hasSof: true,
+          structurallyValid: true,
+          sofMarker: marker,
+          precision,
+          width,
+          height,
+          components,
+          pixels: width * height,
+          byteLength: slice.length
+        };
+      }
+
+      pos += segLen;
+    }
+
+    return base;
+  }
+
+  function scanJpegCandidatesInRange(bytes, startOffset, endOffset, minBytes) {
     const start = Math.max(0, startOffset || 0);
     const end = Math.min(bytes.length, endOffset === undefined ? bytes.length : endOffset);
-    const minLen = minBytes === undefined ? 2048 : minBytes;
-
-    let bestStart = -1;
-    let bestEnd = -1;
-    let bestLen = 0;
+    const minFallbackLen = minBytes === undefined ? 2048 : minBytes;
+    const candidates = [];
 
     for (let i = start; i + 4 < end; i++) {
       if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
@@ -334,29 +417,220 @@
           jpegEnd = findJpegEndDepthTracked(bytes, i);
         }
         if (jpegEnd > i && jpegEnd <= end) {
-          const size = jpegEnd - i;
-          if (size > minLen && size > bestLen) {
-            bestStart = i;
-            bestEnd = jpegEnd;
-            bestLen = size;
+          const slice = bytes.subarray(i, jpegEnd);
+          const info = inspectJpegCandidate(slice);
+
+          if (info.hasSof && !info.valid) {
+            // Strictly reject SOF3 lossless Bayer RAW / 12-16bit / non-browser JPEGs and skip past stream
+            if (slice.length > 256) {
+              i = jpegEnd - 1;
+            }
+            continue;
           }
-          // Skip past inner thumbnails if we matched a full valid JPEG
-          if (size > minLen) {
+
+          const minRequired = info.valid ? 256 : minFallbackLen;
+          if (slice.length > minRequired && (info.valid || info.structurallyValid)) {
+            candidates.push({
+              bytes: slice,
+              startOffset: i,
+              endOffset: jpegEnd,
+              source: 'scan',
+              info
+            });
+          }
+
+          if (slice.length > minFallbackLen) {
             i = jpegEnd - 1;
           }
         }
       }
     }
 
-    if (bestStart >= 0 && bestEnd > bestStart) {
-      return bytes.subarray(bestStart, bestEnd);
-    }
-    return null;
+    return candidates;
   }
 
-  function findCr3PreviewJpeg(bytes) {
+  function scanLargestJpegInRange(bytes, startOffset, endOffset, minBytes) {
+    const candidates = scanJpegCandidatesInRange(bytes, startOffset, endOffset, minBytes);
+    const ranked = rankJpegCandidates(candidates);
+    return ranked.length > 0 ? ranked[0].bytes : null;
+  }
+
+  function rankJpegCandidates(candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return [];
+    const seenOffsets = new Set();
+    const unique = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c || !c.bytes || c.bytes.length < 16) continue;
+      const info = c.info || inspectJpegCandidate(c.bytes);
+      if (info.hasSof && !info.valid) continue;
+      if (!info.valid && !info.structurallyValid) continue;
+      const key = c.startOffset >= 0 ? `${c.startOffset}:${c.bytes.length}` : `len:${c.bytes.length}:${unique.length}`;
+      if (seenOffsets.has(key)) continue;
+      seenOffsets.add(key);
+      unique.push({
+        bytes: c.bytes,
+        startOffset: c.startOffset,
+        endOffset: c.endOffset,
+        source: c.source || 'scan',
+        info
+      });
+    }
+
+    const sofValid = unique.filter((c) => c.info.valid);
+    const pool = sofValid.length > 0 ? sofValid : unique;
+
+    pool.sort((a, b) => {
+      const pxDiff = (b.info.pixels || 0) - (a.info.pixels || 0);
+      if (pxDiff !== 0) return pxDiff;
+      return b.bytes.length - a.bytes.length;
+    });
+
+    return pool;
+  }
+
+  function parseIfdWithNext(bytes, tiffStart, ifdRelOffset, le) {
+    const tags = {};
+    let nextIfdOffset = 0;
+    const absOffset = tiffStart + ifdRelOffset;
+    if (absOffset < tiffStart || absOffset + 2 > bytes.length) {
+      return { tags, nextIfdOffset };
+    }
+
+    const entryCount = le ? readU16LE(bytes, absOffset) : readU16BE(bytes, absOffset);
+    if (entryCount > 512) {
+      return { tags, nextIfdOffset };
+    }
+
+    for (let i = 0; i < entryCount; i++) {
+      const entryOffset = absOffset + 2 + i * 12;
+      if (entryOffset + 12 > bytes.length) break;
+      const tagId = le ? readU16LE(bytes, entryOffset) : readU16BE(bytes, entryOffset);
+      tags[tagId] = readExifValue(bytes, tiffStart, entryOffset, le);
+    }
+
+    const nextOffPos = absOffset + 2 + entryCount * 12;
+    if (nextOffPos + 4 <= bytes.length) {
+      nextIfdOffset = le ? readU32LE(bytes, nextOffPos) : readU32BE(bytes, nextOffPos);
+    }
+
+    return { tags, nextIfdOffset };
+  }
+
+  function sliceTiffJpegCandidate(bytes, absStart, hintedLen, source) {
+    if (
+      absStart < 0 ||
+      absStart + 12 > bytes.length ||
+      bytes[absStart] !== 0xff ||
+      bytes[absStart + 1] !== 0xd8 ||
+      bytes[absStart + 2] !== 0xff
+    ) {
+      return null;
+    }
+
+    let absEnd = -1;
+    if (typeof hintedLen === 'number' && hintedLen > 12 && absStart + hintedLen <= bytes.length) {
+      absEnd = absStart + hintedLen;
+    } else {
+      absEnd = findJpegEndStructured(bytes, absStart);
+      if (absEnd < 0) absEnd = findJpegEndDepthTracked(bytes, absStart);
+    }
+
+    if (absEnd <= absStart + 12 || absEnd > bytes.length) return null;
+    const slice = bytes.subarray(absStart, absEnd);
+    const info = inspectJpegCandidate(slice);
+    if (info.hasSof && !info.valid) return null;
+    if (!info.valid && !info.structurallyValid) return null;
+
+    return {
+      bytes: slice,
+      startOffset: absStart,
+      endOffset: absEnd,
+      source,
+      info
+    };
+  }
+
+  function extractTiffIfdJpegCandidates(rawBytes) {
+    const bytes = toUint8Array(rawBytes);
+    if (bytes.length < 16) return [];
+
+    const endian = asciiAt(bytes, 0, 2);
+    if (endian !== 'II' && endian !== 'MM') return [];
+    const le = endian === 'II';
+    const magic = le ? readU16LE(bytes, 2) : readU16BE(bytes, 2);
+    const isOrfMagic = endian === 'II' && (magic === 0x4f52 || magic === 0x5352);
+    if (magic !== 42 && !isOrfMagic) return [];
+
+    const ifd0Rel = le ? readU32LE(bytes, 4) : readU32BE(bytes, 4);
+    const queue = [ifd0Rel];
+    const visited = new Set();
+    const candidates = [];
+
+    while (queue.length > 0 && visited.size < 32) {
+      const relOff = queue.shift();
+      if (typeof relOff !== 'number' || relOff <= 0 || relOff >= bytes.length || visited.has(relOff)) {
+        continue;
+      }
+      visited.add(relOff);
+
+      const { tags, nextIfdOffset } = parseIfdWithNext(bytes, 0, relOff, le);
+      if (nextIfdOffset > 0 && nextIfdOffset < bytes.length && !visited.has(nextIfdOffset)) {
+        queue.push(nextIfdOffset);
+      }
+
+      // Walk SubIFDs (0x014A)
+      if (tags[0x014a] !== undefined && tags[0x014a] !== null) {
+        const subOffsets = Array.isArray(tags[0x014a]) ? tags[0x014a] : [tags[0x014a]];
+        for (let s = 0; s < subOffsets.length; s++) {
+          const subOff = subOffsets[s];
+          if (typeof subOff === 'number' && subOff > 0 && subOff < bytes.length && !visited.has(subOff)) {
+            queue.push(subOff);
+          }
+        }
+      }
+
+      // Check JPEGInterchangeFormat (0x0201) + JPEGInterchangeFormatLength (0x0202)
+      if (typeof tags[0x0201] === 'number') {
+        const jpegLen = typeof tags[0x0202] === 'number' ? tags[0x0202] : 0;
+        const cand = sliceTiffJpegCandidate(bytes, tags[0x0201], jpegLen, 'tiff-jpeg-ifd');
+        if (cand) candidates.push(cand);
+      }
+
+      // Check StripOffsets (0x0111) + StripByteCounts (0x0117)
+      if (tags[0x0111] !== undefined && tags[0x0111] !== null) {
+        const offsets = Array.isArray(tags[0x0111]) ? tags[0x0111] : [tags[0x0111]];
+        const counts = Array.isArray(tags[0x0117])
+          ? tags[0x0117]
+          : (typeof tags[0x0117] === 'number' ? [tags[0x0117]] : []);
+
+        if (offsets.length > 0 && typeof offsets[0] === 'number') {
+          let totalLen = counts.length > 0 && typeof counts[0] === 'number' ? counts[0] : 0;
+          if (offsets.length > 1 && counts.length === offsets.length) {
+            let contiguous = true;
+            let sum = counts[0] || 0;
+            for (let k = 1; k < offsets.length; k++) {
+              if (offsets[k] !== offsets[k - 1] + counts[k - 1]) {
+                contiguous = false;
+                break;
+              }
+              sum += counts[k] || 0;
+            }
+            if (contiguous) totalLen = sum;
+          }
+          const cand = sliceTiffJpegCandidate(bytes, offsets[0], totalLen, 'tiff-strip-ifd');
+          if (cand) candidates.push(cand);
+        }
+      }
+    }
+
+    return rankJpegCandidates(candidates);
+  }
+
+  function findCr3PreviewCandidates(bytes) {
     const containerTypes = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'uuid', 'meta']);
-    let best = null;
+    const collected = [];
 
     function walkBoxes(start, end) {
       let pos = start;
@@ -381,9 +655,9 @@
         const payloadEnd = pos + boxSize;
 
         if (boxType === 'PRVW' || boxType === 'THMB') {
-          const found = scanLargestJpegInRange(bytes, payloadStart, payloadEnd, 2048);
-          if (found && (!best || found.length > best.length)) {
-            best = found;
+          const found = scanJpegCandidatesInRange(bytes, payloadStart, payloadEnd, 2048);
+          for (let i = 0; i < found.length; i++) {
+            collected.push(found[i]);
           }
         } else if (containerTypes.has(boxType)) {
           let childStart = payloadStart;
@@ -399,37 +673,41 @@
     }
 
     walkBoxes(0, bytes.length);
-    return best;
+    return rankJpegCandidates(collected);
   }
 
-  function extractEmbeddedJpeg(rawBytes) {
+  function extractEmbeddedJpegCandidates(rawBytes) {
     const bytes = toUint8Array(rawBytes);
-    if (bytes.length < 64) return null;
+    if (bytes.length < 64) return [];
 
     // 1. Fujifilm .RAF direct JPEG header offset (bytes 84..91)
     if (bytes.length >= 92 && asciiAt(bytes, 0, 15) === 'FUJIFILMCCD-RAW') {
       const jpegOffset = readU32BE(bytes, 84);
       const jpegLen = readU32BE(bytes, 88);
-      if (
-        jpegOffset >= 92 &&
-        jpegLen > 2048 &&
-        jpegOffset + jpegLen <= bytes.length &&
-        bytes[jpegOffset] === 0xff &&
-        bytes[jpegOffset + 1] === 0xd8 &&
-        bytes[jpegOffset + 2] === 0xff
-      ) {
-        return bytes.subarray(jpegOffset, jpegOffset + jpegLen);
+      const rafCand = sliceTiffJpegCandidate(bytes, jpegOffset, jpegLen, 'raf-header');
+      if (rafCand && rafCand.bytes.length > 512) {
+        return [rafCand.bytes];
       }
     }
 
     // 2. Canon .CR3 ISO BMFF PRVW/THMB boxes
     if (bytes.length >= 12 && asciiAt(bytes, 4, 4) === 'ftyp' && asciiAt(bytes, 8, 4) === 'crx ') {
-      const cr3Preview = findCr3PreviewJpeg(bytes);
-      if (cr3Preview) return cr3Preview;
+      const cr3Candidates = findCr3PreviewCandidates(bytes);
+      if (cr3Candidates.length > 0) {
+        return cr3Candidates.map((c) => c.bytes);
+      }
     }
 
-    // 3. Generic nested-thumbnail-safe scanner (largest JPEG > 2 KB)
-    return scanLargestJpegInRange(bytes, 0, bytes.length, 2048);
+    // 3. TIFF IFD reader (Canon .CR2 IFD0/IFD1, DNG SubIFDs, NEF, ARW, etc.) + full-range SOF-validated scan
+    const ifdCandidates = extractTiffIfdJpegCandidates(bytes);
+    const scanCandidates = scanJpegCandidatesInRange(bytes, 0, bytes.length, 2048);
+    const ranked = rankJpegCandidates(ifdCandidates.concat(scanCandidates));
+    return ranked.map((c) => c.bytes);
+  }
+
+  function extractEmbeddedJpeg(rawBytes) {
+    const candidates = extractEmbeddedJpegCandidates(rawBytes);
+    return candidates.length > 0 ? candidates[0] : null;
   }
 
   function readExifValue(bytes, tiffStart, entryOffset, le) {
@@ -918,6 +1196,9 @@
     getFileExtension,
     isRawFilename,
     detectFormatFromBytes,
+    inspectJpegCandidate,
+    extractTiffIfdJpegCandidates,
+    extractEmbeddedJpegCandidates,
     extractEmbeddedJpeg,
     parseBasicExif,
     parseFilenameHints
