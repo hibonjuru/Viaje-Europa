@@ -368,6 +368,19 @@
   // =========================================================================
   // JOURNEY REBUILD & UI SYNCHRONIZATION
   // =========================================================================
+  function findOnwardSegmentForStop(stops, idx, segments) {
+    if (!Array.isArray(stops) || !Array.isArray(segments) || idx < 0 || idx >= stops.length - 1) {
+      return null;
+    }
+    const cur = stops[idx];
+    const next = stops[idx + 1];
+    return (
+      segments.find((s) => s && !s.isReturnArc && s.fromKey === cur.key && s.toKey === next.key) ||
+      segments.find((s) => s && !s.isReturnArc && s.toKey === next.key) ||
+      null
+    );
+  }
+
   function buildEnrichedJourney() {
     const itineraryRanges = (state.trip && Array.isArray(state.trip.itineraryRanges))
       ? state.trip.itineraryRanges
@@ -380,14 +393,14 @@
       itineraryRanges
     });
 
-    journey.stops = journey.stops.map((stop) => {
+    journey.stops = journey.stops.map((stop, idx, allStops) => {
       const coverPhoto =
         (stop.coverPhotoId && stop.photos.find((p) => p && p.id === stop.coverPhotoId)) ||
         stop.photos[0] ||
         null;
       const coverThumbUrl = coverPhoto ? getPhotoThumbUrl(coverPhoto) : '';
       const dateLabel = formatStopDateRange(stop.startAt, stop.endAt);
-      const nextSeg = journey.segments.find((s) => s.fromKey === stop.key) || null;
+      const nextSeg = findOnwardSegmentForStop(allStops, idx, journey.segments);
       return Object.assign({}, stop, {
         coverThumbUrl,
         dateLabel,
@@ -398,6 +411,9 @@
               routeName: nextSeg.transportLabel,
               km: nextSeg.km,
               stableKey: nextSeg.stableKey || '',
+              fromKey: nextSeg.fromKey || stop.key,
+              fromPlaceName: nextSeg.fromPlaceName || (nextSeg.from && nextSeg.from.placeName) || stop.placeName || '',
+              fromBaseStop: nextSeg.fromBaseStop || null,
               toName: nextSeg.toName || '',
               toPlaceName: nextSeg.toPlaceName || nextSeg.toName || ''
             }
@@ -652,7 +668,8 @@
       el.innerHTML = stops.map((s) => {
         const leg = s.nextLeg;
         const legColor = leg ? `var(--route-${leg.mode}, var(--accent))` : '';
-        const legContent = leg ? `${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)} · ${leg.km.toLocaleString('es-CL')} km</span>` : '';
+        const legFromSuffix = leg && leg.fromBaseStop ? ` desde ${escapeHtml(leg.fromBaseStop)}` : '';
+        const legContent = leg ? `${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)}${legFromSuffix} · ${leg.km.toLocaleString('es-CL')} km</span>` : '';
         return `
           ${renderStopItemHtml(s, true)}
           ${leg ? `
@@ -660,11 +677,11 @@
               <div class="leg-line" style="background:${legColor}"></div>
               ${!readOnly ? `
                 <button class="leg-pill is-clickable" type="button"
-                  data-cycle-leg="${escapeHtml(s.key)}"
+                  data-cycle-leg="${escapeHtml(leg.fromKey || s.key)}"
                   data-stable-leg="${escapeHtml(leg.stableKey || '')}"
                   data-to-name="${escapeHtml(leg.toName || '')}"
                   data-to-place="${escapeHtml(leg.toPlaceName || leg.toName || '')}"
-                  data-from-title="${escapeHtml(s.title || s.placeName || '')}"
+                  data-from-title="${escapeHtml(leg.fromBaseStop || s.title || s.placeName || '')}"
                   data-current-mode="${escapeHtml(leg.mode)}"
                   style="color:${legColor}"
                   title="Toca para cambiar vehículo">
@@ -882,7 +899,8 @@
     const totalStr = String(stops.length).padStart(2, '0');
     const readOnly = isReadOnly();
     const visibleNotes = readOnly ? s.notes.filter((n) => !n.isPrivate && !n.private) : s.notes;
-    const nextSeg = state.journey.segments.find((seg) => seg.fromKey === s.key) || null;
+    const sIdx = stops.indexOf(s);
+    const nextSeg = findOnwardSegmentForStop(stops, sIdx, state.journey.segments);
     const currentTransport = (nextSeg && nextSeg.transport) || (state.stopOverrides[s.key] && state.stopOverrides[s.key].nextTransport) || '';
 
     const subFilters = buildJournalSubDestFilters(s);
@@ -960,7 +978,7 @@
 
         ${nextSeg ? `
           <div class="transport-bar">
-            <span class="eyebrow">Hacia ${escapeHtml(nextSeg.toName)} (${nextSeg.km.toLocaleString('es-CL')} km)</span>
+            <span class="eyebrow">${nextSeg.fromBaseStop ? `Desde ${escapeHtml(nextSeg.fromBaseStop)} hacia ` : 'Hacia '}${escapeHtml(nextSeg.toName)} (${nextSeg.km.toLocaleString('es-CL')} km)</span>
             ${!readOnly ? `
               <select id="select-next-transport" class="transport-select" aria-label="Transporte del siguiente tramo">
                 ${Object.entries(global.ViajeEngine.TRANSPORT_MODES).map(([modeKey, info]) => `
@@ -1088,12 +1106,13 @@
         const prevStable = state.stopOverrides[nextSeg.stableKey] || {};
         state.stopOverrides[nextSeg.stableKey] = Object.assign({}, prevStable, { nextTransport: mode });
       }
-      const prev = state.stopOverrides[s.key] || {};
+      const targetFromKey = (nextSeg && nextSeg.fromKey) || s.key;
+      const prev = state.stopOverrides[targetFromKey] || {};
       const toPlaceName = nextSeg ? (nextSeg.toPlaceName || nextSeg.toName || '') : '';
       const toPlaceKey = (toPlaceName && global.ViajeEngine && typeof global.ViajeEngine.normalizeLegKeyPart === 'function')
         ? global.ViajeEngine.normalizeLegKeyPart(toPlaceName)
         : undefined;
-      state.stopOverrides[s.key] = Object.assign({}, prev, {
+      state.stopOverrides[targetFromKey] = Object.assign({}, prev, {
         nextTransport: mode,
         nextTransportTo: toPlaceKey
       });
@@ -1467,11 +1486,14 @@
       badgeEl.style.color = modeVar;
       badgeEl.style.borderColor = modeVar;
 
+      const isReturnArc = Boolean(leg.isReturnArc || (leg.raw && leg.raw.isReturnArc));
       kickerEl.style.color = modeVar;
-      kickerEl.textContent = `EN RUTA · ${String(leg.label || 'VIAJE').toUpperCase()} · ${Math.round(leg.km).toLocaleString('es-CL')} KM`;
+      kickerEl.textContent = `${isReturnArc ? 'REGRESO A BASE' : 'EN RUTA'} · ${String(leg.label || 'VIAJE').toUpperCase()} · ${Math.round(leg.km).toLocaleString('es-CL')} KM`;
       $('tour-coords').textContent = leg.routeName || leg.label;
       $('tour-city').textContent = `${info.fromStop.city} → ${info.toStop.city}`;
-      $('tour-quote').textContent = `Rumbo a ${info.toStop.city}${info.toStop.country ? ' (' + info.toStop.country + ')' : ''} · ${info.toStop.dateLabel || ''}`;
+      $('tour-quote').textContent = isReturnArc
+        ? `Regreso a ${info.toStop.city} tras excursión en ${info.fromStop.city}`
+        : `Rumbo a ${info.toStop.city}${info.toStop.country ? ' (' + info.toStop.country + ')' : ''} · ${info.toStop.dateLabel || ''}`;
       fillEl.style.background = modeVar;
       tourEl.classList.add('visible');
     }
@@ -2689,10 +2711,21 @@
     const includeRangeAssigned = Boolean(opts.includeRangeAssigned);
     const pending = state.journey ? state.journey.pendingPhotos : [];
     const rangeAssigned = includeRangeAssigned
-      ? state.photos.filter((p) => p && !p.deletedAt && p.locationSource === 'itinerary_range')
+      ? state.photos.filter(
+          (p) => p && !p.deletedAt && (p.locationSource === 'itinerary_range' || p.locationSource === 'temporal')
+        )
       : [];
+    const fallbackGpsPhotos = state.photos.filter(
+      (p) =>
+        p &&
+        !p.deletedAt &&
+        global.ViajeEngine.hasValidCoords(p.lat, p.lng) &&
+        p.locationSource !== 'manual' &&
+        p.locationSource !== 'itinerary_range' &&
+        (p.geocodeSource === 'local-fallback' || !p.geocodeResolved)
+    );
 
-    if (pending.length === 0 && rangeAssigned.length === 0) {
+    if (pending.length === 0 && rangeAssigned.length === 0 && fallbackGpsPhotos.length === 0) {
       if (!silent) showToast('No hay fotos pendientes');
       return 0;
     }
@@ -2700,6 +2733,71 @@
     let resolvedCount = 0;
     let suggestedCount = 0;
     let reevaluatedCount = 0;
+    const itineraryRanges = (state.trip && Array.isArray(state.trip.itineraryRanges))
+      ? state.trip.itineraryRanges
+      : [];
+
+    for (const photo of fallbackGpsPhotos) {
+      const pLat = Number(photo.lat);
+      const pLng = Number(photo.lng);
+      const pTime = photo.takenAt || photo.rawTakenAt;
+      const rangeMatch =
+        includeRangeAssigned && itineraryRanges.length > 0 && pTime
+          ? global.ViajeEngine.matchItineraryRange(pTime, itineraryRanges)
+          : null;
+      const rangeDist =
+        rangeMatch && global.ViajeGeo
+          ? global.ViajeGeo.distanceKm({ lat: pLat, lng: pLng }, rangeMatch)
+          : Infinity;
+
+      let candidateMeta = null;
+      if (rangeMatch && Number.isFinite(rangeDist) && rangeDist <= 45) {
+        candidateMeta = rangeMatch;
+      } else if (global.ViajeGeo && typeof global.ViajeGeo.findNearestCity === 'function') {
+        const nearest = global.ViajeGeo.findNearestCity(pLat, pLng, 60, { excludeAirports: true });
+        if (nearest && nearest.city) {
+          candidateMeta = nearest.city;
+        }
+      }
+
+      if (candidateMeta) {
+        const rawMeta = {
+          placeName: candidateMeta.placeName || candidateMeta.name || candidateMeta.city || '',
+          subPlace: candidateMeta.subPlace || photo.subPlace || '',
+          region: candidateMeta.region || photo.region || '',
+          country: candidateMeta.country || photo.country || '',
+          countryCode: candidateMeta.countryCode || photo.countryCode || '',
+          code: candidateMeta.code || photo.code || '',
+          flag: candidateMeta.flag || photo.flag || ''
+        };
+        const norm = (global.ViajeGeo && typeof global.ViajeGeo.normalizePlaceResult === 'function')
+          ? global.ViajeGeo.normalizePlaceResult(rawMeta)
+          : rawMeta;
+        const nextPlace = norm.placeName || rawMeta.placeName;
+        const nextCountry = norm.country || rawMeta.country || '';
+        const normText = (v) => (global.ViajeGeo && typeof global.ViajeGeo.normalizeText === 'function')
+          ? global.ViajeGeo.normalizeText(v)
+          : String(v || '').trim().toLowerCase();
+
+        if (
+          nextPlace &&
+          (normText(nextPlace) !== normText(photo.placeName || photo.city || '') ||
+            normText(nextCountry) !== normText(photo.country || ''))
+        ) {
+          photo.placeName = nextPlace;
+          photo.city = nextPlace;
+          photo.region = norm.region || rawMeta.region || null;
+          photo.country = nextCountry || null;
+          photo.countryCode = norm.countryCode || rawMeta.countryCode || null;
+          photo.code = norm.code || rawMeta.code || null;
+          photo.flag = norm.flag || rawMeta.flag || null;
+          photo.placeLabel = photo.city && photo.country ? `${photo.city}, ${photo.country}` : photo.city;
+          photo.updatedAt = new Date().toISOString();
+          await global.ViajeStorage.updatePhoto(photo);
+          reevaluatedCount += 1;
+        }
+      }
+    }
 
     for (const photo of pending) {
       const res = await global.ViajeDetector.detectLocationCascade(
@@ -2728,6 +2826,7 @@
     }
 
     for (const photo of rangeAssigned) {
+      const wasTemporalOnly = photo.locationSource === 'temporal';
       const probe = Object.assign({}, photo, {
         lat: null,
         lng: null,
@@ -2746,6 +2845,9 @@
         buildDetectorContext(photo, { enableOcr: false, enableVisionAI: false })
       );
       const nextCand = res && res.resolved ? res.candidate : null;
+      if (wasTemporalOnly && (!nextCand || nextCand.locationSource !== 'itinerary_range')) {
+        continue;
+      }
       const changed = nextCand
         ? (
             Number(photo.lat) !== Number(nextCand.lat) ||
@@ -2769,7 +2871,7 @@
     renderItineraryRanges();
     if (!silent) {
       const parts = [`${resolvedCount} ubicada(s)`];
-      if (reevaluatedCount > 0) parts.push(`${reevaluatedCount} reajustada(s) por rangos`);
+      if (reevaluatedCount > 0) parts.push(`${reevaluatedCount} reajustada(s)`);
       if (suggestedCount > 0) parts.push(`${suggestedCount} sugerida(s)`);
       showToast(`Nivel 2 (Rangos / Temporal): ${parts.join(', ')}`);
     }
