@@ -947,8 +947,16 @@
         : (typeof temporalResult.deltaHours === 'number' ? Math.abs(temporalResult.deltaHours) * 60 : 999);
       var norm2B = normalizePlaceFields(temporalResult, temporalResult.lat, temporalResult.lng);
       var tempCity = norm2B.placeName || norm2B.city || null;
+      var hasUnreliableFileDate = Boolean(
+        photo && (photo.dateSource === 'file_modified' || photo.dateSource === 'import_time')
+      );
+      var fileDateNote = hasUnreliableFileDate
+        ? (photo.dateSource === 'import_time'
+            ? 'La fecha proviene del momento de importación y no del EXIF; requiere confirmación.'
+            : 'La fecha proviene del archivo y no del EXIF; requiere confirmación.')
+        : null;
 
-      if (deltaMinutes <= 180) {
+      if (deltaMinutes <= 180 && !hasUnreliableFileDate) {
         var conf2 = Math.max(0.85, Math.min(0.92, Number((0.92 - (deltaMinutes / 180) * 0.07).toFixed(3))));
         var candidate2 = {
           lat: temporalResult.lat,
@@ -1001,6 +1009,9 @@
         var sugConf2 = typeof temporalResult.confidence === 'number'
           ? Math.max(0.68, Math.min(0.84, temporalResult.confidence))
           : 0.78;
+        var sugReasoning = hasUnreliableFileDate
+          ? ((temporalResult.reasoning ? temporalResult.reasoning + ' ' : '') + fileDateNote)
+          : (temporalResult.reasoning || null);
         var temporalSuggestion = {
           lat: temporalResult.lat,
           lng: temporalResult.lng,
@@ -1016,7 +1027,7 @@
           locationSource: 'temporal',
           deltaMinutes: Math.round(deltaMinutes),
           neighborId: temporalResult.sourcePhotoId || temporalResult.neighborId || temporalResult.photoId || null,
-          reasoning: temporalResult.reasoning || null,
+          reasoning: sugReasoning,
           label: tempCity
             ? (norm2B.country ? tempCity + ', ' + norm2B.country : tempCity)
             : 'Vecina temporal (' + Math.round(deltaMinutes) + ' min)'
@@ -1025,15 +1036,19 @@
           bestSuggestion = temporalSuggestion;
           bestLevel = 2;
         }
+        var step2Msg = hasUnreliableFileDate
+          ? ('Foto vecina encontrada a ' + Math.round(deltaMinutes) + ' min, pero ' + fileDateNote)
+          : (temporalResult.reasoning || ('Foto vecina encontrada a ' + Math.round(deltaMinutes) + ' min (requiere confirmación rápida).'));
         step2 = makeStep(
           2,
           'Nivel 2 · Contexto Temporal',
           'suggested',
-          temporalResult.reasoning || ('Foto vecina encontrada a ' + Math.round(deltaMinutes) + ' min (requiere confirmación rápida).'),
+          step2Msg,
           {
             deltaMinutes: Math.round(deltaMinutes),
             confidence: sugConf2,
-            neighborId: temporalSuggestion.neighborId
+            neighborId: temporalSuggestion.neighborId,
+            dateSource: photo && photo.dateSource ? photo.dateSource : undefined
           }
         );
       } else {

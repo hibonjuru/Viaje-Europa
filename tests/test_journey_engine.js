@@ -2477,6 +2477,181 @@ test('geo-data & journey-engine: London boroughs merge into ONE Londres stop wit
   assert.ok(!barrioStop.isExcursion, 'Stop < 25 km away without parentRangeId must not become an excursion');
 });
 
+test('exif-processor: shouldApplyCameraClockOffset guard, buildQuickPreFingerprint, and readFileBytes ICLOUD_TIMEOUT', async () => {
+  const DAY = 86400000;
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  const minus60Days = -60 * DAY;
+
+  // 1. Future EXIF clock (+60 days) with -60d offset -> apply (true)
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2027-02-26T20:01:00', minus60Days, 'exif', nowMs),
+    true
+  );
+
+  // 2. Camera already fixed / Lightroom export with current date -> do NOT shift backward (false)
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2026-12-28T15:00:00', minus60Days, 'exif', nowMs),
+    false
+  );
+
+  // 3. Non-EXIF dateSource (file_modified / import_time / filename) -> never apply camera clock offset
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2027-02-26T20:01:00', minus60Days, 'file_modified', nowMs),
+    false
+  );
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2027-02-26T20:01:00', minus60Days, 'import_time', nowMs),
+    false
+  );
+  assert.strictEqual(
+    ViajeExif.shouldApplyCameraClockOffset('2027-02-26T20:01:00', minus60Days, 'filename', nowMs),
+    false
+  );
+
+  // End-to-end check in processPhotoFile: synthetic JPEG (2026-12-10, FUJIFILM X-T5) skips -60d offset
+  const jpegBytes = buildSyntheticJpegWithExifAndXmp('Talca', 'Chile');
+  const proc = await ViajeExif.processPhotoFile(jpegBytes, {
+    fileName: 'DSCF0104.JPG',
+    skipCompression: true,
+    nowMs,
+    cameraClockOffsets: { 'FUJIFILM X-T5': minus60Days }
+  });
+  assert.strictEqual(proc.photo.rawTakenAt, '2026-12-10T06:45:00');
+  assert.strictEqual(proc.photo.takenAt, '2026-12-10T06:45:00');
+  assert.strictEqual(proc.photo.timeShiftMs, 0);
+  assert.strictEqual(proc.photo.skippedClockOffset, true);
+
+  // buildQuickPreFingerprint normalizes basename, size and lastModified
+  assert.strictEqual(
+    ViajeExif.buildQuickPreFingerprint({ name: 'C:\\DCIM\\DSCF0104.RAF', size: 48210340, lastModified: 1735387200000 }),
+    'dscf0104.raf::48210340::1735387200000'
+  );
+  assert.strictEqual(
+    ViajeExif.buildQuickPreFingerprint({ name: 'IMG_001.JPG' }),
+    'img_001.jpg::0::0'
+  );
+
+  // readFileBytes iCloud timeout guard
+  const stalledFile = {
+    arrayBuffer: () => new Promise(() => {})
+  };
+  await assert.rejects(
+    () => ViajeExif.readFileBytes(stalledFile, { timeoutMs: 25 }),
+    (err) => err && err.code === 'ICLOUD_TIMEOUT' && /ICLOUD_TIMEOUT/.test(err.message)
+  );
+});
+
+test('journey-engine: buildJourney ignores far parentRangeId (Barcelona -> Roma ~860km) without reordering Roma to Stop 1 or return arc', () => {
+  const ranges = [
+    {
+      id: 'r-bcn',
+      placeName: 'Barcelona',
+      country: 'España',
+      countryCode: 'ES',
+      lat: 41.3874,
+      lng: 2.1686,
+      startAt: '2026-12-11T08:00:00',
+      endAt: '2026-12-14T20:00:00',
+      parentRangeId: 'r-rom' // Invalid / bogus far parent (~860 km away)
+    },
+    {
+      id: 'r-rom',
+      placeName: 'Roma',
+      country: 'Italia',
+      countryCode: 'IT',
+      lat: 41.9028,
+      lng: 12.4964,
+      startAt: '2026-12-20T10:00:00',
+      endAt: '2026-12-25T20:00:00',
+      arrivalTransport: 'flight'
+    }
+  ];
+
+  const journey = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
+    photos: [
+      {
+        id: 'p-bcn',
+        takenAt: '2026-12-12T11:00:00',
+        lat: 41.3874,
+        lng: 2.1686,
+        placeName: 'Barcelona',
+        country: 'España',
+        countryCode: 'ES',
+        rangeId: 'r-bcn',
+        locationSource: 'exif'
+      },
+      {
+        id: 'p-rom',
+        takenAt: '2026-12-21T16:00:00',
+        lat: 41.9028,
+        lng: 12.4964,
+        placeName: 'Roma',
+        country: 'Italia',
+        countryCode: 'IT',
+        rangeId: 'r-rom',
+        locationSource: 'exif'
+      }
+    ]
+  });
+
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Barcelona', 'Roma']
+  );
+  assert.ok(!journey.stops[0].isExcursion);
+  assert.strictEqual(journey.segments.length, 1);
+  assert.strictEqual(journey.segments[0].fromPlaceName, 'Barcelona');
+  assert.strictEqual(journey.segments[0].toPlaceName, 'Roma');
+  assert.ok(!journey.segments.some((seg) => seg.isReturnArc));
+});
+
+test('location-detector: Level 2B does NOT silently auto-resolve file_modified or import_time photos within <= 180 min', async () => {
+  const romaRef = {
+    id: 'rom-exif',
+    takenAt: '2026-12-26T15:00:00',
+    lat: 41.9028,
+    lng: 12.4964,
+    placeName: 'Roma',
+    country: 'Italia',
+    countryCode: 'IT',
+    locationSource: 'exif'
+  };
+
+  const resFileMod = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-no-exif-mod',
+      fileName: 'IMG_EXPORT.jpg',
+      takenAt: '2026-12-26T16:00:00', // 60 min away (<= 180 min)
+      dateSource: 'file_modified'
+    },
+    { locatedPhotos: [romaRef] }
+  );
+
+  assert.strictEqual(resFileMod.resolved, false);
+  assert.strictEqual(resFileMod.needsConfirmation, true);
+  assert.strictEqual(resFileMod.status, 'suggested');
+  assert.strictEqual(resFileMod.level, 2);
+  assert.ok(resFileMod.candidate);
+  assert.strictEqual(resFileMod.candidate.placeName, 'Roma');
+  assert.ok(/EXIF/i.test(resFileMod.candidate.reasoning || ''), 'Expected reasoning noting date is not from EXIF');
+
+  const resImportTime = await ViajeDetector.detectLocationCascade(
+    {
+      id: 'p-no-exif-imp',
+      fileName: 'IMG_IMPORT.jpg',
+      takenAt: '2026-12-26T15:30:00',
+      dateSource: 'import_time'
+    },
+    { locatedPhotos: [romaRef] }
+  );
+
+  assert.strictEqual(resImportTime.resolved, false);
+  assert.strictEqual(resImportTime.needsConfirmation, true);
+  assert.strictEqual(resImportTime.level, 2);
+  assert.ok(/EXIF/i.test(resImportTime.candidate.reasoning || ''));
+});
+
 // ============================================================================
 // Runner
 // ============================================================================
