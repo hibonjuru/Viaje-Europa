@@ -794,7 +794,7 @@
               : (childRange ? resolveRangeCoords(childRange, itineraryRanges, 0) : null);
             if (refCoords && hasValidCoords(refCoords)) {
               const distKm = ViajeGeo.distanceKm(refCoords, coords);
-              if (Number.isFinite(distKm) && distKm > 120) continue;
+              if (Number.isFinite(distKm) && (distKm < 25 || distKm > 120)) continue;
             }
           }
           if (!bestParent || candBounds.duration < bestBounds.duration) {
@@ -942,6 +942,126 @@
       };
     }
 
+    const metroMergeRadiusKm = Math.max(
+      Number.isFinite(clusterRadiusKm) ? clusterRadiusKm : 22,
+      28
+    );
+
+    function normalizeIntoActiveMetroRange(itemObj, itemTimeMs, itemLat, itemLng) {
+      if (
+        !itemObj ||
+        itineraryRanges.length === 0 ||
+        !Number.isFinite(itemTimeMs) ||
+        !hasValidCoords(itemLat, itemLng)
+      ) {
+        return itemObj;
+      }
+
+      let topRange = null;
+      let topBounds = null;
+      let topCoords = null;
+      for (let j = 0; j < itineraryRanges.length; j++) {
+        const r = itineraryRanges[j];
+        if (!r || typeof r !== 'object') continue;
+        if (r.parentRangeId != null && String(r.parentRangeId).trim() !== '') continue;
+        const b = getRangeTimeBounds(r);
+        if (!b || itemTimeMs < b.startMs || itemTimeMs > b.endMs) continue;
+        const rc = resolveRangeCoords(r, itineraryRanges, 0);
+        if (!rc) continue;
+        if (!topBounds || b.duration < topBounds.duration) {
+          topRange = r;
+          topBounds = b;
+          topCoords = rc;
+        }
+      }
+      if (!topRange || !topCoords) return itemObj;
+
+      const distKm = ViajeGeo
+        ? ViajeGeo.distanceKm({ lat: itemLat, lng: itemLng }, topCoords)
+        : Infinity;
+      if (!Number.isFinite(distKm) || distKm > metroMergeRadiusKm) {
+        return itemObj;
+      }
+
+      const topRawName = topRange.placeName || topRange.city || topRange.name || topRange.label || '';
+      const topMeta = resolvePlaceMetadata(topCoords.lat, topCoords.lng, {
+        placeName: topRawName,
+        region: topRange.region || '',
+        country: topRange.country || '',
+        countryCode: topRange.countryCode || '',
+        code: topRange.code || '',
+        flag: topRange.flag || ''
+      });
+      const basePlaceName = topRawName ? (topMeta.placeName || topRawName) : '';
+      const topPlaceNorm = normalizeStr(basePlaceName);
+      const topRawNorm = normalizeStr(topRawName);
+      if (!topPlaceNorm) return itemObj;
+
+      const itemRawPlace = String(itemObj.placeName || itemObj.city || '').trim();
+      const itemRawPlaceNorm = normalizeStr(itemRawPlace);
+      const itemNormPlace = normalizeTimelinePlace(itemObj);
+      const itemNormPlaceNorm = normalizeStr(itemNormPlace && itemNormPlace.placeName);
+      const itemRangeId = itemObj.rangeId != null && itemObj.rangeId !== '' ? String(itemObj.rangeId) : '';
+
+      for (let j = 0; j < itineraryRanges.length; j++) {
+        const cr = itineraryRanges[j];
+        if (!cr || typeof cr !== 'object' || cr === topRange) continue;
+        if (topRange.id != null && cr.id != null && String(cr.id) === String(topRange.id)) continue;
+
+        const isChild = cr.parentRangeId != null && String(cr.parentRangeId).trim() !== '';
+        const crBounds = getRangeTimeBounds(cr);
+        const containsItemTime = Boolean(crBounds && itemTimeMs >= crBounds.startMs && itemTimeMs <= crBounds.endMs);
+        const isShorterSeparateRange = Boolean(
+          containsItemTime && topBounds && crBounds.duration < topBounds.duration
+        );
+        if (!isChild && !isShorterSeparateRange) continue;
+
+        const crRawName = cr.placeName || cr.city || cr.name || cr.label || '';
+        const crRawNorm = normalizeStr(crRawName);
+        const crNorm = normalizeRangePlaceName(cr);
+        const crDiffersFromTop = Boolean(
+          (crRawNorm && crRawNorm !== topRawNorm && crRawNorm !== topPlaceNorm) ||
+          (crNorm && crNorm !== topPlaceNorm)
+        );
+        if (!crDiffersFromTop) continue;
+
+        const matchesById = Boolean(itemRangeId && cr.id != null && String(cr.id) === itemRangeId);
+        const matchesByRawName = Boolean(itemRawPlaceNorm && crRawNorm && itemRawPlaceNorm === crRawNorm);
+        const matchesByNormName = Boolean(
+          itemNormPlaceNorm &&
+          crNorm &&
+          itemNormPlaceNorm === crNorm &&
+          crNorm !== topPlaceNorm
+        );
+
+        if (matchesById || matchesByRawName || matchesByNormName) {
+          return itemObj;
+        }
+      }
+
+      const origSub =
+        itemNormPlace && itemNormPlace.subPlace
+          ? String(itemNormPlace.subPlace).trim()
+          : (itemObj.subPlace ? String(itemObj.subPlace).trim() : '');
+      let preservedSub = '';
+      if (origSub && normalizeStr(origSub) !== topPlaceNorm) {
+        preservedSub = origSub;
+      } else if (itemNormPlaceNorm && itemNormPlaceNorm !== topPlaceNorm) {
+        preservedSub = itemRawPlace;
+      }
+
+      return Object.assign({}, itemObj, {
+        placeName: basePlaceName,
+        city: basePlaceName,
+        subPlace: preservedSub,
+        region: topMeta.region || itemObj.region || '',
+        country: topMeta.country || itemObj.country || '',
+        countryCode: topMeta.countryCode || itemObj.countryCode || '',
+        code: topMeta.code || itemObj.code || '',
+        flag: topMeta.flag || itemObj.flag || ''
+      });
+    }
+
     const timelineItems = [];
     for (let i = 0; i < locatedPhotos.length; i++) {
       const p = locatedPhotos[i];
@@ -1028,6 +1148,13 @@
           }
         }
       }
+      const pTimeMs = parseDateMs(effectivePhoto.takenAt || effectivePhoto.rawTakenAt || effectivePhoto.createdAt);
+      effectivePhoto = normalizeIntoActiveMetroRange(
+        effectivePhoto,
+        pTimeMs,
+        Number(effectivePhoto.lat),
+        Number(effectivePhoto.lng)
+      );
       const normPlace = normalizeTimelinePlace(effectivePhoto);
       timelineItems.push({
         kind: 'photo',
@@ -1049,7 +1176,14 @@
     for (let i = 0; i < activeNotes.length; i++) {
       const n = activeNotes[i];
       if (hasValidCoords(n)) {
-        const normPlace = normalizeTimelinePlace(n);
+        const nTimeMs = parseDateMs(n.takenAt || n.createdAt);
+        const effectiveNote = normalizeIntoActiveMetroRange(
+          n,
+          nTimeMs,
+          Number(n.lat),
+          Number(n.lng)
+        );
+        const normPlace = normalizeTimelinePlace(effectiveNote);
         timelineItems.push({
           kind: 'note',
           data: n,
@@ -1060,7 +1194,7 @@
           placeName: normPlace.placeName || '',
           subPlace: normPlace.subPlace || '',
           normMeta: normPlace,
-          timeMs: parseDateMs(n.takenAt || n.createdAt),
+          timeMs: nTimeMs,
           iso: n.takenAt || n.createdAt || '',
           seq: locatedPhotos.length + i
         });
