@@ -1148,7 +1148,16 @@
     var fileName = (file && file.name) || opts.fileName || 'photo.jpg';
     var fileSize = (file && typeof file.size === 'number') ? file.size : 0;
 
-    var bytes = await readFileBytes(file, { timeoutMs: opts.readTimeoutMs });
+    var bytes;
+    if (opts.preReadBytes instanceof Uint8Array) {
+      bytes = opts.preReadBytes;
+    } else if (typeof ArrayBuffer !== 'undefined' && opts.preReadBytes instanceof ArrayBuffer) {
+      bytes = new Uint8Array(opts.preReadBytes);
+    } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(opts.preReadBytes)) {
+      bytes = new Uint8Array(opts.preReadBytes.buffer, opts.preReadBytes.byteOffset, opts.preReadBytes.byteLength);
+    } else {
+      bytes = await readFileBytes(file, { timeoutMs: opts.readTimeoutMs });
+    }
     if (!fileSize) fileSize = bytes.byteLength;
 
     var formatInfo = (raw && typeof raw.detectFormatFromBytes === 'function')

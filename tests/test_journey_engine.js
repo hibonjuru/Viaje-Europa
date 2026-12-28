@@ -9,6 +9,7 @@ const ViajeRaw = require('../js/raw-extractor.js');
 const ViajeExif = require('../js/exif-processor.js');
 const ViajeDetector = require('../js/location-detector.js');
 const ViajeStorage = require('../js/storage.js');
+const ViajeZip = require('../js/zip-importer.js');
 
 const tests = [];
 
@@ -2725,6 +2726,177 @@ test('journey-engine & exif-processor: 8h future threshold filters mixed FUJIFIL
     ViajeExif.shouldApplyCameraClockOffset('2026-12-29T08:00:00Z', deltaMs, 'exif', refNow),
     true
   );
+});
+
+test('zip-importer: detects zip files, filters macOS junk/non-photo entries, and extracts lazily 1-by-1', async () => {
+  // isZipFile checks
+  assert.strictEqual(ViajeZip.isZipFile({ name: 'viaje.zip' }), true);
+  assert.strictEqual(ViajeZip.isZipFile({ name: 'EUROPA.ZIP' }), true);
+  assert.strictEqual(ViajeZip.isZipFile({ name: 'archivo', type: 'application/zip' }), true);
+  assert.strictEqual(ViajeZip.isZipFile({ name: 'archivo', type: 'application/x-zip-compressed' }), true);
+  assert.strictEqual(ViajeZip.isZipFile({ name: 'foto.jpg', type: 'image/jpeg' }), false);
+  assert.strictEqual(ViajeZip.isZipFile(null), false);
+
+  // isSupportedPhotoEntry checks
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('DCIM/IMG_01.HEIC'), true);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('roma.CR2'), true);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('foto.JPG'), true);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('__MACOSX/IMG_01.JPG'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('DCIM/._IMG_01.JPG'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('._IMG_01.JPG'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('.DS_Store'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('Thumbs.db'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('desktop.ini'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('video.MOV'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('notas.txt'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry('DCIM/'), false);
+  assert.strictEqual(ViajeZip.isSupportedPhotoEntry(''), false);
+
+  // inferMimeFromName checks
+  assert.strictEqual(ViajeZip.inferMimeFromName('IMG_01.JPG'), 'image/jpeg');
+  assert.strictEqual(ViajeZip.inferMimeFromName('IMG_02.HEIC'), 'image/heic');
+  assert.strictEqual(ViajeZip.inferMimeFromName('IMG_03.PNG'), 'image/png');
+  assert.strictEqual(ViajeZip.inferMimeFromName('IMG_04.WEBP'), 'image/webp');
+  assert.strictEqual(ViajeZip.inferMimeFromName('IMG_05.TIFF'), 'image/tiff');
+  assert.strictEqual(ViajeZip.inferMimeFromName('roma.CR2'), 'application/octet-stream');
+
+  // openZipEntries lazy extraction with mock JSZip
+  let asyncCalls = [];
+  const bytesPhoto2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const bytesPhoto1 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+  const date1 = new Date('2026-12-15T10:20:30Z');
+  const date2 = new Date('2026-12-16T11:00:00Z');
+
+  const mockZipFiles = {
+    'DCIM/': { dir: true, name: 'DCIM/' },
+    'DCIM/IMG_0002.JPG': {
+      dir: false,
+      name: 'DCIM/IMG_0002.JPG',
+      date: date2,
+      _data: { uncompressedSize: bytesPhoto2.length },
+      async: async (type) => {
+        asyncCalls.push({ name: 'DCIM/IMG_0002.JPG', type });
+        return bytesPhoto2;
+      }
+    },
+    '__MACOSX/._IMG_0002.JPG': {
+      dir: false,
+      name: '__MACOSX/._IMG_0002.JPG',
+      async: async () => {
+        throw new Error('macOS junk must not be decompressed');
+      }
+    },
+    'DCIM/.DS_Store': {
+      dir: false,
+      name: 'DCIM/.DS_Store',
+      async: async () => {
+        throw new Error('.DS_Store must not be decompressed');
+      }
+    },
+    'DCIM/clip.MOV': {
+      dir: false,
+      name: 'DCIM/clip.MOV',
+      async: async () => {
+        throw new Error('video.MOV must not be decompressed');
+      }
+    },
+    'DCIM/IMG_0001.HEIC': {
+      dir: false,
+      name: 'DCIM/IMG_0001.HEIC',
+      date: date1,
+      _data: { uncompressedSize: bytesPhoto1.length },
+      async: async (type) => {
+        asyncCalls.push({ name: 'DCIM/IMG_0001.HEIC', type });
+        return bytesPhoto1;
+      }
+    }
+  };
+
+  let loadedBuffer = null;
+  const mockJSZip = {
+    loadAsync: async (buf) => {
+      loadedBuffer = buf;
+      return { files: mockZipFiles };
+    }
+  };
+
+  const fakeZipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+  const fakeZipFile = {
+    name: 'viaje.zip',
+    type: 'application/zip',
+    lastModified: 1700000000000,
+    arrayBuffer: async () => fakeZipBytes.buffer
+  };
+
+  const opened = await ViajeZip.openZipEntries(fakeZipFile, { jszip: mockJSZip });
+  assert.strictEqual(loadedBuffer, fakeZipBytes.buffer);
+  assert.strictEqual(asyncCalls.length, 0, 'entry.async MUST NOT be called when opening ZIP');
+  assert.strictEqual(opened.totalEntries, 5);
+  assert.strictEqual(opened.skippedEntries, 3);
+  assert.strictEqual(opened.entries.length, 2);
+
+  // Sorted alphabetically by basename: IMG_0001.HEIC then IMG_0002.JPG
+  assert.strictEqual(opened.entries[0].name, 'IMG_0001.HEIC');
+  assert.strictEqual(opened.entries[0].entryPath, 'DCIM/IMG_0001.HEIC');
+  assert.strictEqual(opened.entries[0].size, bytesPhoto1.length);
+  assert.strictEqual(opened.entries[0].lastModified, date1.getTime());
+  assert.strictEqual(opened.entries[0].mime, 'image/heic');
+
+  assert.strictEqual(opened.entries[1].name, 'IMG_0002.JPG');
+  assert.strictEqual(opened.entries[1].mime, 'image/jpeg');
+
+  // Lazy readBytes on entry 0 only
+  const extractedBytes = await opened.entries[0].readBytes();
+  assert.deepStrictEqual(extractedBytes, bytesPhoto1);
+  assert.strictEqual(asyncCalls.length, 1);
+  assert.strictEqual(asyncCalls[0].name, 'DCIM/IMG_0001.HEIC');
+  assert.strictEqual(asyncCalls[0].type, 'uint8array');
+
+  // Lazy readFile on entry 0 returns File/Blob with expected metadata and bytes
+  const extractedFile = await opened.entries[0].readFile();
+  assert.strictEqual(extractedFile.name, 'IMG_0001.HEIC');
+  assert.strictEqual(extractedFile.lastModified, date1.getTime());
+  assert.strictEqual(extractedFile.type, 'image/heic');
+  const fileBuf = new Uint8Array(await extractedFile.arrayBuffer());
+  assert.deepStrictEqual(fileBuf, bytesPhoto1);
+  assert.strictEqual(asyncCalls.length, 2);
+});
+
+test('exif-processor: processPhotoFile honors opts.preReadBytes without re-reading file', async () => {
+  const jpegBytes = buildSyntheticJpegWithExifAndXmp('Talca', 'Chile');
+  let arrayBufferCalled = false;
+  const unReadableFile = {
+    name: 'DSCF0200.JPG',
+    size: 0,
+    type: 'image/jpeg',
+    arrayBuffer: async () => {
+      arrayBufferCalled = true;
+      throw new Error('Should not re-read file.arrayBuffer() when preReadBytes is provided');
+    }
+  };
+
+  const proc = await ViajeExif.processPhotoFile(unReadableFile, {
+    preReadBytes: jpegBytes,
+    skipCompression: true
+  });
+
+  assert.strictEqual(arrayBufferCalled, false);
+  assert.strictEqual(proc.photo.fileName, 'DSCF0200.JPG');
+  assert.strictEqual(proc.photo.fileSize, jpegBytes.byteLength);
+  assert.strictEqual(proc.photo.xmpCity, 'Talca');
+  assert.strictEqual(proc.photo.xmpCountry, 'Chile');
+  assert.ok(Math.abs(proc.photo.lat - (-35.4264)) < 0.01);
+  assert.ok(Math.abs(proc.photo.lng - (-71.6554)) < 0.01);
+
+  // Also works when preReadBytes is an ArrayBuffer
+  const abCopy = jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+  const procAb = await ViajeExif.processPhotoFile(unReadableFile, {
+    preReadBytes: abCopy,
+    skipCompression: true
+  });
+  assert.strictEqual(arrayBufferCalled, false);
+  assert.strictEqual(procAb.photo.fileSize, jpegBytes.byteLength);
+  assert.strictEqual(procAb.photo.xmpCity, 'Talca');
 });
 
 // ============================================================================
