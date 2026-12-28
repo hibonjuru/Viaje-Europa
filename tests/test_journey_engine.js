@@ -2899,6 +2899,181 @@ test('exif-processor: processPhotoFile honors opts.preReadBytes without re-readi
   assert.strictEqual(procAb.photo.xmpCity, 'Talca');
 });
 
+test('journey-engine: isManualLocationSource, manual/manualLock protection in metro range, and selectPhotosInTimeWindow', () => {
+  // 1. isManualLocationSource helper
+  assert.strictEqual(ViajeEngine.isManualLocationSource('manual'), true);
+  assert.strictEqual(ViajeEngine.isManualLocationSource('manual_map'), true);
+  assert.strictEqual(ViajeEngine.isManualLocationSource('manual_search'), true);
+  assert.strictEqual(ViajeEngine.isManualLocationSource('manual_chip'), true);
+  assert.strictEqual(ViajeEngine.isManualLocationSource(' MANUAL_SEARCH '), true);
+  assert.strictEqual(ViajeEngine.isManualLocationSource('exif'), false);
+  assert.strictEqual(ViajeEngine.isManualLocationSource('itinerary_range'), false);
+  assert.strictEqual(ViajeEngine.isManualLocationSource(''), false);
+  assert.strictEqual(ViajeEngine.isManualLocationSource(null), false);
+
+  const dusRanges = [
+    {
+      id: 'r-dus',
+      placeName: 'Düsseldorf',
+      country: 'Alemania',
+      countryCode: 'DE',
+      lat: 51.2277,
+      lng: 6.7735,
+      startAt: '2026-12-21T21:30:00',
+      endAt: '2026-12-26T00:40:00'
+    }
+  ];
+
+  const dusExifPhoto = {
+    id: 'dus-1',
+    takenAt: '2026-12-22T10:00:00',
+    lat: 51.2277,
+    lng: 6.7735,
+    placeName: 'Düsseldorf',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'exif'
+  };
+
+  // 2A. Photo moved manually (locationSource: 'manual_search') to Colonia with coords < 28 km from Düsseldorf (~23 km)
+  const coloniaManualSearch = {
+    id: 'cgn-manual-search',
+    takenAt: '2026-12-22T14:00:00',
+    lat: 51.05,
+    lng: 6.95, // ~23.3 km from Düsseldorf (< 28 km metroMergeRadiusKm)
+    placeName: 'Colonia',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'manual_search',
+    geocodeSource: 'local-fallback',
+    geocodeResolved: false
+  };
+
+  const jManualSearch = ViajeEngine.buildJourney({
+    itineraryRanges: dusRanges,
+    photos: [dusExifPhoto, coloniaManualSearch]
+  });
+
+  assert.deepStrictEqual(
+    jManualSearch.stops.map((s) => s.placeName),
+    ['Düsseldorf', 'Colonia']
+  );
+  assert.strictEqual(jManualSearch.stops[0].photos.length, 1);
+  assert.strictEqual(jManualSearch.stops[1].photos.length, 1);
+  assert.strictEqual(jManualSearch.stops[1].photos[0].id, 'cgn-manual-search');
+
+  // Even when coords are inside clusterRadiusKm (< 22 km, ~16 km from Düsseldorf), manual_search is NOT merged into Düsseldorf
+  const coloniaVeryCloseManual = {
+    id: 'cgn-very-close-manual',
+    takenAt: '2026-12-22T15:00:00',
+    lat: 51.1,
+    lng: 6.88, // ~16.0 km from Düsseldorf (< 22 km clusterRadiusKm)
+    placeName: 'Colonia',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'manual_chip'
+  };
+
+  const jVeryClose = ViajeEngine.buildJourney({
+    itineraryRanges: dusRanges,
+    photos: [dusExifPhoto, coloniaVeryCloseManual]
+  });
+
+  assert.deepStrictEqual(
+    jVeryClose.stops.map((s) => s.placeName),
+    ['Düsseldorf', 'Colonia']
+  );
+
+  // 2B. Photo with manualLock: true (even with non-manual locationSource) stays protected in Colonia
+  const coloniaManualLocked = {
+    id: 'cgn-manual-lock',
+    takenAt: '2026-12-22T16:00:00',
+    lat: 51.05,
+    lng: 6.95,
+    placeName: 'Colonia',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'exif',
+    manualLock: true,
+    geocodeSource: 'local-fallback',
+    geocodeResolved: false
+  };
+
+  const jManualLock = ViajeEngine.buildJourney({
+    itineraryRanges: dusRanges,
+    photos: [dusExifPhoto, coloniaManualLocked]
+  });
+
+  assert.deepStrictEqual(
+    jManualLock.stops.map((s) => s.placeName),
+    ['Düsseldorf', 'Colonia']
+  );
+  assert.strictEqual(jManualLock.stops[1].photos[0].id, 'cgn-manual-lock');
+
+  // 3. selectPhotosInTimeWindow
+  const anchor = { id: 'p-anchor', takenAt: '2026-12-22T12:00:00' };
+  const pMinus5h = { id: 'p-0700', takenAt: '2026-12-22T07:00:00' };
+  const pMinus3h = { id: 'p-0900', takenAt: '2026-12-22T09:00:00' };
+  const pMinus1h45 = { id: 'p-1015', takenAt: '2026-12-22T10:15:00' };
+  const pMinus30m = { id: 'p-1130', takenAt: '2026-12-22T11:30:00' };
+  const pDeleted = { id: 'p-del', takenAt: '2026-12-22T12:15:00', deletedAt: '2026-12-28T10:00:00' };
+  const pPlus1h = { id: 'p-1300', takenAt: '2026-12-22T13:00:00' };
+  const pPlus2h = { id: 'p-1400', takenAt: '2026-12-22T14:00:00' };
+  const pPlus3h30 = { id: 'p-1530', takenAt: '2026-12-22T15:30:00' };
+  const pLateSameDay = { id: 'p-2300', rawTakenAt: '2026-12-22T23:00:00' };
+  const pNextDay = { id: 'p-next-day', takenAt: '2026-12-23T00:10:00' };
+  const pNoDate = { id: 'p-no-date' };
+
+  // Intentionally unsorted input
+  const pool = [
+    pNextDay,
+    pPlus3h30,
+    pDeleted,
+    pMinus3h,
+    pPlus1h,
+    pNoDate,
+    pMinus30m,
+    anchor,
+    pLateSameDay,
+    pMinus5h,
+    pPlus2h,
+    pMinus1h45
+  ];
+
+  assert.deepStrictEqual(ViajeEngine.selectPhotosInTimeWindow(pool, null, '1h'), []);
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, { id: 'bad-date', takenAt: 'not-a-date' }, '2h').map((p) => p.id),
+    ['bad-date']
+  );
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, anchor, 'single').map((p) => p.id),
+    ['p-anchor']
+  );
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, anchor, '1h').map((p) => p.id),
+    ['p-1130', 'p-anchor', 'p-1300']
+  );
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, anchor, '2h').map((p) => p.id),
+    ['p-1015', 'p-1130', 'p-anchor', 'p-1300', 'p-1400']
+  );
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, anchor, '4h').map((p) => p.id),
+    ['p-0900', 'p-1015', 'p-1130', 'p-anchor', 'p-1300', 'p-1400', 'p-1530']
+  );
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(pool, anchor, 'day').map((p) => p.id),
+    ['p-0700', 'p-0900', 'p-1015', 'p-1130', 'p-anchor', 'p-1300', 'p-1400', 'p-1530', 'p-2300']
+  );
+
+  // Anchor not present in pool -> still included and sorted chronologically
+  const poolWithoutAnchor = [pPlus1h, pMinus30m, pDeleted];
+  assert.deepStrictEqual(
+    ViajeEngine.selectPhotosInTimeWindow(poolWithoutAnchor, anchor, '1h').map((p) => p.id),
+    ['p-1130', 'p-anchor', 'p-1300']
+  );
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

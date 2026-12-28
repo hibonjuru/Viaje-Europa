@@ -277,7 +277,7 @@ html, body {
   border-left: 7px solid var(--vehicle-color, var(--accent));
 }
 
-button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-card, .journal-stepper button, .s-tab, .photo-frame, .shortcut-guide-summary {
+button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-card, .journal-stepper button, .s-tab, .u-tab, .b-tab, .seg-btn, .subdest-chip, .photo-frame, .photo-select-check, .journal-select-btn, .journal-batch-bar button, .lb-scope-chip, .shortcut-guide-summary {
   touch-action: manipulation;
 }
 .mobile-zoom-stack, .mobile-region-row, .mobile-tabbar, .desktop-dock, .top-bar {
@@ -1278,6 +1278,99 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   text-overflow: ellipsis;
 }
 
+/* Journal Selection Mode & Floating Batch Bar */
+.journal-contact-head {
+  flex-wrap: wrap;
+}
+.journal-contact-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.journal-select-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  gap: 5px;
+}
+.photo-select-check {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: rgba(16, 22, 34, 0.52);
+  color: transparent;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: none;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s var(--ease-out-expo);
+}
+.photo-frame.is-selectable .raw-tag {
+  left: 36px;
+}
+.photo-frame.is-selected .photo-img-wrap {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.photo-frame.is-selected .photo-select-check {
+  background: var(--accent);
+  border-color: #ffffff;
+  color: var(--accent-ink);
+  transform: scale(1.04);
+}
+.journal-sheet.has-batch-bar .journal-scroll {
+  padding-bottom: 72px;
+}
+.journal-batch-bar {
+  position: fixed;
+  bottom: 92px;
+  right: 214px;
+  transform: translateX(50%);
+  width: max-content;
+  max-width: min(396px, calc(100vw - 32px));
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px 8px 13px;
+  border-radius: 18px;
+  border-color: var(--border-strong);
+}
+.batch-bar-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.batch-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.batch-bar-actions .btn {
+  min-height: 32px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
 /* =========================================================================
    3D GLOBE FLOATING PINS
    ========================================================================= */
@@ -2230,7 +2323,8 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   display: none;
 }
 .s-tab,
-.u-tab {
+.u-tab,
+.b-tab {
   appearance: none;
   border: none;
   border-bottom: 2px solid transparent;
@@ -2265,13 +2359,15 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   }
 }
 .s-tab.active,
-.u-tab.active {
+.u-tab.active,
+.b-tab.active {
   color: var(--accent);
   border-bottom-color: var(--accent);
   font-weight: 600;
 }
 .s-pane,
-.u-pane {
+.u-pane,
+.be-pane {
   display: none;
   flex-direction: column;
   flex-shrink: 0;
@@ -2282,11 +2378,53 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   overflow: visible;
 }
 .s-pane > *,
-.u-pane > * {
+.u-pane > *,
+.be-pane > * {
   flex-shrink: 0;
 }
 .s-pane.active,
-.u-pane.active { display: flex; }
+.u-pane.active,
+.be-pane.active { display: flex; }
+
+/* Batch Edit Modal (#batch-edit-modal) */
+.batch-city-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--ink-primary);
+  min-width: 0;
+}
+.batch-city-selected-copy {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.batch-city-selected-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-date-subpane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.batch-shift-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
 
 /* Itinerary Ranges Form & List */
 .range-form-card.is-editing {
@@ -2671,6 +2809,47 @@ select.input-clean option {
   border: 1px solid rgba(243, 237, 226, 0.14);
   min-width: 0;
   max-width: 100%;
+}
+.lb-scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.lb-scope-chip {
+  appearance: none;
+  border: 1px solid rgba(243, 237, 226, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f3ede2;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.lb-scope-chip:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(243, 237, 226, 0.36);
+}
+.lb-scope-chip.active {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.lb-scope-info {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #b7b3aa;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.lightbox-meta .input-dt {
+  color-scheme: dark;
 }
 .lb-relocate-search-wrap {
   display: flex;
@@ -3086,5 +3265,22 @@ select.input-clean option {
   }
   .shortcut-guide-note {
     flex: 0 0 auto;
+  }
+  .journal-batch-bar {
+    left: 10px;
+    right: 10px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px) + 8px);
+    transform: none;
+    width: auto;
+    max-width: calc(100vw - 20px);
+    padding: 7px 9px;
+    gap: 6px;
+    border-radius: 16px;
+  }
+  .batch-bar-actions .btn {
+    min-height: 30px;
+    padding: 0 8px;
+    font-size: 11px;
+    gap: 4px;
   }
 }
