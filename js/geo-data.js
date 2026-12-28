@@ -115,6 +115,7 @@
     { name: 'Hamburgo', aliases: ['Hamburg'], region: 'Hamburgo', country: 'Alemania', countryCode: 'DE', code: 'HAM', lat: 53.5511, lng: 9.9937 },
     { name: 'Colonia', aliases: ['Cologne', 'Köln'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'CGN', lat: 50.9375, lng: 6.9603 },
     { name: 'Düsseldorf', aliases: ['Dusseldorf', 'Duesseldorf'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'DUS', lat: 51.2277, lng: 6.7735 },
+    { name: 'Aeropuerto de Düsseldorf', aliases: ['Düsseldorf Airport', 'Flughafen Düsseldorf', 'Flughafen Dusseldorf', 'DUS Airport'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'DUS', lat: 51.2895, lng: 6.7668, isAirport: true, metroCity: 'Düsseldorf' },
     { name: 'Dortmund', aliases: ['Dortmund Alemania'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'DTM', lat: 51.5136, lng: 7.4653 },
     { name: 'Bonn', aliases: ['Bonn Alemania'], region: 'Renania del Norte-Westfalia', country: 'Alemania', countryCode: 'DE', code: 'BNJ', lat: 50.7374, lng: 7.0982 },
     { name: 'Stuttgart', aliases: ['Stuttgart Alemania'], region: 'Baden-Wurtemberg', country: 'Alemania', countryCode: 'DE', code: 'STR', lat: 48.7758, lng: 9.1829 },
@@ -256,6 +257,15 @@
           'greenwich',
           'kensington',
           'city of london'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('Düsseldorf', 'Renania del Norte-Westfalia', 'Alemania', 'DE', 'DUS'),
+        keys: [
+          'aeropuerto de dusseldorf',
+          'dusseldorf airport',
+          'flughafen dusseldorf',
+          'lohausen'
         ]
       }
     ];

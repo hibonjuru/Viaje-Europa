@@ -479,45 +479,89 @@
       });
     }
 
+    const stopByKey = new Map(stops.map((s) => [s.key, s]));
     const segments = [];
-    for (let i = 0; i < stops.length - 1; i++) {
-      const from = stops[i];
-      const to = stops[i + 1];
-      const matched =
-        rawSegments.find(
-          (seg) =>
-            seg &&
-            ((seg.fromKey != null && seg.toKey != null && String(seg.fromKey) === from.key && String(seg.toKey) === to.key) ||
-              (seg.fromStopKey != null && seg.toStopKey != null && String(seg.fromStopKey) === from.key && String(seg.toStopKey) === to.key) ||
-              (seg.fromIndex === i && seg.toIndex === i + 1))
-        ) ||
-        rawSegments[i] ||
-        from.nextLeg ||
-        null;
 
-      const computedKm = haversineKm(from, to);
-      const km = Number.isFinite(Number(matched?.km ?? matched?.distanceKm))
-        ? Math.max(0, Number(matched.km ?? matched.distanceKm))
-        : computedKm;
-      let mode = String(matched?.mode || matched?.transport || inferTransportMode(km)).toLowerCase();
-      if (mode === 'road') mode = 'car';
-      if (!VEHICLE_ICONS[mode]) mode = inferTransportMode(km);
+    if (rawSegments.length > 0) {
+      for (let i = 0; i < rawSegments.length; i++) {
+        const matched = rawSegments[i];
+        if (!matched) continue;
+        const fromKeyCandidate = matched.fromKey ?? matched.fromStopKey ?? matched.from?.key;
+        const toKeyCandidate = matched.toKey ?? matched.toStopKey ?? matched.to?.key;
+        let from = fromKeyCandidate != null ? stopByKey.get(String(fromKeyCandidate)) : null;
+        let to = toKeyCandidate != null ? stopByKey.get(String(toKeyCandidate)) : null;
+        if (!from && Number.isInteger(matched.fromIndex)) {
+          from = stops[matched.fromIndex - 1] || stops[matched.fromIndex] || null;
+        }
+        if (!to && Number.isInteger(matched.toIndex)) {
+          to = stops[matched.toIndex - 1] || stops[matched.toIndex] || null;
+        }
+        if (!from || !to) continue;
 
-      const label = String(matched?.label || matched?.transportLabel || matched?.modeLabel || MODE_LABELS[mode] || 'Tramo');
-      const routeName = String(matched?.routeName || matched?.detail || label);
+        const computedKm = haversineKm(from, to);
+        const km = Number.isFinite(Number(matched.km ?? matched.distanceKm))
+          ? Math.max(0, Number(matched.km ?? matched.distanceKm))
+          : computedKm;
+        let mode = String(matched.mode || matched.transport || inferTransportMode(km)).toLowerCase();
+        if (mode === 'road') mode = 'car';
+        if (!VEHICLE_ICONS[mode]) mode = inferTransportMode(km);
 
-      const segObj = {
-        index: i,
-        fromKey: from.key,
-        toKey: to.key,
-        mode,
-        km,
-        label,
-        routeName,
-        raw: matched
-      };
-      segments.push(segObj);
-      from.nextLeg = segObj;
+        const label = String(matched.label || matched.transportLabel || matched.modeLabel || MODE_LABELS[mode] || 'Tramo');
+        const routeName = String(matched.routeName || matched.detail || label);
+
+        const segObj = {
+          index: segments.length,
+          fromKey: from.key,
+          toKey: to.key,
+          fromStop: from,
+          toStop: to,
+          isReturnArc: Boolean(matched.isReturnArc),
+          fromBaseStop: matched.fromBaseStop || null,
+          mode,
+          km,
+          label,
+          routeName,
+          raw: matched
+        };
+        segments.push(segObj);
+        if (!from.nextLeg && !segObj.isReturnArc) {
+          from.nextLeg = segObj;
+        }
+      }
+    } else {
+      for (let i = 0; i < stops.length - 1; i++) {
+        const from = stops[i];
+        const to = stops[i + 1];
+        const matched = from.nextLeg || null;
+
+        const computedKm = haversineKm(from, to);
+        const km = Number.isFinite(Number(matched?.km ?? matched?.distanceKm))
+          ? Math.max(0, Number(matched.km ?? matched.distanceKm))
+          : computedKm;
+        let mode = String(matched?.mode || matched?.transport || inferTransportMode(km)).toLowerCase();
+        if (mode === 'road') mode = 'car';
+        if (!VEHICLE_ICONS[mode]) mode = inferTransportMode(km);
+
+        const label = String(matched?.label || matched?.transportLabel || matched?.modeLabel || MODE_LABELS[mode] || 'Tramo');
+        const routeName = String(matched?.routeName || matched?.detail || label);
+
+        const segObj = {
+          index: i,
+          fromKey: from.key,
+          toKey: to.key,
+          fromStop: from,
+          toStop: to,
+          isReturnArc: false,
+          fromBaseStop: null,
+          mode,
+          km,
+          label,
+          routeName,
+          raw: matched
+        };
+        segments.push(segObj);
+        from.nextLeg = segObj;
+      }
     }
 
     return { stops, segments };
@@ -566,6 +610,7 @@
       this.tour = {
         playing: false,
         legIndex: 0,
+        segIndex: 0,
         phase: 'stay', // 'stay' | 'transit'
         phaseStart: 0,
         stayDuration: 2300,
@@ -1026,13 +1071,14 @@
       return this.tour.playing;
     }
 
-    _getStopTourZoom(stop, idx) {
+    _getStopTourZoom(stop) {
       if (!stop) return 4.8;
-      const prevSeg = idx > 0 ? this.segments[idx - 1] : null;
-      const nextSeg = idx < this.segments.length ? this.segments[idx] : null;
       const adjKms = [];
-      if (prevSeg) adjKms.push(prevSeg.km);
-      if (nextSeg) adjKms.push(nextSeg.km);
+      for (const seg of this.segments) {
+        if (seg && (seg.fromKey === stop.key || seg.toKey === stop.key)) {
+          adjKms.push(seg.km);
+        }
+      }
       const minKm = adjKms.length ? Math.min(...adjKms) : Infinity;
 
       if (minKm < 85) {
@@ -1055,9 +1101,9 @@
       return isChile ? 18 : 4.8;
     }
 
-    _getTransitZoom(from, to, leg, t, fromIdx) {
-      let z0 = this._getStopTourZoom(from, fromIdx);
-      let z1 = this._getStopTourZoom(to, fromIdx + 1);
+    _getTransitZoom(from, to, leg, t) {
+      let z0 = this._getStopTourZoom(from);
+      let z1 = this._getStopTourZoom(to);
       let midZ;
 
       if (leg.km > 2500) {
@@ -1149,24 +1195,36 @@
       this._enterTourStay(nextIdx, performance.now());
     }
 
-    _enterTourStay(idx, nowMs) {
-      this.tour.legIndex = idx;
-      this.tour.phase = 'stay';
-      this.tour.phaseStart = nowMs;
-      this.tour.t = 0;
-      if (this.vehicleEl) this.vehicleEl.style.display = 'none';
+    _resolveSegIndexForStop(idx, stop) {
+      if (idx >= this.stops.length - 1 || this.segments.length === 0) {
+        return this.segments.length;
+      }
+      if (stop) {
+        const found = this.segments.findIndex((seg) => seg && seg.fromKey === stop.key && !seg.fromBaseStop);
+        if (found >= 0) return found;
+      }
+      return clamp(idx, 0, this.segments.length);
+    }
 
+    _enterTourStay(idx, nowMs, nextSegIdx) {
       const stop = this.stops[idx];
       if (!stop) {
         this.stopTour('empty');
         return;
       }
 
-      this.setActiveStop(stop.key, { fly: false });
-      this.flyTo(stop.lat, stop.lng, this._getStopTourZoom(stop, idx));
+      this.tour.legIndex = idx;
+      this.tour.segIndex = nextSegIdx !== undefined ? nextSegIdx : this._resolveSegIndexForStop(idx, stop);
+      this.tour.phase = 'stay';
+      this.tour.phaseStart = nowMs;
+      this.tour.t = 0;
+      if (this.vehicleEl) this.vehicleEl.style.display = 'none';
 
-      const totalUnits = Math.max(1, this.stops.length - 1);
-      const pct = idx >= totalUnits ? 100 : Math.max(3, (idx / totalUnits) * 100);
+      this.setActiveStop(stop.key, { fly: false });
+      this.flyTo(stop.lat, stop.lng, this._getStopTourZoom(stop));
+
+      const totalUnits = Math.max(1, this.segments.length || (this.stops.length - 1));
+      const pct = this.tour.segIndex >= totalUnits ? 100 : Math.max(3, (this.tour.segIndex / totalUnits) * 100);
 
       if (this.onTourUpdate) {
         this.onTourUpdate({
@@ -1187,16 +1245,18 @@
       }
     }
 
-    _enterTourTransit(idx, nowMs) {
-      const from = this.stops[idx];
-      const to = this.stops[idx + 1];
-      const leg = this.segments[idx] || from?.nextLeg;
+    _enterTourTransit(segIdx, nowMs) {
+      const leg = this.segments[segIdx];
+      const from = leg ? (leg.fromStop || this.stops.find((s) => s.key === leg.fromKey)) : null;
+      const to = leg ? (leg.toStop || this.stops.find((s) => s.key === leg.toKey)) : null;
       if (!from || !to || !leg) {
         this.stopTour('completed');
         return;
       }
 
-      this.tour.legIndex = idx;
+      const fromIdx = this.stops.findIndex((s) => s.key === from.key);
+      if (fromIdx >= 0) this.tour.legIndex = fromIdx;
+      this.tour.segIndex = segIdx;
       this.tour.phase = 'transit';
       this.tour.phaseStart = nowMs;
       this.tour.t = 0;
@@ -1215,16 +1275,16 @@
         this.vehicleEl._chevEl = this.vehicleEl.querySelector('.tour-vehicle-chevron');
       }
 
-      const totalUnits = Math.max(1, this.stops.length - 1);
-      const pct = ((idx + 0.16) / totalUnits) * 100;
+      const totalUnits = Math.max(1, this.segments.length || (this.stops.length - 1));
+      const pct = ((segIdx + 0.16) / totalUnits) * 100;
 
       if (this.onTourUpdate) {
         this.onTourUpdate({
           playing: true,
           phase: 'transit',
           phaseChanged: true,
-          stopIndex: idx,
-          legIndex: idx,
+          stopIndex: this.tour.legIndex,
+          legIndex: this.tour.legIndex,
           totalStops: this.stops.length,
           progress: pct,
           phaseProgress: 0,
@@ -1261,11 +1321,11 @@
 
       // 1. Two-phase cinematic tour state machine
       if (this.tour.playing && this.stops.length > 0) {
-        const totalUnits = this.stops.length - 1;
+        const totalUnits = Math.max(1, this.segments.length);
         const elapsed = Math.max(0, now - this.tour.phaseStart);
 
         if (this.tour.phase === 'stay') {
-          if (this.tour.legIndex >= totalUnits) {
+          if (this.tour.segIndex >= this.segments.length) {
             if (this.onTourUpdate) {
               this.onTourUpdate({
                 playing: true,
@@ -1289,7 +1349,7 @@
             }
           } else {
             const stayFrac = Math.min(1, elapsed / this.tour.stayDuration);
-            const pct = Math.max(3, ((this.tour.legIndex + 0.16 * stayFrac) / totalUnits) * 100);
+            const pct = Math.max(3, ((this.tour.segIndex + 0.16 * stayFrac) / totalUnits) * 100);
             if (this.onTourUpdate) {
               this.onTourUpdate({
                 playing: true,
@@ -1308,15 +1368,15 @@
               });
             }
             if (elapsed >= this.tour.stayDuration) {
-              this._enterTourTransit(this.tour.legIndex, now);
+              this._enterTourTransit(this.tour.segIndex, now);
             }
           }
         } else if (this.tour.phase === 'transit') {
           const rawT = Math.min(1, elapsed / this.tour.transitDuration);
           this.tour.t = easeInOutCubic(rawT);
-          const from = this.stops[this.tour.legIndex];
-          const to = this.stops[this.tour.legIndex + 1];
-          const leg = this.segments[this.tour.legIndex] || from?.nextLeg;
+          const leg = this.segments[this.tour.segIndex];
+          const from = leg ? (leg.fromStop || this.stops.find((s) => s.key === leg.fromKey)) : null;
+          const to = leg ? (leg.toStop || this.stops.find((s) => s.key === leg.toKey)) : null;
 
           if (!from || !to || !leg) {
             this.stopTour('completed');
@@ -1326,9 +1386,9 @@
             this.cam.velLng = 0;
             this.cam.targetLat = pos.lat;
             this.cam.targetLng = pos.lng;
-            this.cam.targetZoom = this._getTransitZoom(from, to, leg, this.tour.t, this.tour.legIndex);
+            this.cam.targetZoom = this._getTransitZoom(from, to, leg, this.tour.t);
 
-            const pct = Math.min(100, ((this.tour.legIndex + 0.16 + 0.84 * this.tour.t) / Math.max(1, totalUnits)) * 100);
+            const pct = Math.min(100, ((this.tour.segIndex + 0.16 + 0.84 * this.tour.t) / totalUnits) * 100);
             if (this.onTourUpdate) {
               this.onTourUpdate({
                 playing: true,
@@ -1347,7 +1407,13 @@
               });
             }
             if (rawT >= 1) {
-              this._enterTourStay(this.tour.legIndex + 1, now);
+              const nextSegIdx = this.tour.segIndex + 1;
+              if (leg.isReturnArc && nextSegIdx < this.segments.length) {
+                this._enterTourTransit(nextSegIdx, now);
+              } else {
+                const toIdx = this.stops.findIndex((s) => s.key === to.key);
+                this._enterTourStay(toIdx >= 0 ? toIdx : Math.min(this.stops.length - 1, this.tour.legIndex + 1), now, nextSegIdx);
+              }
             }
           }
         }
@@ -1589,10 +1655,11 @@
 
       let activeTransitMarker = null;
 
-      for (let i = 0; i < this.stops.length - 1; i++) {
-        const from = this.stops[i];
-        const to = this.stops[i + 1];
-        const leg = this.segments[i] || from.nextLeg || { mode: 'flight', km: 1000 };
+      for (let i = 0; i < this.segments.length; i++) {
+        const leg = this.segments[i];
+        const from = leg.fromStop || this.stops.find((s) => s.key === leg.fromKey);
+        const to = leg.toStop || this.stops.find((s) => s.key === leg.toKey);
+        if (!from || !to) continue;
         const color = modeColor[leg.mode] || modeColor.flight;
         const arcHeight =
           leg.mode === 'flight'
@@ -1603,7 +1670,7 @@
                 ? 0.002 / Math.min(4, Math.max(1, this.cam.zoom * 0.25))
                 : 0.004 / Math.min(4, Math.max(1, this.cam.zoom * 0.25));
         const steps = leg.km > 1500 ? 64 : leg.km > 400 ? 40 : 28;
-        const isLiveTransit = this.tour.playing && this.tour.phase === 'transit' && i === this.tour.legIndex;
+        const isLiveTransit = this.tour.playing && this.tour.phase === 'transit' && i === this.tour.segIndex;
 
         ctx.save();
         ctx.beginPath();
@@ -1621,13 +1688,20 @@
           } else {
             on = false;
           }
-          if (!this.tour.playing && Math.abs(t - ((phase + i * 0.17) % 1)) < 0.032 && !occluded) {
+          if (!leg.isReturnArc && !this.tour.playing && Math.abs(t - ((phase + i * 0.17) % 1)) < 0.032 && !occluded) {
             bead = p;
           }
         }
         ctx.strokeStyle = color;
-        ctx.globalAlpha = isLiveTransit ? 0.34 : 1.0;
-        ctx.lineWidth = leg.mode === 'flight' ? 2.5 : 2.1;
+        if (leg.isReturnArc) {
+          ctx.setLineDash([5, 5]);
+          ctx.globalAlpha = isLiveTransit ? 0.3 : 0.62;
+          ctx.lineWidth = 1.6;
+        } else {
+          ctx.setLineDash([]);
+          ctx.globalAlpha = isLiveTransit ? 0.34 : 1.0;
+          ctx.lineWidth = leg.mode === 'flight' ? 2.5 : 2.1;
+        }
         ctx.shadowColor = color;
         ctx.shadowBlur = isLight ? 4 : 10;
         ctx.stroke();
@@ -1650,6 +1724,7 @@
               trailOn = false;
             }
           }
+          ctx.setLineDash([]);
           ctx.globalAlpha = 1.0;
           ctx.lineWidth = 3.4;
           ctx.shadowColor = color;

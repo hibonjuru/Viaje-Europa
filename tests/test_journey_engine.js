@@ -1606,7 +1606,7 @@ test('geo-data: searchCitiesOnline ranks European Roma above Rome, GA and omits 
   assert.strictEqual(dusResults[0].flag, '🇩🇪');
 });
 
-test('journey-engine: parent-child excursion keeps child stop visible in matchItineraryRange & synthesizes return-to-base in buildJourney', () => {
+test('journey-engine: parent-child excursion keeps child stop visible without duplicating base stop and emits return + base departure arcs', () => {
   const madridRange = {
     id: 'r-madrid',
     placeName: 'Madrid',
@@ -1668,7 +1668,7 @@ test('journey-engine: parent-child excursion keeps child stop visible in matchIt
   assert.strictEqual(fallbackMatch.parentPlaceName, 'Madrid');
   assert.ok(Math.abs(fallbackMatch.lat - 40.4168) < 0.001);
 
-  // buildJourney keeps Toledo visible, preserves subDestinations on Madrid, and synthesizes Madrid (regreso) before Barcelona
+  // buildJourney keeps Toledo visible, preserves subDestinations on Madrid, and emits return arc + Madrid -> Barcelona without duplicating Madrid
   const journey = ViajeEngine.buildJourney({
     itineraryRanges: ranges,
     photos: [
@@ -1717,7 +1717,7 @@ test('journey-engine: parent-child excursion keeps child stop visible in matchIt
 
   assert.deepStrictEqual(
     journey.stops.map((s) => s.placeName),
-    ['Madrid', 'Toledo', 'Madrid', 'Barcelona']
+    ['Madrid', 'Toledo', 'Barcelona']
   );
 
   const madridStop = journey.stops[0];
@@ -1734,18 +1734,24 @@ test('journey-engine: parent-child excursion keeps child stop visible in matchIt
   assert.strictEqual(toledoStop.isExcursion, true);
   assert.strictEqual(toledoStop.parentStopName, 'Madrid');
   assert.strictEqual(toledoStop.parentRangeId, 'r-madrid');
+  assert.strictEqual(toledoStop.parentStopKey, 'madrid-1');
   assert.strictEqual(toledoStop.photos.length, 1);
 
-  const returnStop = journey.stops[2];
-  assert.strictEqual(returnStop.placeName, 'Madrid');
-  assert.strictEqual(returnStop.isReturnToBase, true);
-  assert.strictEqual(returnStop.returnFrom, 'Toledo');
-  assert.strictEqual(returnStop.photos.length, 0);
-
   // Single-place stop stays uncluttered
-  const bcnStop = journey.stops[3];
+  const bcnStop = journey.stops[2];
   assert.strictEqual(bcnStop.placeName, 'Barcelona');
   assert.deepStrictEqual(bcnStop.subDestinations, []);
+
+  // 3 arcs: Madrid->Toledo, Toledo->Madrid (isReturnArc), Madrid->Barcelona (fromBaseStop: Madrid)
+  assert.strictEqual(journey.segments.length, 3);
+  assert.strictEqual(journey.segments[0].fromPlaceName, 'Madrid');
+  assert.strictEqual(journey.segments[0].toPlaceName, 'Toledo');
+  assert.strictEqual(journey.segments[1].fromPlaceName, 'Toledo');
+  assert.strictEqual(journey.segments[1].toPlaceName, 'Madrid');
+  assert.strictEqual(journey.segments[1].isReturnArc, true);
+  assert.strictEqual(journey.segments[2].fromPlaceName, 'Madrid');
+  assert.strictEqual(journey.segments[2].toPlaceName, 'Barcelona');
+  assert.strictEqual(journey.segments[2].fromBaseStop, 'Madrid');
 });
 
 test('journey-engine: groupStopsByCountry builds consecutive country chapters with photoCount & internalKm', () => {
@@ -1851,7 +1857,7 @@ test('journey-engine: findNearbyParentRange suggests Madrid for Toledo (<= 90km)
   assert.strictEqual(nearBarcelona, null);
 });
 
-test('journey-engine: excursion Toledo nested in Madrid synthesizes Toledo -> Madrid (regreso) -> Londres', () => {
+test('journey-engine: excursion Toledo nested in Madrid keeps 3 stops [Madrid, Toledo, Londres] and emits return arc + Madrid->Londres flight', () => {
   const nestedRangesNoParentId = [
     {
       id: 'r-madrid',
@@ -1929,40 +1935,44 @@ test('journey-engine: excursion Toledo nested in Madrid synthesizes Toledo -> Ma
 
   assert.deepStrictEqual(
     jNested.stops.map((s) => s.placeName),
-    ['Madrid', 'Toledo', 'Madrid', 'Londres']
+    ['Madrid', 'Toledo', 'Londres']
   );
   assert.deepStrictEqual(
     jNested.stops.map((s) => s.indexLabel),
-    ['01', '02', '03', '04']
+    ['01', '02', '03']
   );
   assert.deepStrictEqual(
     jNested.stops.map((s) => s.key),
-    ['madrid-1', 'toledo-1', 'madrid-2', 'londres-1']
+    ['madrid-1', 'toledo-1', 'londres-1']
   );
 
   assert.strictEqual(jNested.stops[1].isExcursion, true);
   assert.strictEqual(jNested.stops[1].parentStopName, 'Madrid');
   assert.strictEqual(jNested.stops[1].parentRangeId, 'r-madrid');
-
-  assert.strictEqual(jNested.stops[2].isReturnToBase, true);
-  assert.strictEqual(jNested.stops[2].returnFrom, 'Toledo');
-  assert.strictEqual(jNested.stops[2].photos.length, 0);
-  assert.strictEqual(jNested.stops[2].notes.length, 0);
+  assert.strictEqual(jNested.stops[1].parentStopKey, 'madrid-1');
 
   assert.strictEqual(jNested.segments.length, 3);
   assert.strictEqual(jNested.segments[0].fromPlaceName, 'Madrid');
   assert.strictEqual(jNested.segments[0].toPlaceName, 'Toledo');
   assert.strictEqual(jNested.segments[0].transport, 'bus');
+  assert.ok(!jNested.segments[0].isReturnArc);
 
   assert.strictEqual(jNested.segments[1].fromPlaceName, 'Toledo');
   assert.strictEqual(jNested.segments[1].toPlaceName, 'Madrid');
   assert.strictEqual(jNested.segments[1].transport, 'bus');
+  assert.strictEqual(jNested.segments[1].isReturnArc, true);
 
   assert.strictEqual(jNested.segments[2].fromPlaceName, 'Madrid');
+  assert.strictEqual(jNested.segments[2].from.placeName, 'Madrid');
   assert.strictEqual(jNested.segments[2].toPlaceName, 'Londres');
   assert.strictEqual(jNested.segments[2].transport, 'flight');
+  assert.strictEqual(jNested.segments[2].fromBaseStop, 'Madrid');
+  assert.strictEqual(jNested.segments[2].stableKey, 'leg:madrid->londres');
 
-  // Case 2: Explicit parentRangeId with photo taken back in Madrid after Toledo -> no duplicate return stop
+  const expectedTotalKm = jNested.segments.reduce((sum, seg) => sum + seg.km, 0);
+  assert.strictEqual(jNested.stats.totalKm, expectedTotalKm);
+
+  // Case 2: Explicit parentRangeId with photo taken back in Madrid after Toledo -> real return stop naturally exists
   const explicitRanges = nestedRangesNoParentId.map((r) =>
     r.id === 'r-toledo' ? Object.assign({}, r, { parentRangeId: 'r-madrid', arrivalTransport: 'train' }) : r
   );
@@ -1994,6 +2004,76 @@ test('journey-engine: excursion Toledo nested in Madrid synthesizes Toledo -> Ma
   assert.strictEqual(jWithReturnPhoto.segments[2].fromPlaceName, 'Madrid');
   assert.strictEqual(jWithReturnPhoto.segments[2].toPlaceName, 'Londres');
   assert.strictEqual(jWithReturnPhoto.segments[2].transport, 'flight');
+});
+
+test('journey-engine & geo-data: stale local-fallback Colonia snap in Düsseldorf auto-heals to Düsseldorf and DUS airport normalizes cleanly', () => {
+  const dusNorm = ViajeGeo.normalizePlaceResult({
+    placeName: 'Düsseldorf Airport',
+    country: 'Alemania',
+    countryCode: 'DE',
+    lat: 51.2895,
+    lng: 6.7668
+  });
+  assert.strictEqual(dusNorm.placeName, 'Düsseldorf');
+  assert.strictEqual(dusNorm.code, 'DUS');
+
+  const journey = ViajeEngine.buildJourney({
+    itineraryRanges: [
+      {
+        id: 'r-dus',
+        placeName: 'Düsseldorf',
+        country: 'Alemania',
+        countryCode: 'DE',
+        lat: 51.2277,
+        lng: 6.7735,
+        startAt: '2026-12-21T21:30:00',
+        endAt: '2026-12-26T00:40:00'
+      },
+      {
+        id: 'r-cgn',
+        placeName: 'Colonia',
+        country: 'Alemania',
+        countryCode: 'DE',
+        lat: 50.9375,
+        lng: 6.9603,
+        startAt: '2026-12-26T10:00:00',
+        endAt: '2026-12-27T18:00:00'
+      }
+    ],
+    photos: [
+      {
+        id: 'dus-airport-stale-fallback',
+        takenAt: '2026-12-21T22:00:00',
+        lat: 51.2895,
+        lng: 6.7668,
+        placeName: 'Colonia',
+        country: 'Alemania',
+        countryCode: 'DE',
+        locationSource: 'exif',
+        geocodeSource: 'local-fallback',
+        geocodeResolved: false
+      },
+      {
+        id: 'cgn-real',
+        takenAt: '2026-12-26T12:00:00',
+        lat: 50.9375,
+        lng: 6.9603,
+        placeName: 'Colonia',
+        country: 'Alemania',
+        countryCode: 'DE',
+        locationSource: 'exif',
+        geocodeSource: 'nominatim',
+        geocodeResolved: true
+      }
+    ]
+  });
+
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Düsseldorf', 'Colonia']
+  );
+  assert.strictEqual(journey.stops[0].photos[0].id, 'dus-airport-stale-fallback');
+  assert.strictEqual(journey.stops[1].photos[0].id, 'cgn-real');
 });
 
 test('journey-engine: arrivalTransport on itineraryRanges and stableLegKey in stopOverrides survive inserted stops', () => {

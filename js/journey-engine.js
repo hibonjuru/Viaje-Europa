@@ -973,6 +973,50 @@
             });
           }
         }
+      } else if (
+        p.locationSource !== 'manual' &&
+        p.locationSource !== 'itinerary_range' &&
+        (p.geocodeSource === 'local-fallback' || p.geocodeResolved === false)
+      ) {
+        const pLat = Number(p.lat);
+        const pLng = Number(p.lng);
+        const pTime = p.takenAt || p.rawTakenAt;
+        const rangeMatch =
+          itineraryRanges.length > 0 && pTime
+            ? matchItineraryRange(pTime, itineraryRanges)
+            : null;
+        const rangeDist =
+          rangeMatch && ViajeGeo
+            ? ViajeGeo.distanceKm({ lat: pLat, lng: pLng }, rangeMatch)
+            : Infinity;
+
+        if (rangeMatch && Number.isFinite(rangeDist) && rangeDist <= 45) {
+          effectivePhoto = Object.assign({}, p, {
+            placeName: rangeMatch.placeName,
+            city: rangeMatch.placeName,
+            subPlace: rangeMatch.subPlace || p.subPlace || '',
+            region: rangeMatch.region || p.region || '',
+            country: rangeMatch.country || p.country || '',
+            countryCode: rangeMatch.countryCode || p.countryCode || '',
+            code: rangeMatch.code || p.code || '',
+            flag: rangeMatch.flag || p.flag || ''
+          });
+        } else if (ViajeGeo && typeof ViajeGeo.findNearestCity === 'function') {
+          const nearest = ViajeGeo.findNearestCity(pLat, pLng, 60, { excludeAirports: true });
+          const nearCity = nearest && nearest.city ? nearest.city : null;
+          if (nearCity && normalizeStr(nearCity.name) !== normalizeStr(p.placeName || p.city || '')) {
+            effectivePhoto = Object.assign({}, p, {
+              placeName: nearCity.name,
+              city: nearCity.name,
+              subPlace: p.subPlace || '',
+              region: nearCity.region || p.region || '',
+              country: nearCity.country || p.country || '',
+              countryCode: nearCity.countryCode || p.countryCode || '',
+              code: nearCity.code || p.code || '',
+              flag: nearCity.flag || p.flag || ''
+            });
+          }
+        }
       }
       const normPlace = normalizeTimelinePlace(effectivePhoto);
       timelineItems.push({
@@ -1249,185 +1293,205 @@
       const s = stops[i];
       const exInfo = findExcursionParentForStop(s, itineraryRanges, rangeById);
       if (exInfo && exInfo.parentMeta && exInfo.parentRange) {
+        const parentNorm = normalizeStr(exInfo.parentMeta.placeName);
+        let baseStop = null;
+        for (let j = i - 1; j >= 0; j--) {
+          if (normalizeStr(stops[j].placeName) === parentNorm) {
+            baseStop = stops[j];
+            break;
+          }
+        }
         s.isExcursion = true;
         s.parentStopName = exInfo.parentMeta.placeName;
         s.parentRangeId = exInfo.parentRange.id != null ? exInfo.parentRange.id : null;
-        excursionInfoByStopObj.set(s, exInfo);
+        s.parentStopKey = baseStop ? baseStop.key : null;
+        excursionInfoByStopObj.set(s, { exInfo, baseStop });
       }
     }
 
-    const expandedStops = [];
-    const returnSourceMap = new Map();
-    for (let i = 0; i < stops.length; i++) {
-      const cur = stops[i];
-      expandedStops.push(cur);
+    function toEndpointSummary(stop) {
+      return {
+        key: stop.key,
+        index: stop.index,
+        indexLabel: stop.indexLabel,
+        placeName: stop.placeName,
+        title: stop.title,
+        code: stop.code,
+        lat: stop.lat,
+        lng: stop.lng
+      };
+    }
 
-      const exInfo = excursionInfoByStopObj.get(cur);
-      if (exInfo && i < stops.length - 1) {
-        const nextStop = stops[i + 1];
-        const parentNorm = normalizeStr(exInfo.parentMeta.placeName);
-        const nextNorm = normalizeStr(nextStop.placeName);
-        if (nextNorm !== parentNorm && (exInfo.viaParentRangeId || exInfo.parentContinuesAfter)) {
-          const rLat = Number(exInfo.parentCoords.lat.toFixed(6));
-          const rLng = Number(exInfo.parentCoords.lng.toFixed(6));
-          const rawRetStartAt =
-            (exInfo.childBounds && exInfo.childBounds.endAt) ||
-            (exInfo.childRange && exInfo.childRange.endAt) ||
-            cur.endAt ||
-            cur.startAt ||
-            '';
-          const rawRetEndAt =
-            (exInfo.parentBounds && exInfo.parentBounds.endAt) ||
-            exInfo.parentRange.endAt ||
-            rawRetStartAt;
-          const retStartMs = parseDateMs(rawRetStartAt);
-          let retEndMs = parseDateMs(rawRetEndAt);
-          let retEndAt = rawRetEndAt;
-          if (Number.isFinite(retStartMs) && (!Number.isFinite(retEndMs) || retEndMs < retStartMs)) {
-            retEndMs = retStartMs;
-            retEndAt = rawRetStartAt;
-          }
+    function createSegmentObj(fromStop, toStop, rawKm, transport, extra) {
+      const km = Math.round(rawKm);
+      const stableKey = buildStableLegKey(fromStop.placeName, toStop.placeName);
+      return Object.assign(
+        {
+          id: `seg-${fromStop.indexLabel}-${toStop.indexLabel}`,
+          stableKey,
+          from: toEndpointSummary(fromStop),
+          to: toEndpointSummary(toStop),
+          fromKey: fromStop.key,
+          toKey: toStop.key,
+          fromIndex: fromStop.index,
+          toIndex: toStop.index,
+          fromName: fromStop.title,
+          toName: toStop.title,
+          fromPlaceName: fromStop.placeName,
+          toPlaceName: toStop.placeName,
+          fromCode: fromStop.code,
+          toCode: toStop.code,
+          fromLatLng: { lat: fromStop.lat, lng: fromStop.lng },
+          toLatLng: { lat: toStop.lat, lng: toStop.lng },
+          km,
+          transport,
+          transportLabel: (TRANSPORT_MODES[transport] && TRANSPORT_MODES[transport].label) || 'Viaje'
+        },
+        extra || {}
+      );
+    }
 
-          const returnStop = {
-            placeName: exInfo.parentMeta.placeName,
-            subPlaces: [],
-            subDestinations: [],
-            region: exInfo.parentMeta.region,
-            country: exInfo.parentMeta.country,
-            countryCode: exInfo.parentMeta.countryCode,
-            code: exInfo.parentMeta.code,
-            flag: exInfo.parentMeta.flag,
-            lat: rLat,
-            lng: rLng,
-            dms: ViajeGeo ? ViajeGeo.formatDMS(rLat, rLng) : '',
-            startAt: rawRetStartAt,
-            endAt: retEndAt,
-            startMs: Number.isFinite(retStartMs) ? retStartMs : null,
-            endMs: Number.isFinite(retEndMs) ? retEndMs : null,
-            photos: [],
-            notes: [],
-            coverPhotoId: null,
-            isReturnToBase: true,
-            returnFrom: cur.placeName,
-            parentRangeId: exInfo.parentRange.id != null ? exInfo.parentRange.id : null
-          };
-          returnSourceMap.set(returnStop, { excursionStop: cur, exInfo });
-          expandedStops.push(returnStop);
+    function resolveExplicitOverrideTransport(fromStop, toStop, extraFromStop) {
+      const stableKey = buildStableLegKey(fromStop.placeName, toStop.placeName);
+      const toPlaceKey = normalizeLegKeyPart(toStop.placeName);
+      const stableOverride = stopOverrides[stableKey];
+      if (stableOverride && stableOverride.nextTransport && TRANSPORT_MODES[stableOverride.nextTransport]) {
+        return stableOverride.nextTransport;
+      }
+
+      const fromOverride = stopOverrides[fromStop.key] || stopOverrides[fromStop.indexLabel];
+      if (
+        fromOverride &&
+        fromOverride.nextTransport &&
+        TRANSPORT_MODES[fromOverride.nextTransport] &&
+        (!fromOverride.nextTransportTo || fromOverride.nextTransportTo === toPlaceKey)
+      ) {
+        return fromOverride.nextTransport;
+      }
+
+      if (extraFromStop) {
+        const extraOverride = stopOverrides[extraFromStop.key] || stopOverrides[extraFromStop.indexLabel];
+        if (
+          extraOverride &&
+          extraOverride.nextTransport &&
+          TRANSPORT_MODES[extraOverride.nextTransport] &&
+          extraOverride.nextTransportTo === toPlaceKey
+        ) {
+          return extraOverride.nextTransport;
         }
       }
+
+      return null;
     }
 
-    const finalOccurrenceBySlug = {};
-    stops = expandedStops.map((s, idx) => {
-      const index = idx + 1;
-      const indexLabel = String(index).padStart(2, '0');
-      const baseSlug = slugify(s.placeName);
-      finalOccurrenceBySlug[baseSlug] = (finalOccurrenceBySlug[baseSlug] || 0) + 1;
-      const key = `${baseSlug}-${finalOccurrenceBySlug[baseSlug]}`;
-      const override = stopOverrides[key] || stopOverrides[indexLabel] || {};
-      const title = override.customTitle ? String(override.customTitle).trim() : s.placeName;
-      const coverPhotoId = s.isReturnToBase
-        ? null
-        : (override.coverPhotoId && s.photos.some((p) => p.id === override.coverPhotoId)
-            ? override.coverPhotoId
-            : (s.photos.length > 0 ? s.photos[0].id : null));
-
-      const reindexed = Object.assign({}, s, {
-        index,
-        indexLabel,
-        key,
-        title,
-        customTitle: override.customTitle || null,
-        coverPhotoId,
-        nextTransportOverride: override.nextTransport || null
-      });
-      if (excursionInfoByStopObj.has(s)) {
-        excursionInfoByStopObj.set(reindexed, excursionInfoByStopObj.get(s));
-      }
-      if (returnSourceMap.has(s)) {
-        returnSourceMap.set(reindexed, returnSourceMap.get(s));
-      }
-      return reindexed;
-    });
+    function resolveReturnExcursionTransport(excursionStop, exInfo, rawRetKm) {
+      const childRangeTransport =
+        exInfo &&
+        exInfo.childRange &&
+        exInfo.childRange.arrivalTransport &&
+        TRANSPORT_MODES[String(exInfo.childRange.arrivalTransport).trim()]
+          ? String(exInfo.childRange.arrivalTransport).trim()
+          : null;
+      const prevSeg = segments.length > 0 ? segments[segments.length - 1] : null;
+      const prevExcursionLegTransport =
+        prevSeg && prevSeg.toKey === excursionStop.key && prevSeg.transport && TRANSPORT_MODES[prevSeg.transport]
+          ? prevSeg.transport
+          : null;
+      return (
+        childRangeTransport ||
+        prevExcursionLegTransport ||
+        findArrivalTransportForStop(excursionStop, itineraryRanges) ||
+        inferTransportMode(rawRetKm)
+      );
+    }
 
     const segments = [];
     let totalKm = 0;
     for (let i = 0; i < stops.length - 1; i++) {
       const from = stops[i];
       const to = stops[i + 1];
+      const exMeta = excursionInfoByStopObj.get(from);
+      const baseStop = exMeta && exMeta.baseStop ? exMeta.baseStop : null;
+      const exInfo = exMeta ? exMeta.exInfo : null;
+
+      if (
+        baseStop &&
+        exInfo &&
+        normalizeStr(to.placeName) !== normalizeStr(baseStop.placeName) &&
+        (exInfo.viaParentRangeId || exInfo.parentContinuesAfter)
+      ) {
+        // 1. Return arc: excursion -> base stop (e.g. Toledo -> Madrid)
+        const rawRetKm = ViajeGeo ? ViajeGeo.distanceKm(from, baseStop) : 0;
+        const retTransport =
+          resolveExplicitOverrideTransport(from, baseStop, null) ||
+          resolveReturnExcursionTransport(from, exInfo, rawRetKm);
+        const retSeg = createSegmentObj(from, baseStop, rawRetKm, retTransport, {
+          id: `seg-${from.indexLabel}-${baseStop.indexLabel}-ret`,
+          isReturnArc: true
+        });
+        totalKm += retSeg.km;
+        segments.push(retSeg);
+
+        // 2. Onward arc: base stop -> next stop (e.g. Madrid -> Londres)
+        const rawOnwardKm = ViajeGeo ? ViajeGeo.distanceKm(baseStop, to) : 0;
+        const onwardStableKey = buildStableLegKey(baseStop.placeName, to.placeName);
+        const onwardToPlaceKey = normalizeLegKeyPart(to.placeName);
+        const onwardStableOverride = stopOverrides[onwardStableKey];
+        const baseOverride = stopOverrides[baseStop.key] || stopOverrides[baseStop.indexLabel];
+        const fromFallbackOverride = stopOverrides[from.key] || stopOverrides[from.indexLabel];
+        let onwardTransport =
+          onwardStableOverride && onwardStableOverride.nextTransport && TRANSPORT_MODES[onwardStableOverride.nextTransport]
+            ? onwardStableOverride.nextTransport
+            : null;
+        if (
+          !onwardTransport &&
+          baseOverride &&
+          baseOverride.nextTransport &&
+          TRANSPORT_MODES[baseOverride.nextTransport] &&
+          baseOverride.nextTransportTo === onwardToPlaceKey
+        ) {
+          onwardTransport = baseOverride.nextTransport;
+        }
+        if (
+          !onwardTransport &&
+          fromFallbackOverride &&
+          fromFallbackOverride.nextTransport &&
+          TRANSPORT_MODES[fromFallbackOverride.nextTransport] &&
+          fromFallbackOverride.nextTransportTo === onwardToPlaceKey
+        ) {
+          onwardTransport = fromFallbackOverride.nextTransport;
+        }
+        if (!onwardTransport) {
+          onwardTransport = findArrivalTransportForStop(to, itineraryRanges) || inferTransportMode(rawOnwardKm);
+        }
+
+        const onwardSeg = createSegmentObj(baseStop, to, rawOnwardKm, onwardTransport, {
+          fromBaseStop: baseStop.placeName
+        });
+        totalKm += onwardSeg.km;
+        segments.push(onwardSeg);
+        continue;
+      }
+
       const rawKm = ViajeGeo ? ViajeGeo.distanceKm(from, to) : 0;
-      const km = Math.round(rawKm);
-      const stableKey = buildStableLegKey(from.placeName, to.placeName);
-      const toPlaceKey = normalizeLegKeyPart(to.placeName);
-
-      const stableOverride = stopOverrides[stableKey];
-      const fromOverride = stopOverrides[from.key] || stopOverrides[from.indexLabel];
-
-      const stableTransport =
-        stableOverride && stableOverride.nextTransport && TRANSPORT_MODES[stableOverride.nextTransport]
-          ? stableOverride.nextTransport
-          : null;
-
-      const fromTransport =
-        fromOverride &&
-        fromOverride.nextTransport &&
-        TRANSPORT_MODES[fromOverride.nextTransport] &&
-        (!fromOverride.nextTransportTo || fromOverride.nextTransportTo === toPlaceKey)
-          ? fromOverride.nextTransport
-          : null;
-
-      let transport = stableTransport || fromTransport;
+      let transport = resolveExplicitOverrideTransport(from, to, null);
       if (!transport) {
-        const isReturnLeg = Boolean(
-          to.isReturnToBase ||
-          (from.isExcursion && from.parentStopName && normalizeStr(to.placeName) === normalizeStr(from.parentStopName))
+        const isDirectReturnLeg = Boolean(
+          from.isExcursion &&
+          from.parentStopName &&
+          normalizeStr(to.placeName) === normalizeStr(from.parentStopName)
         );
-        if (isReturnLeg) {
-          const retInfo = returnSourceMap.get(to);
-          const exInfo = (retInfo && retInfo.exInfo) || excursionInfoByStopObj.get(from) || null;
-          const childRangeTransport =
-            exInfo &&
-            exInfo.childRange &&
-            exInfo.childRange.arrivalTransport &&
-            TRANSPORT_MODES[String(exInfo.childRange.arrivalTransport).trim()]
-              ? String(exInfo.childRange.arrivalTransport).trim()
-              : null;
-          const prevSeg = segments.length > 0 ? segments[segments.length - 1] : null;
-          const prevExcursionLegTransport =
-            prevSeg && prevSeg.toKey === from.key && prevSeg.transport && TRANSPORT_MODES[prevSeg.transport]
-              ? prevSeg.transport
-              : null;
-          transport =
-            childRangeTransport ||
-            prevExcursionLegTransport ||
-            findArrivalTransportForStop(from, itineraryRanges) ||
-            inferTransportMode(rawKm);
+        if (isDirectReturnLeg) {
+          transport = resolveReturnExcursionTransport(from, exInfo, rawKm);
         } else {
           const rangeArrivalTransport = findArrivalTransportForStop(to, itineraryRanges);
           transport = rangeArrivalTransport || inferTransportMode(rawKm);
         }
       }
 
-      totalKm += km;
-      segments.push({
-        id: `seg-${from.indexLabel}-${to.indexLabel}`,
-        stableKey,
-        fromKey: from.key,
-        toKey: to.key,
-        fromIndex: from.index,
-        toIndex: to.index,
-        fromName: from.title,
-        toName: to.title,
-        fromPlaceName: from.placeName,
-        toPlaceName: to.placeName,
-        fromCode: from.code,
-        toCode: to.code,
-        fromLatLng: { lat: from.lat, lng: from.lng },
-        toLatLng: { lat: to.lat, lng: to.lng },
-        km,
-        transport,
-        transportLabel: (TRANSPORT_MODES[transport] && TRANSPORT_MODES[transport].label) || 'Viaje'
-      });
+      const seg = createSegmentObj(from, to, rawKm, transport);
+      totalKm += seg.km;
+      segments.push(seg);
     }
 
     const countries = [];
