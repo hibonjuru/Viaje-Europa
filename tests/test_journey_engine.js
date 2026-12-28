@@ -1475,6 +1475,137 @@ test('location-detector: Level 3A visual similarity 48h window rejects 10-day ga
   assert.strictEqual(sixHoursRes.candidate.city, 'París');
 });
 
+test('geo-data: offline gazetteer includes Düsseldorf (Dusseldorf), Toledo, Segovia, Siena, Como, Stuttgart, Dortmund, Bonn', () => {
+  const dus = ViajeGeo.findCityByName('Dusseldorf');
+  assert.ok(dus);
+  assert.strictEqual(dus.name, 'Düsseldorf');
+  assert.strictEqual(dus.country, 'Alemania');
+  assert.strictEqual(dus.countryCode, 'DE');
+  assert.strictEqual(dus.code, 'DUS');
+  assert.strictEqual(dus.flag, '🇩🇪');
+
+  const expectedCities = [
+    ['Toledo', 'ES', '🇪🇸'],
+    ['Segovia', 'ES', '🇪🇸'],
+    ['Córdoba', 'ES', '🇪🇸'],
+    ['Siena', 'IT', '🇮🇹'],
+    ['Verona', 'IT', '🇮🇹'],
+    ['Como', 'IT', '🇮🇹'],
+    ['Stuttgart', 'DE', '🇩🇪'],
+    ['Dortmund', 'DE', '🇩🇪'],
+    ['Bonn', 'DE', '🇩🇪']
+  ];
+  for (const [q, cc, flag] of expectedCities) {
+    const hit = ViajeGeo.findCityByName(q);
+    assert.ok(hit, `Expected ${q} in offline gazetteer`);
+    assert.strictEqual(hit.countryCode, cc);
+    assert.strictEqual(hit.flag, flag);
+  }
+});
+
+test('geo-data: normalizePlaceResult never mixes foreign flag/code across countries', () => {
+  const romeGa = ViajeGeo.normalizePlaceResult({
+    placeName: 'Rome',
+    country: 'United States',
+    countryCode: 'US',
+    lat: 34.257,
+    lng: -85.1647
+  });
+  assert.strictEqual(romeGa.placeName, 'Rome');
+  assert.strictEqual(romeGa.country, 'United States');
+  assert.strictEqual(romeGa.countryCode, 'US');
+  assert.strictEqual(romeGa.flag, '🇺🇸');
+
+  const westminsterCo = ViajeGeo.normalizePlaceResult({
+    placeName: 'Westminster',
+    country: 'United States',
+    countryCode: 'US',
+    lat: 39.8367,
+    lng: -105.0372
+  });
+  assert.strictEqual(westminsterCo.placeName, 'Westminster');
+  assert.strictEqual(westminsterCo.countryCode, 'US');
+  assert.strictEqual(westminsterCo.flag, '🇺🇸');
+});
+
+test('geo-data: searchCitiesOnline ranks European Roma above Rome, GA and omits unrequested suburbs', async () => {
+  const mockNominatimFetch = async (url) => {
+    assert.ok(url.includes('nominatim.openstreetmap.org/search'));
+    if (url.includes('Roma')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            lat: '34.2570',
+            lon: '-85.1647',
+            importance: 0.72,
+            addresstype: 'city',
+            display_name: 'Rome, Floyd County, Georgia, Estados Unidos de América',
+            address: {
+              city: 'Rome',
+              state: 'Georgia',
+              country: 'Estados Unidos de América',
+              country_code: 'us'
+            }
+          },
+          {
+            lat: '41.9028',
+            lon: '12.4964',
+            importance: 0.68,
+            addresstype: 'city',
+            display_name: 'Roma, Roma Capitale, Lacio, Italia',
+            address: {
+              city: 'Roma',
+              suburb: 'Centro Storico',
+              state: 'Lacio',
+              country: 'Italia',
+              country_code: 'it'
+            }
+          }
+        ]
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        {
+          lat: '51.2277',
+          lon: '6.7735',
+          importance: 0.65,
+          addresstype: 'city',
+          display_name: 'Düsseldorf, Renania del Norte-Westfalia, Alemania',
+          address: {
+            city: 'Düsseldorf',
+            suburb: 'Gerresheim',
+            state: 'Renania del Norte-Westfalia',
+            country: 'Alemania',
+            country_code: 'de'
+          }
+        }
+      ]
+    };
+  };
+
+  const romaResults = await ViajeGeo.searchCitiesOnline('Roma', 6, mockNominatimFetch);
+  assert.strictEqual(romaResults.length, 2);
+  assert.strictEqual(romaResults[0].placeName, 'Roma');
+  assert.strictEqual(romaResults[0].countryCode, 'IT');
+  assert.strictEqual(romaResults[0].flag, '🇮🇹');
+  assert.strictEqual(romaResults[0].subPlace, '');
+  assert.strictEqual(romaResults[1].placeName, 'Rome');
+  assert.strictEqual(romaResults[1].countryCode, 'US');
+  assert.strictEqual(romaResults[1].flag, '🇺🇸');
+
+  const dusResults = await ViajeGeo.searchCitiesOnline('Düsseldorf', 6, mockNominatimFetch);
+  assert.strictEqual(dusResults.length, 1);
+  assert.strictEqual(dusResults[0].placeName, 'Düsseldorf');
+  assert.strictEqual(dusResults[0].subPlace, '');
+  assert.strictEqual(dusResults[0].countryCode, 'DE');
+  assert.strictEqual(dusResults[0].flag, '🇩🇪');
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

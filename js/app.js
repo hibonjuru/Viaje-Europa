@@ -1538,7 +1538,7 @@
   async function addItineraryRangeAction() {
     if (isReadOnly()) return;
     const cityQuery = $('range-city-search').value.trim();
-    const subPlaceInput = $('range-subplace').value.trim();
+    const subPlaceInput = ($('range-subplace')?.value || '').trim();
     const startVal = $('range-start-dt').value;
     const endVal = $('range-end-dt').value;
 
@@ -1576,7 +1576,7 @@
 
     const rawPlace = {
       placeName: chosen.placeName || chosen.name || cityQuery,
-      subPlace: subPlaceInput || chosen.subPlace || '',
+      subPlace: subPlaceInput,
       region: chosen.region || '',
       country: chosen.country || '',
       countryCode: chosen.countryCode || '',
@@ -1596,7 +1596,7 @@
     trip.itineraryRanges.push({
       id: makeId('range'),
       placeName: norm.placeName || rawPlace.placeName,
-      subPlace: norm.subPlace || rawPlace.subPlace || '',
+      subPlace: subPlaceInput ? (norm.subPlace || subPlaceInput) : '',
       region: norm.region || rawPlace.region || '',
       country: norm.country || rawPlace.country || '',
       countryCode: norm.countryCode || rawPlace.countryCode || '',
@@ -2983,9 +2983,14 @@
     });
     wireWorldwideCitySearch($('range-city-search'), $('range-city-results'), (c) => {
       state.rangeDraftCity = c;
-      $('range-city-search').value = c.placeName || c.name || '';
-      if (c.subPlace && !$('range-subplace').value.trim()) {
-        $('range-subplace').value = c.subPlace;
+      const selectedName = c.placeName || c.name || '';
+      $('range-city-search').value = selectedName;
+      const subEl = $('range-subplace');
+      const norm = global.ViajeGeo && typeof global.ViajeGeo.normalizeText === 'function'
+        ? global.ViajeGeo.normalizeText
+        : (v) => String(v || '').trim().toLowerCase();
+      if (subEl && !subEl.value.trim() && c.subPlace && norm(c.subPlace) !== norm(selectedName)) {
+        subEl.value = c.subPlace;
       }
       $('range-city-results').hidden = true;
     });

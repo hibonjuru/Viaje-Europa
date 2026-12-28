@@ -33,7 +33,8 @@
     pest: true,
     corral: true,
     niebla: true,
-    colonia: true
+    colonia: true,
+    como: true
   };
 
   var DEFAULT_QUICK_CITIES = [
