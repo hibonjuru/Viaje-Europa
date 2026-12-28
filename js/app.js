@@ -34,10 +34,20 @@
 
   const MONTHS_ES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
 
+  const SHORTCUT_GUIDE_TEXT = [
+    'Cómo subir 50+ fotos de iCloud sin cortes (.ZIP con Atajos)',
+    '',
+    '1. En la app Atajos, toca + y añade Seleccionar fotos (activa Seleccionar varias).',
+    '2. Añade Convertir imagen -> JPEG, calidad 88%, y en opciones activa Conservar metadatos (GPS y fecha).',
+    '3. Añade Crear archivo -> formato .zip, nombre Viaje-Europa.',
+    '4. Añade Guardar archivo (en Archivos) y súbelo en Viaje a Europa con Subir .ZIP o Archivos / RAW.'
+  ].join('\n');
+
   let uploadAbortRequested = false;
   let lastFailedUploadFiles = [];
   let uploadInProgress = false;
   let uploadProgressHideTimer = null;
+  let uploadWakeLock = null;
 
   const state = {
     trip: null,
@@ -67,6 +77,7 @@
     rangeDraftCity: null,
     editingRangeId: null,
     suggestedParentRange: null,
+    sessionUploadedCount: 0,
     toastTimer: null
   };
 
@@ -2560,6 +2571,109 @@
     return photo;
   }
 
+  async function acquireUploadWakeLock() {
+    if (uploadWakeLock && !uploadWakeLock.released) return true;
+    if (
+      typeof navigator === 'undefined' ||
+      !('wakeLock' in navigator) ||
+      !navigator.wakeLock ||
+      typeof navigator.wakeLock.request !== 'function'
+    ) {
+      return false;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      uploadWakeLock = sentinel;
+      if (sentinel && typeof sentinel.addEventListener === 'function') {
+        sentinel.addEventListener('release', () => {
+          if (uploadWakeLock === sentinel) uploadWakeLock = null;
+        });
+      }
+      return true;
+    } catch (_err) {
+      uploadWakeLock = null;
+      return false;
+    }
+  }
+
+  async function releaseUploadWakeLock() {
+    const sentinel = uploadWakeLock;
+    uploadWakeLock = null;
+    if (!sentinel || typeof sentinel.release !== 'function') return;
+    try {
+      await sentinel.release();
+    } catch (_err) {
+      /* noop */
+    }
+  }
+
+  function updateUploadSessionPill() {
+    const pill = $('upload-session-pill');
+    const pillText = $('upload-session-pill-text');
+    if (!pill) return;
+    const count = Number(state.sessionUploadedCount) || 0;
+    if (count <= 0) {
+      pill.hidden = true;
+      return;
+    }
+    const noun = count === 1 ? 'foto guardada' : 'fotos guardadas';
+    if (pillText) {
+      pillText.textContent = `Sesión: ${count} ${noun} · Puedes sumar otra tanda`;
+    }
+    pill.hidden = false;
+  }
+
+  function updateUploadPhaseHint(modeLabel) {
+    const hintEl = $('upload-phase-hint');
+    if (!hintEl) return;
+    if (!uploadInProgress) {
+      hintEl.hidden = true;
+      hintEl.textContent = '';
+      return;
+    }
+    const parts = [];
+    if (uploadWakeLock && !uploadWakeLock.released) {
+      parts.push('Pantalla activa');
+    }
+    if (modeLabel) {
+      parts.push(modeLabel);
+    }
+    if (parts.length === 0) {
+      hintEl.hidden = true;
+      hintEl.textContent = '';
+    } else {
+      hintEl.textContent = parts.join(' · ');
+      hintEl.hidden = false;
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_err) {
+        /* fallback below */
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (_err2) {
+      return false;
+    }
+  }
+
   async function handleFileUpload(fileList) {
     if (isReadOnly()) return;
     if (uploadInProgress) {
@@ -2584,6 +2698,11 @@
     const retryWrap = $('upload-retry-wrap');
     const retryText = $('upload-retry-text');
 
+    const READ_CONCURRENCY = 3;
+    const PREFETCH_MAX_BYTES = 12 * 1024 * 1024;
+    const prefetchMap = new Map();
+    let added = 0;
+
     try {
       const trip = await ensureTripRecord();
       if (!Array.isArray(trip.itineraryRanges)) trip.itineraryRanges = [];
@@ -2599,6 +2718,9 @@
         if (cancelSpan) cancelSpan.textContent = 'Detener y conservar';
       }
 
+      await acquireUploadWakeLock();
+      updateUploadPhaseHint('');
+
       const existingQuickKeys = new Set(
         state.photos
           .filter((p) => p && !p.deletedAt && p.quickPreFingerprint)
@@ -2610,41 +2732,219 @@
           .map((p) => p.fingerprint)
       );
 
-      let added = 0;
       let skippedDuplicates = 0;
+      let skippedNonPhoto = 0;
       let failedCount = 0;
       const failedFiles = [];
       const gpsPhotoIds = [];
       const unlocatedPhotoIds = [];
-      const thumbOnlyCache = isMobile() || files.length > 10;
       const readTimeoutMs = isMobile() ? 25000 : 40000;
 
+      // Separate .ZIP packages from regular photo / RAW files
+      const zipFiles = [];
+      const regularFiles = [];
+      const hasZipApi = Boolean(
+        global.ViajeZip &&
+        typeof global.ViajeZip.isZipFile === 'function' &&
+        typeof global.ViajeZip.openZipEntries === 'function'
+      );
+      for (const f of files) {
+        if (hasZipApi && global.ViajeZip.isZipFile(f)) {
+          zipFiles.push(f);
+        } else {
+          regularFiles.push(f);
+        }
+      }
+
+      const queueItems = [];
+      if (zipFiles.length > 0) {
+        updateUploadPhaseHint('Extrayendo .ZIP');
+        for (let zIdx = 0; zIdx < zipFiles.length; zIdx++) {
+          if (uploadAbortRequested) break;
+          const zf = zipFiles[zIdx];
+          if (progLabel) {
+            progLabel.textContent = zipFiles.length > 1
+              ? `Abriendo paquete .ZIP (${zIdx + 1}/${zipFiles.length})...`
+              : 'Abriendo paquete .ZIP...';
+          }
+          try {
+            const zipRes = await global.ViajeZip.openZipEntries(zf);
+            skippedNonPhoto += Number(zipRes && zipRes.skippedEntries) || 0;
+            const entries = (zipRes && Array.isArray(zipRes.entries)) ? zipRes.entries : [];
+            for (const entry of entries) {
+              if (!entry) continue;
+              queueItems.push({
+                name: entry.name || 'photo.jpg',
+                size: Number(entry.size) || 0,
+                lastModified: Number(entry.lastModified) || 0,
+                isZipEntry: true,
+                readFile: entry.readFile,
+                readBytes: entry.readBytes
+              });
+            }
+          } catch (zipErr) {
+            failedCount += 1;
+            failedFiles.push(zf);
+            console.warn('Error opening ZIP file:', zf && zf.name, zipErr);
+          }
+        }
+      }
+
+      for (const rf of regularFiles) {
+        queueItems.push({
+          file: rf,
+          name: rf.name || 'photo.jpg',
+          size: Number(rf.size) || 0,
+          lastModified: Number(rf.lastModified) || 0,
+          isZipEntry: false
+        });
+      }
+
+      const totalItems = queueItems.length;
+      const thumbOnlyCache = isMobile() || totalItems > 10;
+      const canPrefetchBytes = Boolean(
+        global.ViajeExif && typeof global.ViajeExif.readFileBytes === 'function'
+      );
+      const hasAnyPrefetchCandidate = canPrefetchBytes && queueItems.some(
+        (it) => it && !it.isZipEntry && it.file && it.size > 0 && it.size <= PREFETCH_MAX_BYTES
+      );
+
+      function getQuickKeyForTarget(target) {
+        if (!global.ViajeExif || typeof global.ViajeExif.buildQuickPreFingerprint !== 'function') return '';
+        return global.ViajeExif.buildQuickPreFingerprint(target);
+      }
+
+      function isQuickDuplicateItem(it) {
+        if (!it) return false;
+        if (it.isZipEntry && !(it.size > 0)) return false;
+        const target = it.isZipEntry
+          ? { name: it.name, size: it.size, lastModified: it.lastModified }
+          : it.file;
+        const qk = getQuickKeyForTarget(target);
+        return Boolean(qk && qk !== '::0::0' && existingQuickKeys.has(qk));
+      }
+
+      function isPrefetchEligible(idx) {
+        if (!canPrefetchBytes) return false;
+        const it = queueItems[idx];
+        if (!it || it.isZipEntry || !it.file) return false;
+        if (!(it.size > 0 && it.size <= PREFETCH_MAX_BYTES)) return false;
+        if (isQuickDuplicateItem(it)) return false;
+        return true;
+      }
+
+      function schedulePrefetch(startIdx) {
+        if (!canPrefetchBytes || uploadAbortRequested) return;
+        let nonDupAhead = 0;
+        for (let j = startIdx; j < totalItems && prefetchMap.size < READ_CONCURRENCY; j++) {
+          const candidate = queueItems[j];
+          if (!candidate) continue;
+          if (prefetchMap.has(j)) {
+            nonDupAhead += 1;
+            if (nonDupAhead >= READ_CONCURRENCY) break;
+            continue;
+          }
+          if (isQuickDuplicateItem(candidate)) {
+            continue;
+          }
+          nonDupAhead += 1;
+          if (isPrefetchEligible(j)) {
+            const p = global.ViajeExif.readFileBytes(candidate.file, { timeoutMs: readTimeoutMs })
+              .then((bytes) => ({ ok: true, bytes }))
+              .catch((err) => ({ ok: false, err }));
+            prefetchMap.set(j, p);
+          }
+          if (nonDupAhead >= READ_CONCURRENCY) break;
+        }
+      }
+
       // ---------------------------------------------------------------------
-      // PHASE A: Streaming 1-by-1 Pre-filter, Compress, Level 1/2 & Save to IDB
+      // PHASE A: Pre-filter, Controlled Parallel Prefetch (x3), Compress & IDB 1-by-1
       // ---------------------------------------------------------------------
-      for (let i = 0; i < files.length; i++) {
+      if (totalItems > 0 && !uploadAbortRequested) {
+        schedulePrefetch(0);
+      }
+
+      for (let i = 0; i < totalItems; i++) {
         if (uploadAbortRequested) break;
-        const file = files[i];
-        const pct = Math.round((i / files.length) * 60);
-        if (progLabel) progLabel.textContent = `Guardadas ${added}/${files.length} · Leyendo ${i + 1}/${files.length}...`;
+        const item = queueItems[i];
+        const pct = Math.round((i / totalItems) * 60);
+        const activePrefetchMode = !item.isZipEntry && (
+          prefetchMap.size > 0 ||
+          (hasAnyPrefetchCandidate && item.size > 0 && item.size <= PREFETCH_MAX_BYTES)
+        );
+        updateUploadPhaseHint(
+          item.isZipEntry ? 'Extrayendo .ZIP' : (activePrefetchMode ? 'Lectura x3' : '')
+        );
+        if (progLabel) {
+          if (item.isZipEntry) {
+            progLabel.textContent = `Guardadas ${added}/${totalItems} · Extrayendo .ZIP (${i + 1}/${totalItems})...`;
+          } else if (activePrefetchMode) {
+            progLabel.textContent = `Guardadas ${added}/${totalItems} · Leyendo iCloud (x3) (${i + 1}/${totalItems})...`;
+          } else {
+            progLabel.textContent = `Guardadas ${added}/${totalItems} · Leyendo ${i + 1}/${totalItems}...`;
+          }
+        }
         if (progPct) progPct.textContent = `${pct}%`;
         if (progFill) progFill.style.width = `${pct}%`;
 
-        const quickKey = (global.ViajeExif && typeof global.ViajeExif.buildQuickPreFingerprint === 'function')
-          ? global.ViajeExif.buildQuickPreFingerprint(file)
-          : '';
-        if (quickKey && quickKey !== '::0::0' && existingQuickKeys.has(quickKey)) {
+        if (isQuickDuplicateItem(item)) {
+          prefetchMap.delete(i);
           skippedDuplicates += 1;
+          schedulePrefetch(i + 1);
           continue;
         }
 
+        let entryFile = null;
+        let preReadBytes = null;
+        let quickKey = (!item.isZipEntry || item.size > 0)
+          ? getQuickKeyForTarget(
+            item.isZipEntry
+              ? { name: item.name, size: item.size, lastModified: item.lastModified }
+              : item.file
+          )
+          : '';
+
         try {
-          const processed = await global.ViajeExif.processPhotoFile(file, {
+          let fileToProcess = null;
+          if (item.isZipEntry) {
+            entryFile = await item.readFile();
+            if (!quickKey && entryFile && entryFile.size > 0) {
+              quickKey = getQuickKeyForTarget(entryFile);
+              if (quickKey && quickKey !== '::0::0' && existingQuickKeys.has(quickKey)) {
+                skippedDuplicates += 1;
+                entryFile = null;
+                schedulePrefetch(i + 1);
+                continue;
+              }
+            }
+            fileToProcess = entryFile;
+          } else {
+            if (prefetchMap.has(i)) {
+              const prefRes = await prefetchMap.get(i);
+              prefetchMap.delete(i);
+              schedulePrefetch(i + 1);
+              if (!prefRes || !prefRes.ok) {
+                throw (prefRes && prefRes.err) || new Error('Error leyendo archivo');
+              }
+              preReadBytes = prefRes.bytes;
+            } else {
+              schedulePrefetch(i + 1);
+            }
+            fileToProcess = item.file;
+          }
+
+          const processed = await global.ViajeExif.processPhotoFile(fileToProcess, {
+            preReadBytes,
             cameraClockOffsets: state.cameraClockOffsets,
             tripId: trip.id,
             skipAiThumb: true,
             readTimeoutMs
           });
+          preReadBytes = null;
+          entryFile = null;
+          fileToProcess = null;
+
           const photo = processed.photo;
           if (quickKey) {
             photo.quickPreFingerprint = quickKey;
@@ -2684,14 +2984,19 @@
             unlocatedPhotoIds.push(photo.id);
           }
         } catch (err) {
+          preReadBytes = null;
+          entryFile = null;
+          prefetchMap.delete(i);
           failedCount += 1;
-          failedFiles.push(file);
-          console.warn('Error processing file:', file && file.name, err);
+          if (!item.isZipEntry && item.file) {
+            failedFiles.push(item.file);
+          }
+          console.warn('Error processing file:', item && item.name, err);
         }
 
-        const donePct = Math.round(((i + 1) / files.length) * 60);
+        const donePct = Math.round(((i + 1) / totalItems) * 60);
         if (progLabel) {
-          progLabel.textContent = `Guardadas ${added}/${files.length}${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}...`;
+          progLabel.textContent = `Guardadas ${added}/${totalItems}${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}...`;
         }
         if (progPct) progPct.textContent = `${donePct}%`;
         if (progFill) progFill.style.width = `${donePct}%`;
@@ -2707,6 +3012,7 @@
       // PHASE B: Deferred Reverse Geocoding for GPS Photos
       // ---------------------------------------------------------------------
       if (!uploadAbortRequested && gpsPhotoIds.length > 0) {
+        updateUploadPhaseHint('');
         const gpsIdSet = new Set(gpsPhotoIds);
         const gpsPhotos = state.photos.filter((p) => p && !p.deletedAt && gpsIdSet.has(p.id));
         if (gpsPhotos.length > 0) {
@@ -2737,6 +3043,7 @@
       );
 
       if (!uploadAbortRequested && unlocatedPhotoIds.length > 0 && shouldRunLevel3) {
+        updateUploadPhaseHint('');
         for (let i = 0; i < unlocatedPhotoIds.length; i++) {
           if (uploadAbortRequested) break;
           const pid = unlocatedPhotoIds[i];
@@ -2796,6 +3103,8 @@
           progLabel.textContent = `Detenido · ${added} guardadas${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}`;
         } else if (added > 0 || skippedDuplicates > 0) {
           progLabel.textContent = `Completado · ${added} guardadas${skippedDuplicates ? ` · ${skippedDuplicates} omitidas` : ''}`;
+        } else if (skippedNonPhoto > 0) {
+          progLabel.textContent = `Sin fotos válidas · ${skippedNonPhoto} archivo(s) no-foto omitido(s)`;
         } else {
           progLabel.textContent = 'No se procesaron archivos válidos';
         }
@@ -2820,6 +3129,7 @@
         if (retryWrap) retryWrap.hidden = true;
       }
 
+      const nonPhotoNote = skippedNonPhoto > 0 ? ` · ${skippedNonPhoto} no-foto omitido(s)` : '';
       if (uploadAbortRequested) {
         showToast(`Subida detenida · ${added} foto(s) conservada(s)`);
       } else if (added > 0) {
@@ -2827,14 +3137,23 @@
         if (pendingNow > 0 && failedFiles.length === 0) {
           activateUploadTab('review');
         }
-        showToast(`${added} foto(s) importada(s)${pendingNow ? ` · ${pendingNow} en Bandeja de Revisión` : ''}${failedCount ? ` · ${failedCount} pendiente(s)` : ''}`);
+        showToast(`${added} foto(s) importada(s)${pendingNow ? ` · ${pendingNow} en Bandeja de Revisión` : ''}${failedCount ? ` · ${failedCount} pendiente(s)` : ''}${nonPhotoNote}`);
       } else if (skippedDuplicates > 0 && failedFiles.length === 0) {
-        showToast(`${skippedDuplicates} foto(s) ya existían en la bitácora`);
+        showToast(`${skippedDuplicates} foto(s) ya existían en la bitácora${nonPhotoNote}`);
       } else if (failedFiles.length > 0) {
         showToast(`${failedFiles.length} archivo(s) fallaron o tardaron en descargar de iCloud`);
+      } else if (skippedNonPhoto > 0) {
+        showToast(`El paquete .ZIP no contenía fotos válidas (${skippedNonPhoto} omitido(s))`);
       }
     } finally {
+      prefetchMap.clear();
+      if (added > 0) {
+        state.sessionUploadedCount += added;
+        updateUploadSessionPill();
+      }
       uploadInProgress = false;
+      updateUploadPhaseHint('');
+      await releaseUploadWakeLock();
       if (cancelBtn) cancelBtn.hidden = true;
     }
   }
@@ -3932,6 +4251,8 @@
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
     state.journalSubFilter = { stopKey: null, value: 'ALL' };
+    state.sessionUploadedCount = 0;
+    updateUploadSessionPill();
     resetRangeForm({ skipPrefill: true });
     refreshAllUI(false);
     if (state.globe) state.globe.focusRegion('atlantic');
@@ -4286,6 +4607,11 @@
       if (e.dataTransfer && e.dataTransfer.files) {
         handleFileUpload(e.dataTransfer.files);
       }
+    });
+
+    $('btn-copy-shortcut-guide')?.addEventListener('click', async () => {
+      const ok = await copyTextToClipboard(SHORTCUT_GUIDE_TEXT);
+      showToast(ok ? 'Guía del Atajo copiada al portapapeles' : 'No se pudo copiar automáticamente');
     });
 
     $('btn-open-clock-from-upload').addEventListener('click', () => openClockCalibrator());
@@ -4658,6 +4984,20 @@
     });
 
     global.addEventListener('resize', syncLayout);
+    document.addEventListener('visibilitychange', () => {
+      if (uploadInProgress && document.visibilityState === 'visible') {
+        acquireUploadWakeLock().then(() => {
+          const hintEl = $('upload-phase-hint');
+          if (hintEl && uploadInProgress && uploadWakeLock && !uploadWakeLock.released) {
+            const cur = hintEl.textContent || '';
+            if (!cur.includes('Pantalla activa')) {
+              hintEl.textContent = cur ? `Pantalla activa · ${cur}` : 'Pantalla activa';
+              hintEl.hidden = false;
+            }
+          }
+        });
+      }
+    });
   }
 
   async function init() {
