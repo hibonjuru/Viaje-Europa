@@ -3394,10 +3394,13 @@
     const deltaMs = global.ViajeEngine.computeClockDeltaMs(camDt, realDt);
     $('cal-delta-human').textContent = global.ViajeEngine.formatDeltaHuman(deltaMs);
 
-    const samplePhoto = state.photos.find((p) => !p.deletedAt && (camVal === '__ALL__' || (p.camera || 'Cámara desconocida') === camVal));
+    const matchesCam = (p) => p && !p.deletedAt && (camVal === '__ALL__' || (p.camera || 'Cámara desconocida') === camVal);
+    const samplePhoto =
+      state.photos.find((p) => matchesCam(p) && global.ViajeEngine.isSuspiciousFutureDate(p.rawTakenAt || p.takenAt)) ||
+      state.photos.find(matchesCam);
     if (samplePhoto) {
       const before = samplePhoto.rawTakenAt || samplePhoto.takenAt;
-      const preview = global.ViajeEngine.applyClockOffsetToPhotos([samplePhoto], camVal, deltaMs);
+      const preview = global.ViajeEngine.applyClockOffsetToPhotos([samplePhoto], camVal, deltaMs, { onlyOutOfRange: false });
       const after = preview.photos[0] ? preview.photos[0].takenAt : before;
       $('cal-example-line').textContent = `${formatShortDateTime(before)} → ${formatShortDateTime(after)}`;
     } else {
@@ -3429,10 +3432,53 @@
             <div class="saved-offset-cam">${escapeHtml(camLabel)}</div>
             <div class="saved-offset-delta">${escapeHtml(deltaLabel)}</div>
           </div>
-          <button class="btn btn-sm btn-danger-soft" type="button" data-clear-camera-offset="${escapeHtml(camera)}">Quitar desfase y restaurar fotos actuales</button>
+          <div class="saved-offset-actions">
+            <button class="btn btn-sm btn-warning-soft" type="button" data-repair-camera-offset="${escapeHtml(camera)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              <span>Reparar fotos con fecha real</span>
+            </button>
+            <button class="btn btn-sm saved-offset-clear-btn" type="button" data-clear-camera-offset="${escapeHtml(camera)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              <span>Quitar desfase</span>
+            </button>
+          </div>
         </div>
       `;
     }).join('');
+
+    listEl.querySelectorAll('[data-repair-camera-offset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const camera = btn.dataset.repairCameraOffset;
+        if (!camera) return;
+
+        let restoredCount = 0;
+        for (const p of state.photos) {
+          if (!p || p.deletedAt) continue;
+          const matchesCam = camera === '__ALL__' || (p.camera || 'Cámara desconocida') === camera;
+          if (!matchesCam || (Number(p.timeShiftMs) || 0) === 0) continue;
+
+          const shouldKeep = global.ViajeExif &&
+            typeof global.ViajeExif.shouldApplyCameraClockOffset === 'function' &&
+            global.ViajeExif.shouldApplyCameraClockOffset(p.rawTakenAt, p.timeShiftMs, p.dateSource || 'exif');
+
+          if (!shouldKeep) {
+            p.takenAt = p.rawTakenAt || p.takenAt;
+            p.timeShiftMs = 0;
+            p.suspiciousFutureClock = global.ViajeEngine.isSuspiciousFutureDate(p.takenAt);
+            p.updatedAt = new Date().toISOString();
+            await global.ViajeStorage.updatePhoto(p);
+            restoredCount += 1;
+          }
+        }
+
+        refreshAllUI(true);
+        renderSavedClockOffsets();
+        if (typeof $('cal-camera-select')?.onchange === 'function') {
+          $('cal-camera-select').onchange();
+        }
+        showToast(`Se restauraron ${restoredCount} foto(s) con fecha real · el desfase sigue activo para fotos futuras.`);
+      });
+    });
 
     listEl.querySelectorAll('[data-clear-camera-offset]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -3446,7 +3492,7 @@
         for (const p of state.photos) {
           if (!p || p.deletedAt) continue;
           const matchesCam = camera === '__ALL__' || (p.camera || 'Cámara desconocida') === camera;
-          if (!matchesCam || Number(p.timeShiftMs) === 0) continue;
+          if (!matchesCam || (Number(p.timeShiftMs) || 0) === 0) continue;
 
           const shouldKeep = global.ViajeExif &&
             typeof global.ViajeExif.shouldApplyCameraClockOffset === 'function' &&
@@ -3491,11 +3537,14 @@
 
     const syncSampleForCamera = () => {
       const cam = select.value;
-      const sample = state.photos.find((p) => !p.deletedAt && (cam === '__ALL__' || (p.camera || 'Cámara desconocida') === cam));
+      const matchesCam = (p) => p && !p.deletedAt && (cam === '__ALL__' || (p.camera || 'Cámara desconocida') === cam);
+      const sample =
+        state.photos.find((p) => matchesCam(p) && global.ViajeEngine.isSuspiciousFutureDate(p.rawTakenAt || p.takenAt)) ||
+        state.photos.find(matchesCam);
       $('cal-camera-dt').value = toDatetimeLocalValue(sample ? (sample.rawTakenAt || sample.takenAt) : '');
       const savedDelta = state.cameraClockOffsets[cam];
       if (typeof savedDelta === 'number' && savedDelta !== 0 && sample) {
-        const applied = global.ViajeEngine.applyClockOffsetToPhotos([sample], cam, savedDelta);
+        const applied = global.ViajeEngine.applyClockOffsetToPhotos([sample], cam, savedDelta, { onlyOutOfRange: false });
         $('cal-real-dt').value = toDatetimeLocalValue(applied.photos[0].takenAt);
       } else {
         $('cal-real-dt').value = toDatetimeLocalValue(new Date().toISOString());
@@ -3518,12 +3567,14 @@
     state.cameraClockOffsets[cam] = deltaMs;
     await global.ViajeStorage.saveCameraClockOffsets(state.cameraClockOffsets);
 
-    const res = global.ViajeEngine.applyClockOffsetToPhotos(state.photos, cam, deltaMs);
+    const prevPhotos = state.photos;
+    const res = global.ViajeEngine.applyClockOffsetToPhotos(prevPhotos, cam, deltaMs, { onlyOutOfRange: true });
     state.photos = res.photos;
 
-    for (const p of state.photos) {
+    for (let i = 0; i < state.photos.length; i++) {
+      const p = state.photos[i];
       if (!p || p.deletedAt) continue;
-      if (cam === '__ALL__' || (p.camera || 'Cámara desconocida') === cam) {
+      if (p !== prevPhotos[i]) {
         p.suspiciousFutureClock = global.ViajeEngine.isSuspiciousFutureDate(p.takenAt);
         p.updatedAt = new Date().toISOString();
         await global.ViajeStorage.updatePhoto(p);
@@ -3533,7 +3584,8 @@
     refreshAllUI(false);
     const matched = await runBatchTemporalMatch(true);
     closeModal('clock-modal');
-    showToast(`Reloj calibrado (${global.ViajeEngine.formatDeltaHuman(deltaMs)}). ${res.updatedCount} foto(s) ajustada(s)${matched ? `, ${matched} ubicada(s) por Nivel 2` : ''}.`);
+    const deltaLabel = global.ViajeEngine.formatDeltaHuman(deltaMs);
+    showToast(`Reloj calibrado (${deltaLabel}). ${res.updatedCount} foto(s) ajustada(s)${res.skippedCount ? ` · ${res.skippedCount} con fecha real intacta(s)` : ''}${matched ? `, ${matched} ubicada(s) por Nivel 2` : ''}.`);
   }
 
   async function revertClockCalibration() {

@@ -117,11 +117,33 @@
     return `${sign}${mins} min`;
   }
 
+  const FUTURE_CLOCK_THRESHOLD_MS = 8 * 3600 * 1000;
+
   function isSuspiciousFutureDate(isoDate, nowMs) {
     const refNow = nowMs === undefined ? Date.now() : Number(nowMs);
     const targetMs = parseDateMs(isoDate);
     if (!Number.isFinite(targetMs) || !Number.isFinite(refNow)) return false;
-    return targetMs > refNow + 36 * 3600 * 1000;
+    return targetMs > refNow + FUTURE_CLOCK_THRESHOLD_MS;
+  }
+
+  function shouldShiftPhotoByClockOffset(photo, deltaMs, opts) {
+    const shift = Number(deltaMs) || 0;
+    if (!shift || !Number.isFinite(shift) || Math.abs(shift) < 60000) return false;
+    const raw = (photo && (photo.rawTakenAt || photo.takenAt)) || '';
+    const dateSource = (photo && photo.dateSource) || 'exif';
+    if (dateSource !== 'exif') return false;
+    const rawMs = parseDateMs(raw);
+    if (!Number.isFinite(rawMs)) return false;
+    const refNow = opts && Number.isFinite(opts.nowMs) ? Number(opts.nowMs) : Date.now();
+    // Desfase negativo grande (< -24h): SOLO fotos cuya fecha EXIF original está en el futuro (> presente + 8h)
+    if (shift < -86400000) {
+      return isSuspiciousFutureDate(raw, refNow);
+    }
+    // Desfase positivo grande (> +30 días): SOLO fotos atrasadas > 30 días
+    if (shift > 86400000 * 30) {
+      return rawMs < refNow - 86400000 * 30;
+    }
+    return true;
   }
 
   function getPhotoCameraName(photo) {
@@ -146,16 +168,23 @@
     return shifted.toISOString();
   }
 
-  function applyClockOffsetToPhotos(photos, cameraName, deltaMs) {
+  function applyClockOffsetToPhotos(photos, cameraName, deltaMs, opts) {
     const list = Array.isArray(photos) ? photos : [];
     const shift = Number(deltaMs) || 0;
+    const onlyOutOfRange = !(opts && opts.onlyOutOfRange === false);
     let updatedCount = 0;
+    let skippedCount = 0;
 
     const updated = list.map((p) => {
       if (!p) return p;
       const matches =
         cameraName === '__ALL__' || getPhotoCameraName(p) === cameraName;
       if (!matches) return p;
+
+      if (onlyOutOfRange && !shouldShiftPhotoByClockOffset(p, shift, opts)) {
+        skippedCount += 1;
+        return p;
+      }
 
       const rawTakenAt = p.rawTakenAt || p.takenAt || '';
       const newTakenAt = shiftIsoPreservingLocalFormat(rawTakenAt, shift);
@@ -170,7 +199,8 @@
     return {
       photos: updated,
       count: updatedCount,
-      updatedCount
+      updatedCount,
+      skippedCount
     };
   }
 
@@ -2497,6 +2527,7 @@
 
   const api = {
     TRANSPORT_MODES,
+    FUTURE_CLOCK_THRESHOLD_MS,
     inferTransportMode,
     normalizeLegKeyPart,
     buildStableLegKey,
@@ -2505,6 +2536,7 @@
     computeClockDeltaMs,
     formatDeltaHuman,
     isSuspiciousFutureDate,
+    shouldShiftPhotoByClockOffset,
     applyClockOffsetToPhotos,
     revertClockOffsetForCamera,
     hasValidCoords,
