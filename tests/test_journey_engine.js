@@ -2348,6 +2348,135 @@ test('journey-engine: excursion Colonia inside Düsseldorf range always places D
   assert.ok(!journeyFar.stops[1].isExcursion);
 });
 
+test('geo-data & journey-engine: London boroughs merge into ONE Londres stop with ZERO local walking legs while Colonia (~34km) and Toledo (~67km) stay excursions', () => {
+  // 1. Verify METRO_ALIASES maps London boroughs cleanly to Londres with subPlace preserved
+  const londonSamples = ['Southwark', 'Tower Hamlets', 'Canary Wharf', 'Lambeth', 'Soho', 'Greater London'];
+  for (const area of londonSamples) {
+    const norm = ViajeGeo.normalizePlaceResult({ placeName: area, countryCode: 'GB' });
+    assert.strictEqual(norm.placeName, 'Londres', `${area} should normalize to Londres`);
+    assert.strictEqual(norm.subPlace, area, `${area} should preserve subPlace`);
+    assert.strictEqual(norm.code, 'LON');
+    assert.strictEqual(norm.country, 'Reino Unido');
+    assert.strictEqual(norm.countryCode, 'GB');
+    assert.strictEqual(norm.flag, '🇬🇧');
+  }
+
+  // 2. Full journey with Madrid (+ Toledo day-trip), Londres (multiple boroughs + unlisted metro sub-area), and Düsseldorf (+ Colonia day-trip)
+  const ranges = [
+    {
+      id: 'r-madrid',
+      placeName: 'Madrid',
+      country: 'España',
+      countryCode: 'ES',
+      lat: 40.4168,
+      lng: -3.7038,
+      startAt: '2026-12-12T08:00:00',
+      endAt: '2026-12-15T16:00:00'
+    },
+    {
+      id: 'r-londres',
+      placeName: 'Londres',
+      country: 'Reino Unido',
+      countryCode: 'GB',
+      lat: 51.5072,
+      lng: -0.1276,
+      startAt: '2026-12-15T18:00:00',
+      endAt: '2026-12-21T15:00:00',
+      arrivalTransport: 'flight'
+    },
+    {
+      id: 'r-dusseldorf',
+      placeName: 'Düsseldorf',
+      country: 'Alemania',
+      countryCode: 'DE',
+      lat: 51.2277,
+      lng: 6.7735,
+      startAt: '2026-12-21T18:00:00',
+      endAt: '2026-12-26T12:00:00',
+      arrivalTransport: 'flight'
+    }
+  ];
+
+  // Use a tight clusterRadiusKm (5 km) to ensure Canary Wharf (~7.2 km) & Heathrow (~23 km) still merge into ONE Londres stop
+  const journey = ViajeEngine.buildJourney({
+    clusterRadiusKm: 5,
+    itineraryRanges: ranges,
+    photos: [
+      { id: 'mad-1', takenAt: '2026-12-13T10:00:00', lat: 40.4168, lng: -3.7038, placeName: 'Madrid', countryCode: 'ES', locationSource: 'exif' },
+      { id: 'tol-1', takenAt: '2026-12-14T12:00:00', lat: 39.8628, lng: -4.0273, placeName: 'Toledo', countryCode: 'ES', locationSource: 'exif' },
+      { id: 'lon-westminster', takenAt: '2026-12-16T10:00:00', lat: 51.4995, lng: -0.1248, placeName: 'Westminster', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'lon-southwark', takenAt: '2026-12-16T15:00:00', lat: 51.5055, lng: -0.0910, placeName: 'Southwark', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'lon-tower', takenAt: '2026-12-17T11:00:00', lat: 51.5150, lng: -0.0560, placeName: 'Tower Hamlets', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'lon-canary', takenAt: '2026-12-18T14:00:00', lat: 51.5054, lng: -0.0235, placeName: 'Canary Wharf', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'lon-unlisted', takenAt: '2026-12-19T16:00:00', lat: 51.5416, lng: -0.1462, placeName: 'Chalk Farm', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'dus-1', takenAt: '2026-12-22T11:00:00', lat: 51.2277, lng: 6.7735, placeName: 'Düsseldorf', countryCode: 'DE', locationSource: 'exif' },
+      { id: 'cgn-1', takenAt: '2026-12-23T14:00:00', lat: 50.9375, lng: 6.9603, placeName: 'Colonia', countryCode: 'DE', locationSource: 'exif' }
+    ]
+  });
+
+  assert.deepStrictEqual(
+    journey.stops.map((s) => s.placeName),
+    ['Madrid', 'Toledo', 'Londres', 'Düsseldorf', 'Colonia']
+  );
+
+  // Only ONE Londres stop, containing all 5 London borough photos & preserving subPlaces
+  const londonStops = journey.stops.filter((s) => s.placeName === 'Londres');
+  assert.strictEqual(londonStops.length, 1);
+  assert.strictEqual(londonStops[0].photos.length, 5);
+  for (const expectedSub of ['Westminster', 'Southwark', 'Tower Hamlets', 'Canary Wharf', 'Chalk Farm']) {
+    assert.ok(londonStops[0].subPlaces.includes(expectedSub), `Expected subPlace ${expectedSub} in Londres`);
+  }
+
+  // ZERO 'local' walking legs anywhere in the journey
+  const localLegs = journey.segments.filter((seg) => seg.transport === 'local');
+  assert.strictEqual(localLegs.length, 0, `Expected 0 local walking legs, got ${JSON.stringify(localLegs)}`);
+
+  // Toledo (~67 km) and Colonia (~34 km) remain visible day-trip excursions
+  const toledoStop = journey.stops.find((s) => s.placeName === 'Toledo');
+  assert.ok(toledoStop);
+  assert.strictEqual(toledoStop.isExcursion, true);
+  assert.strictEqual(toledoStop.parentStopName, 'Madrid');
+
+  const coloniaStop = journey.stops.find((s) => s.placeName === 'Colonia');
+  assert.ok(coloniaStop);
+  assert.strictEqual(coloniaStop.isExcursion, true);
+  assert.strictEqual(coloniaStop.parentStopName, 'Düsseldorf');
+
+  // 3. Minimum excursion distance (< 25 km without parentRangeId): inner-city neighborhood range (~10 km) is NOT inferred as excursion
+  const sub25kmJourney = ViajeEngine.buildJourney({
+    clusterRadiusKm: 5,
+    itineraryRanges: [
+      {
+        id: 'r-lon',
+        placeName: 'Londres',
+        country: 'Reino Unido',
+        countryCode: 'GB',
+        lat: 51.5072,
+        lng: -0.1276,
+        startAt: '2026-12-15T00:00:00',
+        endAt: '2026-12-20T23:59:59'
+      },
+      {
+        id: 'r-barrio',
+        placeName: 'Barrio Cercano',
+        country: 'Reino Unido',
+        countryCode: 'GB',
+        lat: 51.5500,
+        lng: -0.0200, // ~8.8 km from Londres
+        startAt: '2026-12-17T10:00:00',
+        endAt: '2026-12-17T16:00:00'
+      }
+    ],
+    photos: [
+      { id: 'p-lon', takenAt: '2026-12-16T12:00:00', lat: 51.5072, lng: -0.1276, placeName: 'Londres', countryCode: 'GB', locationSource: 'exif' },
+      { id: 'p-barrio', takenAt: '2026-12-17T12:00:00', lat: 51.5500, lng: -0.0200, placeName: 'Barrio Cercano', countryCode: 'GB', locationSource: 'exif' }
+    ]
+  });
+  const barrioStop = sub25kmJourney.stops.find((s) => s.placeName === 'Barrio Cercano');
+  assert.ok(barrioStop);
+  assert.ok(!barrioStop.isExcursion, 'Stop < 25 km away without parentRangeId must not become an excursion');
+});
+
 // ============================================================================
 // Runner
 // ============================================================================
