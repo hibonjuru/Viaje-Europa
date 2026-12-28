@@ -11,6 +11,10 @@
     );
   }
 
+  const DEFAULT_NEAREST_MAX_KM = 60;
+  const NOMINATIM_THROTTLE_MS = 1100;
+  let lastNominatimRequestAt = 0;
+
   const RAW_CITIES = [
     // Chile (25)
     { name: 'Talca', aliases: ['Talca Chile', 'Maule'], region: 'Maule', country: 'Chile', countryCode: 'CL', code: 'TLC', lat: -35.4264, lng: -71.6554 },
@@ -23,7 +27,7 @@
     { name: 'Pichilemu', aliases: ['Punta de Lobos'], region: "O'Higgins", country: 'Chile', countryCode: 'CL', code: 'PCL', lat: -34.3854, lng: -72.0049 },
     { name: 'Rancagua', aliases: ['Rancagua Chile'], region: "O'Higgins", country: 'Chile', countryCode: 'CL', code: 'QRC', lat: -34.1708, lng: -70.7444 },
     { name: 'Santiago', aliases: ['Santiago de Chile', 'Stgo'], region: 'Metropolitana', country: 'Chile', countryCode: 'CL', code: 'SCL', lat: -33.4489, lng: -70.6693 },
-    { name: 'Aeropuerto SCL', aliases: ['Aeropuerto Arturo Merino Benítez', 'Pudahuel', 'AMB', 'SCL Airport'], region: 'Metropolitana', country: 'Chile', countryCode: 'CL', code: 'SCL', lat: -33.3930, lng: -70.7858 },
+    { name: 'Aeropuerto SCL', aliases: ['Aeropuerto Arturo Merino Benítez', 'Pudahuel', 'AMB', 'SCL Airport'], region: 'Metropolitana', country: 'Chile', countryCode: 'CL', code: 'SCL', lat: -33.3930, lng: -70.7858, isAirport: true, metroCity: 'Santiago' },
     { name: 'Viña del Mar', aliases: ['Vina del Mar', 'Reñaca'], region: 'Valparaíso', country: 'Chile', countryCode: 'CL', code: 'VNA', lat: -33.0245, lng: -71.5518 },
     { name: 'Valparaíso', aliases: ['Valparaiso', 'Valpo'], region: 'Valparaíso', country: 'Chile', countryCode: 'CL', code: 'VAP', lat: -33.0472, lng: -71.6127 },
     { name: 'Concepción', aliases: ['Concepcion', 'Conce'], region: 'Biobío', country: 'Chile', countryCode: 'CL', code: 'CCP', lat: -36.8201, lng: -73.0444 },
@@ -44,10 +48,10 @@
 
     // España & Portugal (18)
     { name: 'Madrid', aliases: ['Madrid Centro', 'Puerta del Sol', 'Retiro'], region: 'Comunidad de Madrid', country: 'España', countryCode: 'ES', code: 'MAD', lat: 40.4168, lng: -3.7038 },
-    { name: 'Aeropuerto Barajas', aliases: ['Barajas', 'Adolfo Suárez Madrid-Barajas', 'MAD Airport'], region: 'Comunidad de Madrid', country: 'España', countryCode: 'ES', code: 'MAD', lat: 40.4983, lng: -3.5676 },
+    { name: 'Aeropuerto Barajas', aliases: ['Barajas', 'Adolfo Suárez Madrid-Barajas', 'MAD Airport'], region: 'Comunidad de Madrid', country: 'España', countryCode: 'ES', code: 'MAD', lat: 40.4983, lng: -3.5676, isAirport: true, metroCity: 'Madrid' },
     { name: 'Toledo', aliases: ['Toledo España'], region: 'Castilla-La Mancha', country: 'España', countryCode: 'ES', code: 'TOL', lat: 39.8628, lng: -4.0273 },
     { name: 'Barcelona', aliases: ['BCN', 'Sagrada Familia', 'El Born', 'Cataluña'], region: 'Cataluña', country: 'España', countryCode: 'ES', code: 'BCN', lat: 41.3874, lng: 2.1686 },
-    { name: 'Aeropuerto El Prat', aliases: ['El Prat', 'Barcelona-El Prat', 'BCN Airport'], region: 'Cataluña', country: 'España', countryCode: 'ES', code: 'BCN', lat: 41.2974, lng: 2.0833 },
+    { name: 'Aeropuerto El Prat', aliases: ['El Prat', 'Barcelona-El Prat', 'BCN Airport'], region: 'Cataluña', country: 'España', countryCode: 'ES', code: 'BCN', lat: 41.2974, lng: 2.0833, isAirport: true, metroCity: 'Barcelona' },
     { name: 'Valencia', aliases: ['Ciudad de las Artes'], region: 'Comunidad Valenciana', country: 'España', countryCode: 'ES', code: 'VLC', lat: 39.4699, lng: -0.3763 },
     { name: 'Sevilla', aliases: ['Seville', 'Triana'], region: 'Andalucía', country: 'España', countryCode: 'ES', code: 'SVQ', lat: 37.3891, lng: -5.9845 },
     { name: 'Granada', aliases: ['Alhambra'], region: 'Andalucía', country: 'España', countryCode: 'ES', code: 'GRX', lat: 37.1773, lng: -3.5986 },
@@ -64,15 +68,15 @@
 
     // Francia, Reino Unido, Irlanda & Benelux (17)
     { name: 'París', aliases: ['Paris', 'Torre Eiffel', 'Montmartre', 'Louvre'], region: 'Île-de-France', country: 'Francia', countryCode: 'FR', code: 'PAR', lat: 48.8566, lng: 2.3522 },
-    { name: 'Aeropuerto CDG', aliases: ['Charles de Gaulle', 'Roissy', 'CDG Airport'], region: 'Île-de-France', country: 'Francia', countryCode: 'FR', code: 'CDG', lat: 49.0097, lng: 2.5479 },
-    { name: 'Aeropuerto Orly', aliases: ['Orly', 'ORY'], region: 'Île-de-France', country: 'Francia', countryCode: 'FR', code: 'ORY', lat: 48.7262, lng: 2.3652 },
+    { name: 'Aeropuerto CDG', aliases: ['Charles de Gaulle', 'Roissy', 'CDG Airport'], region: 'Île-de-France', country: 'Francia', countryCode: 'FR', code: 'CDG', lat: 49.0097, lng: 2.5479, isAirport: true, metroCity: 'París' },
+    { name: 'Aeropuerto Orly', aliases: ['Orly', 'ORY'], region: 'Île-de-France', country: 'Francia', countryCode: 'FR', code: 'ORY', lat: 48.7262, lng: 2.3652, isAirport: true, metroCity: 'París' },
     { name: 'Lyon', aliases: ['Lyon Francia'], region: 'Auvernia-Ródano-Alpes', country: 'Francia', countryCode: 'FR', code: 'LYS', lat: 45.7640, lng: 4.8357 },
     { name: 'Marsella', aliases: ['Marseille'], region: 'Provenza-Alpes-Costa Azul', country: 'Francia', countryCode: 'FR', code: 'MRS', lat: 43.2965, lng: 5.3698 },
     { name: 'Niza', aliases: ['Nice', 'Costa Azul'], region: 'Provenza-Alpes-Costa Azul', country: 'Francia', countryCode: 'FR', code: 'NCE', lat: 43.7102, lng: 7.2620 },
     { name: 'Burdeos', aliases: ['Bordeaux'], region: 'Nueva Aquitania', country: 'Francia', countryCode: 'FR', code: 'BOD', lat: 44.8378, lng: -0.5792 },
     { name: 'Estrasburgo', aliases: ['Strasbourg'], region: 'Gran Este', country: 'Francia', countryCode: 'FR', code: 'SXB', lat: 48.5734, lng: 7.7521 },
     { name: 'Londres', aliases: ['London', 'Big Ben', 'Westminster'], region: 'Gran Londres', country: 'Reino Unido', countryCode: 'GB', code: 'LON', lat: 51.5072, lng: -0.1276 },
-    { name: 'Aeropuerto Heathrow', aliases: ['Heathrow', 'LHR'], region: 'Gran Londres', country: 'Reino Unido', countryCode: 'GB', code: 'LHR', lat: 51.4700, lng: -0.4543 },
+    { name: 'Aeropuerto Heathrow', aliases: ['Heathrow', 'LHR'], region: 'Gran Londres', country: 'Reino Unido', countryCode: 'GB', code: 'LHR', lat: 51.4700, lng: -0.4543, isAirport: true, metroCity: 'Londres' },
     { name: 'Edimburgo', aliases: ['Edinburgh'], region: 'Escocia', country: 'Reino Unido', countryCode: 'GB', code: 'EDI', lat: 55.9533, lng: -3.1883 },
     { name: 'Mánchester', aliases: ['Manchester'], region: 'Noroeste de Inglaterra', country: 'Reino Unido', countryCode: 'GB', code: 'MAN', lat: 53.4808, lng: -2.2426 },
     { name: 'Dublín', aliases: ['Dublin'], region: 'Leinster', country: 'Irlanda', countryCode: 'IE', code: 'DUB', lat: 53.3498, lng: -6.2603 },
@@ -84,7 +88,7 @@
 
     // Italia & Suiza (16)
     { name: 'Roma', aliases: ['Rome', 'Coliseo', 'Trastevere', 'Vaticano'], region: 'Lacio', country: 'Italia', countryCode: 'IT', code: 'ROM', lat: 41.9028, lng: 12.4964 },
-    { name: 'Aeropuerto Fiumicino', aliases: ['Fiumicino', 'Leonardo da Vinci', 'FCO'], region: 'Lacio', country: 'Italia', countryCode: 'IT', code: 'FCO', lat: 41.8003, lng: 12.2389 },
+    { name: 'Aeropuerto Fiumicino', aliases: ['Fiumicino', 'Leonardo da Vinci', 'FCO'], region: 'Lacio', country: 'Italia', countryCode: 'IT', code: 'FCO', lat: 41.8003, lng: 12.2389, isAirport: true, metroCity: 'Roma' },
     { name: 'Milán', aliases: ['Milan', 'Milano', 'Duomo di Milano'], region: 'Lombardía', country: 'Italia', countryCode: 'IT', code: 'MIL', lat: 45.4642, lng: 9.1900 },
     { name: 'Venecia', aliases: ['Venice', 'Venezia'], region: 'Véneto', country: 'Italia', countryCode: 'IT', code: 'VCE', lat: 45.4408, lng: 12.3155 },
     { name: 'Verona', aliases: ['Verona Italia'], region: 'Véneto', country: 'Italia', countryCode: 'IT', code: 'VRN', lat: 45.4384, lng: 10.9916 },
@@ -140,8 +144,122 @@
     code: city.code,
     flag: countryCodeToFlag(city.countryCode),
     lat: city.lat,
-    lng: city.lng
+    lng: city.lng,
+    isAirport: Boolean(city.isAirport),
+    metroCity: city.metroCity || null
   }));
+
+  function buildMetroAliasEntry(placeName, region, country, countryCode, code) {
+    return {
+      placeName,
+      region,
+      country,
+      countryCode,
+      code,
+      flag: countryCodeToFlag(countryCode)
+    };
+  }
+
+  const METRO_ALIASES = (() => {
+    const map = {};
+    const groups = [
+      {
+        meta: buildMetroAliasEntry('Santiago', 'Metropolitana', 'Chile', 'CL', 'SCL'),
+        keys: [
+          'pudahuel',
+          'providencia',
+          'las condes',
+          'vitacura',
+          'nunoa',
+          'maipu',
+          'estacion central',
+          'la florida',
+          'san miguel',
+          'recoleta',
+          'independencia',
+          'macul',
+          'lo barnechea',
+          'penalolen',
+          'aeropuerto scl',
+          'arturo merino benitez',
+          'aeropuerto arturo merino benitez'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('Roma', 'Lacio', 'Italia', 'IT', 'ROM'),
+        keys: [
+          'ciudad del vaticano',
+          'vatican city',
+          'vaticano',
+          'citta del vaticano',
+          'fiumicino',
+          'aeropuerto fiumicino',
+          'ciampino',
+          'trastevere'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('Barcelona', 'Cataluña', 'España', 'ES', 'BCN'),
+        keys: [
+          'el prat',
+          'el prat de llobregat',
+          'aeropuerto el prat',
+          "l'hospitalet",
+          "l'hospitalet de llobregat",
+          'hospitalet de llobregat',
+          'badalona',
+          'sant adria',
+          'sant adria de besos'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('Madrid', 'Comunidad de Madrid', 'España', 'ES', 'MAD'),
+        keys: [
+          'barajas',
+          'aeropuerto barajas',
+          'adolfo suarez madrid-barajas',
+          'alcobendas',
+          'getafe',
+          'leganes'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('París', 'Île-de-France', 'Francia', 'FR', 'PAR'),
+        keys: [
+          'roissy',
+          'roissy-en-france',
+          'aeropuerto cdg',
+          'charles de gaulle',
+          'orly',
+          'aeropuerto orly',
+          'boulogne-billancourt',
+          'saint-denis',
+          'montmartre',
+          'neuilly-sur-seine'
+        ]
+      },
+      {
+        meta: buildMetroAliasEntry('Londres', 'Gran Londres', 'Reino Unido', 'GB', 'LON'),
+        keys: [
+          'heathrow',
+          'aeropuerto heathrow',
+          'gatwick',
+          'westminster',
+          'camden',
+          'greenwich',
+          'kensington',
+          'city of london'
+        ]
+      }
+    ];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      for (let j = 0; j < g.keys.length; j++) {
+        map[g.keys[j]] = g.meta;
+      }
+    }
+    return map;
+  })();
 
   function normalizeText(value) {
     if (value == null) return '';
@@ -151,6 +269,92 @@
       .toLowerCase()
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function normalizePlaceResult(rawPlace) {
+    if (rawPlace == null) return null;
+    const input =
+      typeof rawPlace === 'string'
+        ? { placeName: rawPlace }
+        : rawPlace;
+    if (typeof input !== 'object') return null;
+
+    const rawName = String(input.placeName || input.city || input.name || '').trim();
+    let subPlace = String(input.subPlace || '').trim();
+
+    if (!rawName && !subPlace) {
+      return Object.assign({}, input, {
+        placeName: '',
+        subPlace: ''
+      });
+    }
+
+    const normRaw = normalizeText(rawName);
+    const normNoApos = normRaw.replace(/['’]/g, '');
+    const metroMatch = METRO_ALIASES[normRaw] || METRO_ALIASES[normNoApos] || null;
+
+    let placeName = rawName;
+    let region = input.region ? String(input.region).trim() : '';
+    let country = input.country ? String(input.country).trim() : '';
+    let countryCode = input.countryCode ? String(input.countryCode).trim().toUpperCase() : '';
+    let code = input.code ? String(input.code).trim().toUpperCase() : '';
+    let flag = input.flag ? String(input.flag).trim() : '';
+
+    if (metroMatch) {
+      placeName = metroMatch.placeName;
+      if (!subPlace) {
+        subPlace = rawName;
+      }
+      region = metroMatch.region || region;
+      country = metroMatch.country;
+      countryCode = metroMatch.countryCode;
+      code = metroMatch.code;
+      flag = metroMatch.flag;
+    } else {
+      const known = findCityByName(rawName);
+      if (known) {
+        if (known.isAirport && known.metroCity) {
+          const metroCityObj = findCityByName(known.metroCity);
+          placeName = metroCityObj ? metroCityObj.name : known.metroCity;
+          if (!subPlace) {
+            subPlace = rawName;
+          }
+          region = (metroCityObj && metroCityObj.region) || known.region || region;
+          country = (metroCityObj && metroCityObj.country) || known.country || country;
+          countryCode = (metroCityObj && metroCityObj.countryCode) || known.countryCode || countryCode;
+          code = (metroCityObj && metroCityObj.code) || known.code || code;
+          flag = (metroCityObj && metroCityObj.flag) || known.flag || flag;
+        } else {
+          placeName = known.name;
+          region = region || known.region || '';
+          country = country || known.country || '';
+          countryCode = countryCode || known.countryCode || '';
+          code = code || known.code || '';
+          flag = flag || known.flag || '';
+        }
+      }
+    }
+
+    if (subPlace && normalizeText(subPlace) === normalizeText(placeName)) {
+      subPlace = '';
+    }
+
+    if (!flag && countryCode) {
+      flag = countryCodeToFlag(countryCode);
+    }
+    if (!code && placeName) {
+      code = normalizeText(placeName).replace(/[^a-z]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X');
+    }
+
+    return Object.assign({}, input, {
+      placeName,
+      subPlace,
+      region,
+      country,
+      countryCode,
+      code,
+      flag
+    });
   }
 
   function toRad(deg) {
@@ -205,8 +409,10 @@
     return `${latDeg}°${String(latMin).padStart(2, '0')}'${latDir} · ${lngDeg}°${String(lngMin).padStart(2, '0')}'${lngDir}`;
   }
 
-  function findNearestCity(lat, lng, maxKm) {
-    const limitKm = maxKm === undefined ? 90 : Number(maxKm);
+  function findNearestCity(lat, lng, maxKm = DEFAULT_NEAREST_MAX_KM, options = {}) {
+    const limitKm = maxKm === undefined || maxKm === null ? DEFAULT_NEAREST_MAX_KM : Number(maxKm);
+    const opts = options || {};
+    const excludeAirports = opts.excludeAirports !== false;
     const nLat = Number(lat);
     const nLng = Number(lng);
     if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
@@ -217,6 +423,7 @@
 
     for (let i = 0; i < CITIES.length; i++) {
       const c = CITIES[i];
+      if (excludeAirports && c.isAirport) continue;
       const d = distanceKm(target, c);
       if (d < bestDist) {
         bestDist = d;
@@ -319,11 +526,12 @@
   }
 
   function buildFallbackResult(lat, lng) {
-    const nearest = findNearestCity(lat, lng, 90);
+    const nearest = findNearestCity(lat, lng, DEFAULT_NEAREST_MAX_KM, { excludeAirports: true });
     if (!nearest) return null;
     const c = nearest.city;
     return {
       placeName: c.name,
+      subPlace: '',
       region: c.region,
       country: c.country,
       countryCode: c.countryCode,
@@ -332,11 +540,25 @@
       lat,
       lng,
       distanceKm: nearest.distanceKm,
+      cacheable: false,
       source: 'local-fallback'
     };
   }
 
-  async function reverseGeocodeNominatim(lat, lng, fetchFn) {
+  async function waitForNominatimThrottle(opts) {
+    if (opts && opts.skipThrottle === true) return;
+    const now = Date.now();
+    const elapsed = now - lastNominatimRequestAt;
+    if (lastNominatimRequestAt > 0 && elapsed < NOMINATIM_THROTTLE_MS) {
+      const waitMs = NOMINATIM_THROTTLE_MS - elapsed;
+      lastNominatimRequestAt = now + waitMs;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    } else {
+      lastNominatimRequestAt = now;
+    }
+  }
+
+  async function reverseGeocodeNominatim(lat, lng, fetchFn, opts = {}) {
     const nLat = Number(lat);
     const nLng = Number(lng);
     if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
@@ -346,9 +568,11 @@
       return buildFallbackResult(nLat, nLng);
     }
 
+    await waitForNominatimThrottle(opts);
+
     const url =
       `https://nominatim.openstreetmap.org/reverse?format=jsonv2` +
-      `&lat=${encodeURIComponent(nLat)}&lon=${encodeURIComponent(nLng)}&accept-language=es`;
+      `&lat=${encodeURIComponent(nLat)}&lon=${encodeURIComponent(nLng)}&zoom=10&addressdetails=1&accept-language=es`;
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 4500) : null;
@@ -368,39 +592,58 @@
 
       const data = await response.json();
       const addr = (data && data.address) || {};
-      const placeName =
+      const rawPlaceName =
         addr.city ||
         addr.town ||
-        addr.village ||
         addr.municipality ||
-        addr.hamlet ||
-        addr.suburb ||
+        addr.village ||
         addr.county ||
         addr.state ||
         (data && data.name) ||
         '';
 
-      if (!placeName) {
+      if (!rawPlaceName) {
         return buildFallbackResult(nLat, nLng);
       }
+
+      const rawSubPlace =
+        addr.suburb ||
+        addr.neighbourhood ||
+        addr.quarter ||
+        addr.tourism ||
+        addr.amenity ||
+        '';
 
       const country = addr.country || '';
       const countryCode = addr.country_code ? String(addr.country_code).toUpperCase() : '';
       const region = addr.state || addr.region || addr.province || '';
-      const known = findCityByName(placeName) || (findNearestCity(nLat, nLng, 35) || {}).city || null;
-      const code = known
-        ? known.code
-        : normalizeText(placeName).replace(/[^a-z]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X');
+
+      const normalized = normalizePlaceResult({
+        placeName: rawPlaceName,
+        subPlace: rawSubPlace,
+        region,
+        country,
+        countryCode,
+        lat: nLat,
+        lng: nLng
+      });
+
+      const nearest = !normalized.country ? (findNearestCity(nLat, nLng, 35, { excludeAirports: true }) || {}).city : null;
+      const finalCountry = normalized.country || (nearest ? nearest.country : '');
+      const finalCountryCode = normalized.countryCode || (nearest ? nearest.countryCode : '');
+      const finalRegion = normalized.region || (nearest ? nearest.region : '');
 
       return {
-        placeName,
-        region: region || (known ? known.region : ''),
-        country: country || (known ? known.country : ''),
-        countryCode: countryCode || (known ? known.countryCode : ''),
-        code,
-        flag: countryCodeToFlag(countryCode || (known ? known.countryCode : '')),
+        placeName: normalized.placeName,
+        subPlace: normalized.subPlace,
+        region: finalRegion,
+        country: finalCountry,
+        countryCode: finalCountryCode,
+        code: normalized.code,
+        flag: normalized.flag || countryCodeToFlag(finalCountryCode),
         lat: nLat,
         lng: nLng,
+        cacheable: true,
         source: 'nominatim'
       };
     } catch (_err) {
@@ -409,16 +652,216 @@
     }
   }
 
+  async function reverseGeocodeBigDataCloud(lat, lng, fetchFn) {
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+
+    const fetcher = fetchFn || (typeof fetch === 'function' ? fetch : null);
+    if (!fetcher) {
+      return buildFallbackResult(nLat, nLng);
+    }
+
+    const url =
+      `https://api.bigdatacloud.net/data/reverse-geocode-client` +
+      `?latitude=${encodeURIComponent(nLat)}&longitude=${encodeURIComponent(nLng)}&localityLanguage=es`;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 4500) : null;
+
+    try {
+      const response = await fetcher(url, {
+        headers: {
+          Accept: 'application/json'
+        },
+        signal: controller ? controller.signal : undefined
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+
+      if (!response || !response.ok) {
+        return buildFallbackResult(nLat, nLng);
+      }
+
+      const data = await response.json();
+      const rawCity = (data && (data.city || data.locality || data.principalSubdivision)) || '';
+      if (!rawCity) {
+        return buildFallbackResult(nLat, nLng);
+      }
+
+      const rawSubPlace =
+        data && data.locality && data.city && data.locality !== data.city
+          ? data.locality
+          : '';
+
+      const region = (data && data.principalSubdivision) || '';
+      const country = (data && data.countryName) || '';
+      const countryCode = data && data.countryCode ? String(data.countryCode).toUpperCase() : '';
+
+      const normalized = normalizePlaceResult({
+        placeName: rawCity,
+        subPlace: rawSubPlace,
+        region,
+        country,
+        countryCode,
+        lat: nLat,
+        lng: nLng
+      });
+
+      return {
+        placeName: normalized.placeName,
+        subPlace: normalized.subPlace,
+        region: normalized.region,
+        country: normalized.country,
+        countryCode: normalized.countryCode,
+        code: normalized.code,
+        flag: normalized.flag || countryCodeToFlag(normalized.countryCode),
+        lat: nLat,
+        lng: nLng,
+        cacheable: true,
+        source: 'bigdatacloud'
+      };
+    } catch (_err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      return buildFallbackResult(nLat, nLng);
+    }
+  }
+
+  async function reverseGeocodeOnline(lat, lng, fetchFn, opts = {}) {
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+
+    const nomResult = await reverseGeocodeNominatim(nLat, nLng, fetchFn, opts);
+    if (nomResult && nomResult.source !== 'local-fallback') {
+      return nomResult;
+    }
+
+    const bdcResult = await reverseGeocodeBigDataCloud(nLat, nLng, fetchFn);
+    if (bdcResult && bdcResult.source !== 'local-fallback') {
+      return bdcResult;
+    }
+
+    return nomResult || bdcResult || buildFallbackResult(nLat, nLng);
+  }
+
+  async function searchCitiesOnline(query, limit = 6, fetchFn) {
+    const cleanQuery = query == null ? '' : String(query).trim();
+    if (!cleanQuery) return [];
+
+    const maxResults = limit === undefined ? 6 : Math.max(1, Number(limit) || 6);
+    const fetcher = fetchFn || (typeof fetch === 'function' ? fetch : null);
+    if (!fetcher) return [];
+
+    const url =
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=es` +
+      `&limit=${encodeURIComponent(maxResults)}&q=${encodeURIComponent(cleanQuery)}`;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+
+    try {
+      const response = await fetcher(url, {
+        headers: {
+          Accept: 'application/json'
+        },
+        signal: controller ? controller.signal : undefined
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+
+      if (!response || !response.ok) return [];
+      const data = await response.json();
+      if (!Array.isArray(data)) return [];
+
+      const seen = new Set();
+      const results = [];
+
+      for (let i = 0; i < data.length; i++) {
+        const item = data[i];
+        if (!item) continue;
+        const lat = Number(item.lat);
+        const lng = Number(item.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+        const addr = item.address || {};
+        const rawName =
+          addr.city ||
+          addr.town ||
+          addr.municipality ||
+          addr.village ||
+          addr.hamlet ||
+          addr.county ||
+          addr.state ||
+          item.name ||
+          (item.display_name ? String(item.display_name).split(',')[0].trim() : '');
+        if (!rawName) continue;
+
+        const rawSub =
+          addr.suburb ||
+          addr.neighbourhood ||
+          addr.quarter ||
+          addr.tourism ||
+          addr.amenity ||
+          '';
+
+        const region = addr.state || addr.region || addr.province || '';
+        const country = addr.country || '';
+        const countryCode = addr.country_code ? String(addr.country_code).toUpperCase() : '';
+
+        const normalized = normalizePlaceResult({
+          placeName: rawName,
+          subPlace: rawSub,
+          region,
+          country,
+          countryCode,
+          lat,
+          lng
+        });
+
+        const dedupKey = `${normalizeText(normalized.placeName)}::${normalized.countryCode}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+
+        results.push({
+          name: normalized.placeName,
+          placeName: normalized.placeName,
+          subPlace: normalized.subPlace,
+          region: normalized.region,
+          country: normalized.country,
+          countryCode: normalized.countryCode,
+          code: normalized.code,
+          flag: normalized.flag,
+          lat,
+          lng,
+          displayName:
+            item.display_name ||
+            [normalized.placeName, normalized.region, normalized.country].filter(Boolean).join(', '),
+          source: 'online'
+        });
+      }
+
+      return results;
+    } catch (_err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      return [];
+    }
+  }
+
   const api = {
+    DEFAULT_NEAREST_MAX_KM,
     CITIES,
+    METRO_ALIASES,
     distanceKm,
     formatDMS,
     findNearestCity,
     searchCities,
+    searchCitiesOnline,
     findCityByName,
     countryCodeToFlag,
     gridCellKey,
+    normalizePlaceResult,
     reverseGeocodeNominatim,
+    reverseGeocodeBigDataCloud,
+    reverseGeocodeOnline,
     normalizeText
   };
 

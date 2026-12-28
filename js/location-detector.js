@@ -13,13 +13,28 @@
 
   var TRANSIT_TERM_MAP = [
     { term: 'sagrada familia', city: 'Barcelona', country: 'España', countryCode: 'ES', lat: 41.4036, lng: 2.1744, landmark: 'Basílica de la Sagrada Família' },
-    { term: 'sortida', city: 'Barcelona', country: 'España', countryCode: 'ES', lat: 41.3874, lng: 2.1686, landmark: 'Señalética Metro/Estación (Sortida)' },
-    { term: 'terminal sur', city: 'Santiago', country: 'Chile', countryCode: 'CL', lat: -33.4551, lng: -70.6921, landmark: 'Terminal Sur de Buses' },
+    { term: 'el prat', city: 'Barcelona', country: 'España', countryCode: 'ES', lat: 41.2974, lng: 2.0833, landmark: 'Aeropuerto de Barcelona-El Prat' },
     { term: 'barajas', city: 'Madrid', country: 'España', countryCode: 'ES', lat: 40.4983, lng: -3.5676, landmark: 'Aeropuerto Adolfo Suárez Madrid-Barajas' },
-    { term: 'aeropuerto', city: null, country: null, countryCode: null, lat: null, lng: null, landmark: 'Aeropuerto' },
-    { term: 'gare', city: 'París', country: 'Francia', countryCode: 'FR', lat: 48.8566, lng: 2.3522, landmark: 'Estación ferroviaria (Gare)' },
-    { term: 'piazza', city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.9028, lng: 12.4964, landmark: 'Piazza italiana' }
+    { term: 'puerta de alcala', city: 'Madrid', country: 'España', countryCode: 'ES', lat: 40.4200, lng: -3.6887, landmark: 'Puerta de Alcalá' },
+    { term: 'colosseo', city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.8902, lng: 12.4922, landmark: 'Coliseo de Roma' },
+    { term: 'vaticano', city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.9029, lng: 12.4534, landmark: 'Ciudad del Vaticano' },
+    { term: 'fiumicino', city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.8003, lng: 12.2389, landmark: 'Aeropuerto de Roma-Fiumicino' },
+    { term: 'aeropuerto scl', city: 'Santiago', country: 'Chile', countryCode: 'CL', lat: -33.3930, lng: -70.7858, landmark: 'Aeropuerto Internacional Arturo Merino Benítez' },
+    { term: 'terminal sur', city: 'Santiago', country: 'Chile', countryCode: 'CL', lat: -33.4551, lng: -70.6921, landmark: 'Terminal Sur de Buses' },
+    { term: 'torre eiffel', city: 'París', country: 'Francia', countryCode: 'FR', lat: 48.8584, lng: 2.2945, landmark: 'Torre Eiffel' },
+    { term: 'louvre', city: 'París', country: 'Francia', countryCode: 'FR', lat: 48.8606, lng: 2.3376, landmark: 'Museo del Louvre' },
+    { term: 'charles de gaulle', city: 'París', country: 'Francia', countryCode: 'FR', lat: 49.0097, lng: 2.5479, landmark: 'Aeropuerto de París-Charles de Gaulle' }
   ];
+
+  // Single-word city/alias tokens that are common words in English/Spanish/French and cause OCR false positives
+  var AMBIGUOUS_OCR_TOKENS = {
+    nice: true,
+    split: true,
+    pest: true,
+    corral: true,
+    niebla: true,
+    colonia: true
+  };
 
   var DEFAULT_QUICK_CITIES = [
     { city: 'Santiago', country: 'Chile', countryCode: 'CL', lat: -33.4489, lng: -70.6693 },
@@ -77,6 +92,9 @@
   }
 
   function isValidCoords(lat, lng) {
+    if (lat === null || lat === undefined || lng === null || lng === undefined || lat === '' || lng === '') {
+      return false;
+    }
     if (typeof lat !== 'number' || typeof lng !== 'number') return false;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
     if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
@@ -85,7 +103,99 @@
     if (geo && typeof geo.isValidCoords === 'function') {
       return geo.isValidCoords(lat, lng);
     }
+    var engine = getEngine();
+    if (engine && typeof engine.hasValidCoords === 'function') {
+      return engine.hasValidCoords({ lat: lat, lng: lng });
+    }
     return true;
+  }
+
+  function hasValidCoords(lat, lng) {
+    return isValidCoords(lat, lng);
+  }
+
+  function parsePhotoTimeMs(photo) {
+    if (!photo) return NaN;
+    var rawVal = photo.takenAt || photo.rawTakenAt;
+    if (!rawVal) return NaN;
+    var engine = getEngine();
+    if (engine && typeof engine.parseDateMs === 'function') {
+      return engine.parseDateMs(rawVal);
+    }
+    return Date.parse(String(rawVal));
+  }
+
+  function isAirportCityEntry(c) {
+    if (!c) return false;
+    if (c.isAirport || c.type === 'airport') return true;
+    var name = String(c.name || c.city || '').toLowerCase();
+    return name.indexOf('aeropuerto') === 0 || /\bairport\b/.test(name);
+  }
+
+  function findNearestNonAirportCity(geo, lat, lng) {
+    if (!geo) return null;
+    var maxKm = typeof geo.DEFAULT_NEAREST_MAX_KM === 'number' ? geo.DEFAULT_NEAREST_MAX_KM : 60;
+    if (typeof geo.findNearestCity === 'function') {
+      var nearest = geo.findNearestCity(lat, lng, maxKm, { excludeAirports: true });
+      var nearCity = nearest && nearest.city && typeof nearest.city === 'object' ? nearest.city : nearest;
+      if (nearCity && !isAirportCityEntry(nearCity)) {
+        return nearest;
+      }
+    }
+    if (Array.isArray(geo.CITIES) && typeof geo.distanceKm === 'function') {
+      var bestCity = null;
+      var bestDist = Infinity;
+      var target = { lat: lat, lng: lng };
+      for (var i = 0; i < geo.CITIES.length; i++) {
+        var c = geo.CITIES[i];
+        if (isAirportCityEntry(c)) continue;
+        var d = geo.distanceKm(target, c);
+        if (d < bestDist) {
+          bestDist = d;
+          bestCity = c;
+        }
+      }
+      if (bestCity && bestDist <= maxKm) {
+        return { city: bestCity, distanceKm: Number(bestDist.toFixed(2)) };
+      }
+    }
+    return null;
+  }
+
+  function normalizePlaceFields(rawObj, lat, lng) {
+    var src = rawObj || {};
+    var geo = getGeo();
+    var base = {
+      city: src.city || src.placeName || src.name || null,
+      placeName: src.placeName || src.city || src.name || null,
+      subPlace: src.subPlace !== undefined ? src.subPlace : (src.landmark || null),
+      region: src.region || null,
+      country: src.country || null,
+      countryCode: src.countryCode || null,
+      code: src.code || null,
+      flag: src.flag || null
+    };
+    if (geo && typeof geo.normalizePlaceResult === 'function') {
+      try {
+        var norm = geo.normalizePlaceResult(base, lat, lng);
+        if (norm && typeof norm === 'object') {
+          base.placeName = norm.placeName || norm.city || base.placeName || null;
+          base.city = norm.placeName || norm.city || base.city || null;
+          base.subPlace = (norm.subPlace !== undefined && norm.subPlace !== null && norm.subPlace !== '') ? norm.subPlace : (base.subPlace || null);
+          base.region = norm.region || base.region || null;
+          base.country = norm.country || base.country || null;
+          base.countryCode = norm.countryCode || base.countryCode || null;
+          base.code = norm.code || base.code || null;
+          base.flag = norm.flag || base.flag || null;
+        }
+      } catch (_normErr) {
+        /* fallback to base */
+      }
+    }
+    if (!base.flag && base.countryCode && geo && typeof geo.countryCodeToFlag === 'function') {
+      base.flag = geo.countryCodeToFlag(base.countryCode);
+    }
+    return base;
   }
 
   function cosineSimilarityLocal(vecA, vecB) {
@@ -149,6 +259,16 @@
       .trim();
   }
 
+  function escapeRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function hasWordBoundaryMatch(normText, term) {
+    if (!normText || !term) return false;
+    var re = new RegExp('(?:^|\\W)' + escapeRegex(term) + '(?:$|\\W)');
+    return re.test(normText);
+  }
+
   function matchCityViaGeo(query) {
     var geo = getGeo();
     if (!query || !geo || typeof geo.findCityByName !== 'function') return null;
@@ -156,8 +276,12 @@
     if (!found) return null;
     return {
       city: found.city || found.name || String(query).trim(),
+      placeName: found.name || found.city || String(query).trim(),
+      region: found.region || null,
       country: found.country || null,
       countryCode: found.countryCode || null,
+      code: found.code || null,
+      flag: found.flag || null,
       lat: typeof found.lat === 'number' ? found.lat : null,
       lng: typeof found.lng === 'number' ? found.lng : null
     };
@@ -242,13 +366,15 @@
     if (!norm) return null;
     var geo = getGeo();
 
-    // 1. Check transit / landmark terms first
+    // 1. Check unambiguous transit / landmark terms first with strict word boundaries
     for (var t = 0; t < TRANSIT_TERM_MAP.length; t++) {
       var entry = TRANSIT_TERM_MAP[t];
-      if (norm.indexOf(entry.term) !== -1) {
+      if (hasWordBoundaryMatch(norm, entry.term)) {
         if (entry.city && isValidCoords(entry.lat, entry.lng)) {
           return {
             city: entry.city,
+            placeName: entry.city,
+            subPlace: entry.landmark || null,
             country: entry.country,
             countryCode: entry.countryCode,
             lat: entry.lat,
@@ -261,18 +387,23 @@
       }
     }
 
-    // 2. Scan ViajeGeo.CITIES
+    // 2. Scan ViajeGeo.CITIES with strict word boundaries & ambiguous-word guard
     if (geo && Array.isArray(geo.CITIES)) {
       for (var i = 0; i < geo.CITIES.length; i++) {
         var cityObj = geo.CITIES[i];
         var names = [cityObj.city || cityObj.name].concat(cityObj.aliases || []);
         for (var n = 0; n < names.length; n++) {
           var cand = normalizeText(names[n]);
-          if (cand.length >= 4 && norm.indexOf(cand) !== -1) {
+          if (cand.length >= 4 && !AMBIGUOUS_OCR_TOKENS[cand] && hasWordBoundaryMatch(norm, cand)) {
             return {
               city: cityObj.city || cityObj.name,
+              placeName: cityObj.name || cityObj.city,
+              subPlace: null,
+              region: cityObj.region || null,
               country: cityObj.country || null,
               countryCode: cityObj.countryCode || null,
+              code: cityObj.code || null,
+              flag: cityObj.flag || null,
               lat: cityObj.lat,
               lng: cityObj.lng,
               landmark: null,
@@ -284,13 +415,15 @@
       }
     }
 
-    // 3. Fallback default cities
+    // 3. Fallback default cities with strict word boundaries
     for (var d = 0; d < DEFAULT_QUICK_CITIES.length; d++) {
       var dc = DEFAULT_QUICK_CITIES[d];
       var dcNorm = normalizeText(dc.city);
-      if (dcNorm.length >= 4 && norm.indexOf(dcNorm) !== -1) {
+      if (dcNorm.length >= 4 && !AMBIGUOUS_OCR_TOKENS[dcNorm] && hasWordBoundaryMatch(norm, dcNorm)) {
         return {
           city: dc.city,
+          placeName: dc.city,
+          subPlace: null,
           country: dc.country,
           countryCode: dc.countryCode,
           lat: dc.lat,
@@ -344,9 +477,14 @@
   async function queryGeminiVision(aiThumbBase64, apiKey, fetchFn) {
     var cleanBase64 = stripBase64DataUrlPrefix(aiThumbBase64);
     if (!cleanBase64 || !apiKey || typeof fetchFn !== 'function') {
-      return null;
+      return {
+        error: !apiKey
+          ? 'Gemini API Key no configurada.'
+          : (!cleanBase64 ? 'Miniatura no disponible para Visión IA.' : 'fetch no disponible para Visión IA.')
+      };
     }
 
+    var geo = getGeo();
     var promptText =
       'Identify the geographic location shown in this travel photo (typically in Chile or Europe). ' +
       'Respond ONLY with a valid JSON object matching this exact schema: ' +
@@ -391,7 +529,18 @@
           body: JSON.stringify(payload)
         });
         if (!res || !res.ok) {
-          lastError = new Error('Gemini HTTP ' + (res ? res.status : 'unknown') + ' on ' + model);
+          var errDetail = '';
+          if (res && typeof res.json === 'function') {
+            try {
+              var errJson = await res.json();
+              if (errJson && errJson.error && errJson.error.message) {
+                errDetail = ': ' + errJson.error.message;
+              }
+            } catch (_jsonErr) {
+              /* noop */
+            }
+          }
+          lastError = new Error('Gemini HTTP ' + (res ? res.status : 'unknown') + ' on ' + model + errDetail);
           continue;
         }
         var data = await res.json();
@@ -404,46 +553,89 @@
           data.candidates[0].content.parts[0] &&
           data.candidates[0].content.parts[0].text;
         var parsed = parseGeminiJsonSafe(candidateText);
-        if (parsed && (parsed.city || parsed.landmark || isValidCoords(Number(parsed.lat), Number(parsed.lng)))) {
-          var lat = parsed.lat !== null && parsed.lat !== undefined ? Number(parsed.lat) : null;
-          var lng = parsed.lng !== null && parsed.lng !== undefined ? Number(parsed.lng) : null;
-          if (!isValidCoords(lat, lng) && parsed.city) {
-            var geoMatch = matchCityViaGeo(parsed.city);
-            if (geoMatch) {
-              lat = geoMatch.lat;
-              lng = geoMatch.lng;
-            } else {
-              lat = null;
-              lng = null;
+        var rawLat = parsed && parsed.lat !== null && parsed.lat !== undefined && parsed.lat !== '' ? Number(parsed.lat) : null;
+        var rawLng = parsed && parsed.lng !== null && parsed.lng !== undefined && parsed.lng !== '' ? Number(parsed.lng) : null;
+        var coordsValid = hasValidCoords(rawLat, rawLng);
+
+        if (parsed && (parsed.city || parsed.landmark || coordsValid)) {
+          var lat = coordsValid ? rawLat : null;
+          var lng = coordsValid ? rawLng : null;
+          var geoMatch = parsed.city ? matchCityViaGeo(parsed.city) : null;
+
+          if (!hasValidCoords(lat, lng) && geoMatch && hasValidCoords(geoMatch.lat, geoMatch.lng)) {
+            lat = geoMatch.lat;
+            lng = geoMatch.lng;
+          }
+
+          if (!hasValidCoords(lat, lng) && parsed.city && geo && typeof geo.searchCitiesOnline === 'function') {
+            try {
+              var queryStr = (String(parsed.city).trim() + (parsed.country ? ' ' + String(parsed.country).trim() : '')).trim();
+              var onlineHits = await geo.searchCitiesOnline(queryStr, 1, fetchFn);
+              var hit0 = Array.isArray(onlineHits) && onlineHits[0] ? onlineHits[0] : null;
+              if (hit0 && hasValidCoords(Number(hit0.lat), Number(hit0.lng))) {
+                lat = Number(hit0.lat);
+                lng = Number(hit0.lng);
+                geoMatch = Object.assign({}, hit0, {
+                  city: hit0.city || hit0.name || parsed.city,
+                  placeName: hit0.placeName || hit0.name || hit0.city || parsed.city
+                });
+              }
+            } catch (_onlineSearchErr) {
+              /* keep lat/lng as null */
             }
           }
+
+          if (!hasValidCoords(lat, lng)) {
+            lat = null;
+            lng = null;
+          }
+
+          var normVision = normalizePlaceFields({
+            city: parsed.city || (geoMatch && geoMatch.city) || null,
+            placeName: parsed.city || (geoMatch && (geoMatch.placeName || geoMatch.city)) || null,
+            subPlace: parsed.landmark || null,
+            region: (geoMatch && geoMatch.region) || null,
+            country: parsed.country || (geoMatch && geoMatch.country) || null,
+            countryCode: (geoMatch && geoMatch.countryCode) || null,
+            code: (geoMatch && geoMatch.code) || null,
+            flag: (geoMatch && geoMatch.flag) || null
+          }, lat, lng);
+
           return {
-            city: parsed.city || null,
-            country: parsed.country || null,
-            landmark: parsed.landmark || null,
+            city: normVision.city,
+            placeName: normVision.placeName,
+            subPlace: normVision.subPlace || parsed.landmark || null,
+            region: normVision.region,
+            country: normVision.country,
+            countryCode: normVision.countryCode,
+            code: normVision.code,
+            flag: normVision.flag,
+            landmark: parsed.landmark || normVision.subPlace || null,
             lat: lat,
             lng: lng,
             confidence: Math.max(0.1, Math.min(0.95, Number(parsed.confidence) || 0.72)),
             visualClues: parsed.visualClues || '',
-            model: model
+            model: model,
+            error: null
           };
         }
+        lastError = new Error('Respuesta sin ubicación reconocible en ' + model);
       } catch (err) {
         lastError = err;
       }
     }
 
-    if (lastError) {
-      return { error: lastError.message || 'Gemini Vision request failed' };
-    }
-    return null;
+    return {
+      error: (lastError && lastError.message) ? lastError.message : 'Gemini Vision request failed'
+    };
   }
 
   /**
    * 4-Level Cascading Location Detection System:
    * Nivel 1: Metadatos (EXIF GPS / XMP / Archivo) + suspiciousFutureClock check
-   * Nivel 2: Contexto Temporal (ViajeEngine.suggestLocationFromNeighbors <= 6h)
-   * Nivel 3: Identificación Visual (Local similarity >= 0.82, optional OCR, optional Gemini Flash Vision)
+   * Nivel 2A: Rangos de itinerario del usuario (ViajeEngine.matchItineraryRange)
+   * Nivel 2B: Contexto Temporal (ViajeEngine.suggestLocationFromNeighbors <= 6h)
+   * Nivel 3: Identificación Visual (Local similarity >= 0.89 within <= 48h, hardened OCR, Gemini Flash Vision)
    * Nivel 4: Último Recurso (Preguntar al usuario con candidatos rápidos)
    */
   async function detectLocationCascade(photo, context) {
@@ -470,35 +662,48 @@
     // -----------------------------------------------------------------------
     var step1 = null;
     if (photo && isValidCoords(photo.lat, photo.lng)) {
-      var nearest = (geo && typeof geo.findNearestCity === 'function')
-        ? geo.findNearestCity(photo.lat, photo.lng)
-        : null;
+      var nearest = findNearestNonAirportCity(geo, photo.lat, photo.lng);
       var nearCityObj = nearest && nearest.city && typeof nearest.city === 'object' ? nearest.city : nearest;
       var nearCityName = nearCityObj ? (nearCityObj.name || (typeof nearCityObj.city === 'string' ? nearCityObj.city : null)) : null;
-      var city1 = photo.city || photo.placeName || nearCityName || null;
-      var country1 = photo.country || (nearCityObj && nearCityObj.country) || null;
-      var countryCode1 = photo.countryCode || (nearCityObj && nearCityObj.countryCode) || null;
+      var norm1 = normalizePlaceFields({
+        placeName: photo.placeName || photo.city || nearCityName || null,
+        city: photo.city || photo.placeName || nearCityName || null,
+        subPlace: photo.subPlace || null,
+        region: photo.region || (nearCityObj && nearCityObj.region) || null,
+        country: photo.country || (nearCityObj && nearCityObj.country) || null,
+        countryCode: photo.countryCode || (nearCityObj && nearCityObj.countryCode) || null,
+        code: photo.code || (nearCityObj && nearCityObj.code) || null,
+        flag: photo.flag || (nearCityObj && nearCityObj.flag) || null
+      }, photo.lat, photo.lng);
+
       var candidate1 = {
         lat: photo.lat,
         lng: photo.lng,
-        city: city1,
-        placeName: city1,
-        country: country1,
-        countryCode: countryCode1,
+        city: norm1.city,
+        placeName: norm1.placeName,
+        subPlace: norm1.subPlace,
+        region: norm1.region,
+        country: norm1.country,
+        countryCode: norm1.countryCode,
+        code: norm1.code,
+        flag: norm1.flag,
         confidence: 0.99,
         locationSource: 'exif',
-        label: city1 ? (country1 ? city1 + ', ' + country1 : city1) : 'Coordenadas EXIF GPS'
+        label: norm1.placeName
+          ? (norm1.country ? norm1.placeName + ', ' + norm1.country : norm1.placeName)
+          : 'Coordenadas EXIF GPS'
       };
       step1 = makeStep(
         1,
         'Nivel 1 · Metadatos (EXIF / GPS / XMP / Archivo)',
         'matched',
-        'Ubicación exacta encontrada en EXIF GPS' + (city1 ? ' (' + city1 + ')' : '') + '.',
+        'Ubicación exacta encontrada en EXIF GPS' + (norm1.placeName ? ' (' + norm1.placeName + ')' : '') + '.',
         {
           locationSource: 'exif',
           coords: { lat: photo.lat, lng: photo.lng },
-          city: city1,
-          country: country1,
+          city: norm1.city,
+          placeName: norm1.placeName,
+          country: norm1.country,
           suspiciousFutureClock: suspiciousFutureClock
         }
       );
@@ -529,16 +734,21 @@
       }
     }
     if (xmpMatch) {
+      var normXmp = normalizePlaceFields(xmpMatch, xmpMatch.lat, xmpMatch.lng);
       var xmpCandidate = {
         lat: xmpMatch.lat,
         lng: xmpMatch.lng,
-        city: xmpMatch.city,
-        placeName: xmpMatch.city,
-        country: xmpMatch.country,
-        countryCode: xmpMatch.countryCode,
+        city: normXmp.city,
+        placeName: normXmp.placeName,
+        subPlace: normXmp.subPlace,
+        region: normXmp.region,
+        country: normXmp.country,
+        countryCode: normXmp.countryCode,
+        code: normXmp.code,
+        flag: normXmp.flag,
         confidence: 0.86,
         locationSource: 'xmp',
-        label: xmpMatch.country ? xmpMatch.city + ', ' + xmpMatch.country : xmpMatch.city
+        label: normXmp.country ? normXmp.placeName + ', ' + normXmp.country : normXmp.placeName
       };
       step1 = makeStep(
         1,
@@ -547,8 +757,8 @@
         'Ciudad detectada en metadatos XMP/IPTC: ' + xmpCandidate.label + '.',
         {
           locationSource: 'xmp',
-          city: xmpMatch.city,
-          country: xmpMatch.country,
+          city: normXmp.city,
+          country: normXmp.country,
           suspiciousFutureClock: suspiciousFutureClock
         }
       );
@@ -579,8 +789,12 @@
       if (hints.city && typeof hints.city === 'object' && isValidCoords(hints.city.lat, hints.city.lng)) {
         fileMatch = {
           city: hints.city.name || hints.placeName || hints.cityHint,
+          placeName: hints.city.name || hints.placeName || hints.cityHint,
+          region: hints.city.region || null,
           country: hints.city.country || null,
           countryCode: hints.city.countryCode || null,
+          code: hints.city.code || null,
+          flag: hints.city.flag || null,
           lat: hints.city.lat,
           lng: hints.city.lng
         };
@@ -592,16 +806,21 @@
     }
 
     if (fileMatch && isValidCoords(fileMatch.lat, fileMatch.lng)) {
+      var normFile = normalizePlaceFields(fileMatch, fileMatch.lat, fileMatch.lng);
       bestSuggestion = {
         lat: fileMatch.lat,
         lng: fileMatch.lng,
-        city: fileMatch.city,
-        placeName: fileMatch.city,
-        country: fileMatch.country,
-        countryCode: fileMatch.countryCode,
+        city: normFile.city,
+        placeName: normFile.placeName,
+        subPlace: normFile.subPlace,
+        region: normFile.region,
+        country: normFile.country,
+        countryCode: normFile.countryCode,
+        code: normFile.code,
+        flag: normFile.flag,
         confidence: 0.86,
         locationSource: 'filename',
-        label: fileMatch.country ? fileMatch.city + ', ' + fileMatch.country : fileMatch.city
+        label: normFile.country ? normFile.placeName + ', ' + normFile.country : normFile.placeName
       };
       bestLevel = 1;
       step1 = makeStep(
@@ -630,9 +849,87 @@
     }
 
     // -----------------------------------------------------------------------
-    // Nivel 2 · Contexto Temporal
+    // Nivel 2A · Rango de itinerario & Nivel 2B · Contexto Temporal
     // -----------------------------------------------------------------------
     var step2 = null;
+    var rangeMatch = null;
+    if (
+      Array.isArray(ctx.itineraryRanges) &&
+      ctx.itineraryRanges.length > 0 &&
+      engine &&
+      typeof engine.matchItineraryRange === 'function' &&
+      photo &&
+      (photo.takenAt || photo.rawTakenAt) &&
+      (!suspiciousFutureClock || Boolean(photo.timeShiftMs))
+    ) {
+      try {
+        rangeMatch = engine.matchItineraryRange(photo.takenAt || photo.rawTakenAt, ctx.itineraryRanges);
+      } catch (_rangeErr) {
+        rangeMatch = null;
+      }
+    }
+
+    if (rangeMatch) {
+      var rLat = rangeMatch.lat !== null && rangeMatch.lat !== undefined ? Number(rangeMatch.lat) : null;
+      var rLng = rangeMatch.lng !== null && rangeMatch.lng !== undefined ? Number(rangeMatch.lng) : null;
+      if (!isValidCoords(rLat, rLng) && (rangeMatch.city || rangeMatch.placeName)) {
+        var rCityGeo = matchCityViaGeo(rangeMatch.city || rangeMatch.placeName);
+        if (rCityGeo && isValidCoords(rCityGeo.lat, rCityGeo.lng)) {
+          rLat = rCityGeo.lat;
+          rLng = rCityGeo.lng;
+        }
+      }
+      if (isValidCoords(rLat, rLng)) {
+        var norm2A = normalizePlaceFields(rangeMatch, rLat, rLng);
+        var candidate2A = {
+          lat: rLat,
+          lng: rLng,
+          city: norm2A.city,
+          placeName: norm2A.placeName,
+          subPlace: norm2A.subPlace,
+          region: norm2A.region,
+          country: norm2A.country,
+          countryCode: norm2A.countryCode,
+          code: norm2A.code,
+          flag: norm2A.flag,
+          confidence: 0.96,
+          locationSource: 'itinerary_range',
+          rangeId: rangeMatch.id || null,
+          reasoning: rangeMatch.reasoning || ('Coincide con rango de itinerario' + (norm2A.placeName ? ' (' + norm2A.placeName + ')' : '') + '.'),
+          label: norm2A.placeName
+            ? (norm2A.country ? norm2A.placeName + ', ' + norm2A.country : norm2A.placeName)
+            : 'Rango de itinerario'
+        };
+        var step2A = makeStep(
+          2,
+          'Nivel 2A · Rango de itinerario',
+          'matched',
+          candidate2A.reasoning,
+          {
+            locationSource: 'itinerary_range',
+            rangeId: candidate2A.rangeId,
+            city: candidate2A.city,
+            country: candidate2A.country,
+            confidence: 0.96
+          }
+        );
+        return {
+          resolved: true,
+          needsConfirmation: false,
+          level: 2,
+          status: 'resolved',
+          suspiciousFutureClock: suspiciousFutureClock,
+          candidate: candidate2A,
+          trace: [
+            step1,
+            step2A,
+            skippedStep(3, 'Nivel 3 · Identificación Visual'),
+            skippedStep(4, 'Nivel 4 · Selección Manual')
+          ]
+        };
+      }
+    }
+
     var temporalResult = null;
     if (engine && typeof engine.suggestLocationFromNeighbors === 'function' && photo && photo.takenAt) {
       try {
@@ -646,27 +943,29 @@
       var deltaMinutes = typeof temporalResult.deltaMinutes === 'number'
         ? Math.abs(temporalResult.deltaMinutes)
         : (typeof temporalResult.deltaHours === 'number' ? Math.abs(temporalResult.deltaHours) * 60 : 999);
-      var tempCity = temporalResult.placeName || temporalResult.city || null;
+      var norm2B = normalizePlaceFields(temporalResult, temporalResult.lat, temporalResult.lng);
+      var tempCity = norm2B.placeName || norm2B.city || null;
 
       if (deltaMinutes <= 180) {
         var conf2 = Math.max(0.85, Math.min(0.92, Number((0.92 - (deltaMinutes / 180) * 0.07).toFixed(3))));
         var candidate2 = {
           lat: temporalResult.lat,
           lng: temporalResult.lng,
-          city: tempCity,
+          city: norm2B.city || tempCity,
           placeName: tempCity,
-          region: temporalResult.region || null,
-          country: temporalResult.country || null,
-          countryCode: temporalResult.countryCode || null,
-          code: temporalResult.code || null,
-          flag: temporalResult.flag || null,
+          subPlace: norm2B.subPlace || null,
+          region: norm2B.region || null,
+          country: norm2B.country || null,
+          countryCode: norm2B.countryCode || null,
+          code: norm2B.code || null,
+          flag: norm2B.flag || null,
           confidence: conf2,
           locationSource: 'temporal',
           deltaMinutes: Math.round(deltaMinutes),
           neighborId: temporalResult.sourcePhotoId || temporalResult.neighborId || temporalResult.photoId || null,
           reasoning: temporalResult.reasoning || null,
           label: tempCity
-            ? (temporalResult.country ? tempCity + ', ' + temporalResult.country : tempCity)
+            ? (norm2B.country ? tempCity + ', ' + norm2B.country : tempCity)
             : 'Vecina temporal (' + Math.round(deltaMinutes) + ' min)'
         };
         step2 = makeStep(
@@ -703,20 +1002,21 @@
         var temporalSuggestion = {
           lat: temporalResult.lat,
           lng: temporalResult.lng,
-          city: tempCity,
+          city: norm2B.city || tempCity,
           placeName: tempCity,
-          region: temporalResult.region || null,
-          country: temporalResult.country || null,
-          countryCode: temporalResult.countryCode || null,
-          code: temporalResult.code || null,
-          flag: temporalResult.flag || null,
+          subPlace: norm2B.subPlace || null,
+          region: norm2B.region || null,
+          country: norm2B.country || null,
+          countryCode: norm2B.countryCode || null,
+          code: norm2B.code || null,
+          flag: norm2B.flag || null,
           confidence: sugConf2,
           locationSource: 'temporal',
           deltaMinutes: Math.round(deltaMinutes),
           neighborId: temporalResult.sourcePhotoId || temporalResult.neighborId || temporalResult.photoId || null,
           reasoning: temporalResult.reasoning || null,
           label: tempCity
-            ? (temporalResult.country ? tempCity + ', ' + temporalResult.country : tempCity)
+            ? (norm2B.country ? tempCity + ', ' + norm2B.country : tempCity)
             : 'Vecina temporal (' + Math.round(deltaMinutes) + ' min)'
         };
         if (!bestSuggestion || temporalSuggestion.confidence > bestSuggestion.confidence) {
@@ -764,8 +1064,13 @@
       visionAI: null
     };
 
-    // 3A. Local Visual Similarity
+    // 3A. Local Visual Similarity (threshold >= 0.89 & within 48h when both timestamps valid)
     var sig = (photo && photo.visualSignature) || (ctx.visualData && ctx.visualData.visualSignature) || null;
+    var simThreshold = typeof ctx.visualSimilarityThreshold === 'number' ? ctx.visualSimilarityThreshold : 0.89;
+    var maxSimHours = typeof ctx.visualSimilarityMaxHours === 'number' ? ctx.visualSimilarityMaxHours : 48;
+    var maxSimMs = maxSimHours * 3600 * 1000;
+    var photoTimeMs = parsePhotoTimeMs(photo);
+
     if (Array.isArray(sig) && sig.length === 16) {
       var topSim = 0;
       var topPhoto = null;
@@ -773,39 +1078,54 @@
         var lp = locatedPhotos[li];
         if (!lp || !Array.isArray(lp.visualSignature) || lp.visualSignature.length !== 16) continue;
         if (!isValidCoords(lp.lat, lp.lng)) continue;
+        var lpTimeMs = parsePhotoTimeMs(lp);
+        if (Number.isFinite(photoTimeMs) && Number.isFinite(lpTimeMs)) {
+          if (Math.abs(photoTimeMs - lpTimeMs) > maxSimMs) continue;
+        }
         var sim = cosineSimilarityLocal(sig, lp.visualSignature);
         if (sim > topSim) {
           topSim = sim;
           topPhoto = lp;
         }
       }
-      level3Details.localSimilarity = { topSimilarity: Number(topSim.toFixed(4)), matchedPhotoId: topPhoto ? topPhoto.id : null };
-      if (topSim >= 0.82 && topPhoto) {
+      level3Details.localSimilarity = {
+        topSimilarity: Number(topSim.toFixed(4)),
+        matchedPhotoId: topPhoto ? topPhoto.id : null,
+        threshold: simThreshold,
+        maxHours: maxSimHours
+      };
+      if (topSim >= simThreshold && topPhoto) {
+        var norm3A = normalizePlaceFields(topPhoto, topPhoto.lat, topPhoto.lng);
         visualSuggestions.push({
           lat: topPhoto.lat,
           lng: topPhoto.lng,
-          city: topPhoto.city || null,
-          country: topPhoto.country || null,
-          countryCode: topPhoto.countryCode || null,
+          city: norm3A.city,
+          placeName: norm3A.placeName,
+          subPlace: norm3A.subPlace,
+          region: norm3A.region,
+          country: norm3A.country,
+          countryCode: norm3A.countryCode,
+          code: norm3A.code,
+          flag: norm3A.flag,
           confidence: Number(Math.min(0.84, topSim).toFixed(3)),
           locationSource: 'visual_similarity',
           matchedPhotoId: topPhoto.id,
           similarity: Number(topSim.toFixed(3)),
-          label: topPhoto.city
-            ? (topPhoto.country ? topPhoto.city + ', ' + topPhoto.country : topPhoto.city)
+          label: norm3A.placeName
+            ? (norm3A.country ? norm3A.placeName + ', ' + norm3A.country : norm3A.placeName)
             : 'Similitud visual (' + Math.round(topSim * 100) + '%)'
         });
       }
     }
 
-    // 3B. Optional Client-Side OCR
+    // 3B. Optional Client-Side OCR (spa+eng+ita+fra)
     var ocrImage = (ctx.visualData && (ctx.visualData.fullBlob || ctx.visualData.thumbBlob)) ||
       (ctx.aiThumbBase64 ? (String(ctx.aiThumbBase64).indexOf('data:') === 0 ? ctx.aiThumbBase64 : 'data:image/jpeg;base64,' + ctx.aiThumbBase64) : null);
 
     if (ctx.enableOcr && ocrImage) {
       try {
         var tess = root.Tesseract || await loadTesseract();
-        var ocrRes = await tess.recognize(ocrImage, 'spa+eng');
+        var ocrRes = await tess.recognize(ocrImage, 'spa+eng+ita+fra');
         var ocrText = ocrRes && ocrRes.data ? ocrRes.data.text : '';
         var ocrHit = scanOcrTextForLocation(ocrText);
         level3Details.ocr = {
@@ -814,19 +1134,25 @@
           match: ocrHit
         };
         if (ocrHit) {
+          var norm3B = normalizePlaceFields(ocrHit, ocrHit.lat, ocrHit.lng);
           visualSuggestions.push({
             lat: ocrHit.lat,
             lng: ocrHit.lng,
-            city: ocrHit.city,
-            country: ocrHit.country,
-            countryCode: ocrHit.countryCode,
+            city: norm3B.city,
+            placeName: norm3B.placeName,
+            subPlace: norm3B.subPlace || ocrHit.landmark || null,
+            region: norm3B.region,
+            country: norm3B.country,
+            countryCode: norm3B.countryCode,
+            code: norm3B.code,
+            flag: norm3B.flag,
             landmark: ocrHit.landmark,
             matchedKeyword: ocrHit.matchedKeyword,
             confidence: ocrHit.confidence,
             locationSource: 'ocr',
             label: ocrHit.landmark
-              ? ocrHit.landmark + (ocrHit.city ? ' (' + ocrHit.city + ')' : '')
-              : (ocrHit.city ? ocrHit.city + (ocrHit.country ? ', ' + ocrHit.country : '') : ocrHit.matchedKeyword)
+              ? ocrHit.landmark + (norm3B.city ? ' (' + norm3B.city + ')' : '')
+              : (norm3B.placeName ? norm3B.placeName + (norm3B.country ? ', ' + norm3B.country : '') : ocrHit.matchedKeyword)
           });
         }
       } catch (ocrErr) {
@@ -837,39 +1163,66 @@
     // 3C. Optional Gemini Flash Vision API
     var effectiveGeminiKey = String(ctx.geminiApiKey || getStoredGeminiKey() || '').trim();
     var aiThumb = ctx.aiThumbBase64 || (ctx.visualData && ctx.visualData.aiThumbBase64) || null;
-    if (ctx.enableVisionAI && effectiveGeminiKey && aiThumb) {
-      var aiRes = await queryGeminiVision(aiThumb, effectiveGeminiKey, fetchFn);
-      level3Details.visionAI = aiRes;
-      if (aiRes && !aiRes.error && (aiRes.city || aiRes.landmark || isValidCoords(aiRes.lat, aiRes.lng))) {
-        visualSuggestions.push({
-          lat: aiRes.lat,
-          lng: aiRes.lng,
-          city: aiRes.city,
-          country: aiRes.country,
-          countryCode: null,
-          landmark: aiRes.landmark,
-          visualClues: aiRes.visualClues,
-          confidence: aiRes.confidence,
-          locationSource: 'vision_ai',
-          model: aiRes.model,
-          editable: true,
-          label: aiRes.landmark
-            ? aiRes.landmark + (aiRes.city ? ' · ' + aiRes.city : '')
-            : (aiRes.city ? aiRes.city + (aiRes.country ? ', ' + aiRes.country : '') : 'Sugerencia Gemini Vision')
-        });
+    if (ctx.enableVisionAI) {
+      if (!effectiveGeminiKey || !aiThumb) {
+        level3Details.visionAI = {
+          error: !effectiveGeminiKey
+            ? 'Gemini API Key no configurada.'
+            : 'Miniatura de imagen no disponible para Visión IA.'
+        };
+      } else {
+        var aiRes = await queryGeminiVision(aiThumb, effectiveGeminiKey, fetchFn);
+        if (!aiRes) {
+          level3Details.visionAI = { error: 'Respuesta vacía de Gemini Vision.' };
+        } else {
+          level3Details.visionAI = Object.assign({}, aiRes, { error: aiRes.error || null });
+        }
+        if (aiRes && !aiRes.error && (aiRes.city || aiRes.landmark || isValidCoords(aiRes.lat, aiRes.lng))) {
+          var norm3C = normalizePlaceFields(aiRes, aiRes.lat, aiRes.lng);
+          var visionCand = {
+            lat: hasValidCoords(aiRes.lat, aiRes.lng) ? aiRes.lat : null,
+            lng: hasValidCoords(aiRes.lat, aiRes.lng) ? aiRes.lng : null,
+            city: norm3C.city,
+            placeName: norm3C.placeName,
+            subPlace: norm3C.subPlace || aiRes.landmark || null,
+            region: norm3C.region,
+            country: norm3C.country,
+            countryCode: norm3C.countryCode,
+            code: norm3C.code,
+            flag: norm3C.flag,
+            landmark: aiRes.landmark,
+            visualClues: aiRes.visualClues,
+            confidence: aiRes.confidence,
+            locationSource: 'vision_ai',
+            model: aiRes.model,
+            editable: true,
+            label: aiRes.landmark
+              ? aiRes.landmark + (norm3C.city ? ' · ' + norm3C.city : '')
+              : (norm3C.placeName ? norm3C.placeName + (norm3C.country ? ', ' + norm3C.country : '') : 'Sugerencia Gemini Vision')
+          };
+          visualSuggestions.push(visionCand);
+        }
       }
     }
 
     if (visualSuggestions.length > 0) {
-      // Prefer vision_ai > ocr > visual_similarity if tied, otherwise highest confidence
+      // Highest confidence wins; tie-breaker vision_ai > ocr > visual_similarity
       var sourceWeight = { vision_ai: 3, ocr: 2, visual_similarity: 1 };
       visualSuggestions.sort(function (a, b) {
         var diff = (b.confidence || 0) - (a.confidence || 0);
-        if (Math.abs(diff) > 0.05) return diff;
+        if (Math.abs(diff) > 0.02) return diff;
         return (sourceWeight[b.locationSource] || 0) - (sourceWeight[a.locationSource] || 0);
       });
       var topVisual = visualSuggestions[0];
-      if (!bestSuggestion || topVisual.locationSource === 'vision_ai' || topVisual.confidence > bestSuggestion.confidence) {
+      var canOverrideBest = false;
+      if (!bestSuggestion) {
+        canOverrideBest = true;
+      } else if (topVisual.locationSource === 'vision_ai') {
+        canOverrideBest = topVisual.confidence >= 0.55 && topVisual.confidence >= bestSuggestion.confidence;
+      } else {
+        canOverrideBest = topVisual.confidence > bestSuggestion.confidence;
+      }
+      if (canOverrideBest) {
         bestSuggestion = topVisual;
         bestLevel = 3;
       }
@@ -944,6 +1297,7 @@
 
   var api = {
     detectLocationCascade: detectLocationCascade,
+    scanOcrTextForLocation: scanOcrTextForLocation,
     getStoredGeminiKey: getStoredGeminiKey,
     setStoredGeminiKey: setStoredGeminiKey
   };

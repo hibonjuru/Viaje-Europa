@@ -191,25 +191,85 @@
     };
   }
 
+  function hasValidCoords(latOrItem, lng) {
+    let rawLat;
+    let rawLng;
+    if (latOrItem && typeof latOrItem === 'object' && lng === undefined) {
+      rawLat = latOrItem.lat;
+      rawLng = latOrItem.lng;
+    } else {
+      rawLat = latOrItem;
+      rawLng = lng;
+    }
+    if (
+      rawLat === null ||
+      rawLat === undefined ||
+      rawLat === '' ||
+      rawLng === null ||
+      rawLng === undefined ||
+      rawLng === '' ||
+      typeof rawLat === 'boolean' ||
+      typeof rawLng === 'boolean'
+    ) {
+      return false;
+    }
+    const nLat = Number(rawLat);
+    const nLng = Number(rawLng);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return false;
+    if (Math.abs(nLat) > 90 || Math.abs(nLng) > 180) return false;
+    if (Math.abs(nLat) < 0.0001 && Math.abs(nLng) < 0.0001) return false;
+    return true;
+  }
+
   function resolvePlaceMetadata(lat, lng, candidate) {
-    const placeFromCand = candidate && candidate.placeName ? String(candidate.placeName).trim() : '';
+    const rawPlaceFromCand = candidate && (candidate.placeName || candidate.city)
+      ? String(candidate.placeName || candidate.city).trim()
+      : '';
+    const rawSubFromCand = candidate && candidate.subPlace ? String(candidate.subPlace).trim() : '';
+
+    const normalizedCand =
+      ViajeGeo && typeof ViajeGeo.normalizePlaceResult === 'function' && (rawPlaceFromCand || rawSubFromCand)
+        ? ViajeGeo.normalizePlaceResult({
+            placeName: rawPlaceFromCand,
+            subPlace: rawSubFromCand,
+            region: candidate && candidate.region,
+            country: candidate && candidate.country,
+            countryCode: candidate && candidate.countryCode,
+            code: candidate && candidate.code,
+            flag: candidate && candidate.flag
+          })
+        : null;
+
+    const placeFromCand = normalizedCand ? normalizedCand.placeName : rawPlaceFromCand;
+    const subPlaceFromCand = normalizedCand ? normalizedCand.subPlace : rawSubFromCand;
     const knownByName = placeFromCand && ViajeGeo ? ViajeGeo.findCityByName(placeFromCand) : null;
     const nearest = ViajeGeo ? ViajeGeo.findNearestCity(lat, lng, 85) : null;
     const cityRef = knownByName || (nearest ? nearest.city : null);
 
     const placeName =
       placeFromCand || (cityRef ? cityRef.name : ViajeGeo ? ViajeGeo.formatDMS(lat, lng) : 'Ubicación');
-    const region = (candidate && candidate.region) || (cityRef ? cityRef.region : '');
-    const country = (candidate && candidate.country) || (cityRef ? cityRef.country : '');
-    const countryCode = (candidate && candidate.countryCode) || (cityRef ? cityRef.countryCode : '');
+    let subPlace = subPlaceFromCand;
+    if (subPlace && normalizeStr(subPlace) === normalizeStr(placeName)) {
+      subPlace = '';
+    }
+    const region = (normalizedCand && normalizedCand.region) || (candidate && candidate.region) || (cityRef ? cityRef.region : '');
+    const country = (normalizedCand && normalizedCand.country) || (candidate && candidate.country) || (cityRef ? cityRef.country : '');
+    const countryCode = (normalizedCand && normalizedCand.countryCode) || (candidate && candidate.countryCode) || (cityRef ? cityRef.countryCode : '');
     const code =
+      (normalizedCand && normalizedCand.code) ||
       (candidate && candidate.code) ||
       (cityRef ? cityRef.code : normalizeStr(placeName).replace(/[^a-z]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X'));
     const flag =
+      (normalizedCand && normalizedCand.flag) ||
       (candidate && candidate.flag) ||
       (cityRef ? cityRef.flag : ViajeGeo && countryCode ? ViajeGeo.countryCodeToFlag(countryCode) : '');
 
-    return { placeName, region, country, countryCode, code, flag };
+    return { placeName, subPlace, region, country, countryCode, code, flag };
+  }
+
+  function isHighTrustLocationSource(photo) {
+    if (!photo) return false;
+    return photo.locationSource === 'exif' || photo.locationSource === 'itinerary_range';
   }
 
   function suggestLocationFromNeighbors(photo, locatedPhotos, options) {
@@ -223,19 +283,24 @@
     const pool = (Array.isArray(locatedPhotos) ? locatedPhotos : []).filter((p) => {
       if (!p || p.deletedAt) return false;
       if (photo.id && p.id === photo.id) return false;
-      const lat = Number(p.lat);
-      const lng = Number(p.lng);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
-      return Number.isFinite(parseDateMs(p.takenAt || p.rawTakenAt));
+      if (!hasValidCoords(p)) return false;
+      const t = parseDateMs(p.takenAt || p.rawTakenAt);
+      if (!Number.isFinite(t)) return false;
+      return Math.abs(t - targetMs) <= maxMs;
     });
+
+    if (pool.length === 0) return null;
+
+    const highTrustPool = pool.filter(isHighTrustLocationSource);
+    const activePool = highTrustPool.length > 0 ? highTrustPool : pool;
 
     let before = null;
     let beforeDiff = Infinity;
     let after = null;
     let afterDiff = Infinity;
 
-    for (let i = 0; i < pool.length; i++) {
-      const p = pool[i];
+    for (let i = 0; i < activePool.length; i++) {
+      const p = activePool[i];
       const t = parseDateMs(p.takenAt || p.rawTakenAt);
       const diff = targetMs - t;
       if (diff >= 0 && diff <= maxMs && diff < beforeDiff) {
@@ -275,6 +340,7 @@
           lat,
           lng,
           placeName: meta.placeName,
+          subPlace: meta.subPlace || '',
           region: meta.region,
           country: meta.country,
           countryCode: meta.countryCode,
@@ -302,6 +368,7 @@
       lat,
       lng,
       placeName: meta.placeName,
+      subPlace: meta.subPlace || '',
       region: meta.region,
       country: meta.country,
       countryCode: meta.countryCode,
@@ -314,16 +381,147 @@
     };
   }
 
-  function hasValidCoords(item) {
-    return (
-      item != null &&
-      item.lat != null &&
-      item.lng != null &&
-      item.lat !== '' &&
-      item.lng !== '' &&
-      Number.isFinite(Number(item.lat)) &&
-      Number.isFinite(Number(item.lng))
-    );
+  function matchItineraryRange(takenAt, itineraryRanges = []) {
+    const photoMs = parseDateMs(takenAt);
+    if (!Number.isFinite(photoMs) || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) {
+      return null;
+    }
+
+    let best = null;
+    let bestDuration = Infinity;
+
+    for (let i = 0; i < itineraryRanges.length; i++) {
+      const r = itineraryRanges[i];
+      if (!r || typeof r !== 'object') continue;
+      const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
+      const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
+      const startMs = parseDateMs(startVal);
+      const endMs = parseDateMs(endVal);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
+      if (photoMs < startMs || photoMs > endMs) continue;
+
+      let lat = Number(r.lat);
+      let lng = Number(r.lng);
+      if (!hasValidCoords(lat, lng)) {
+        const lookupName = r.placeName || r.city || r.name || '';
+        const cityRef = lookupName && ViajeGeo ? ViajeGeo.findCityByName(lookupName) : null;
+        if (cityRef && hasValidCoords(cityRef.lat, cityRef.lng)) {
+          lat = cityRef.lat;
+          lng = cityRef.lng;
+        } else {
+          continue;
+        }
+      }
+
+      const duration = endMs - startMs;
+      if (!best || duration < bestDuration) {
+        best = { range: r, lat, lng, startMs, endMs };
+        bestDuration = duration;
+      }
+    }
+
+    if (!best) return null;
+
+    const r = best.range;
+    const rawPlaceName = r.placeName || r.city || r.name || r.label || '';
+    const rawSubPlace = r.subPlace || '';
+    const meta = resolvePlaceMetadata(best.lat, best.lng, {
+      placeName: rawPlaceName,
+      subPlace: rawSubPlace,
+      region: r.region,
+      country: r.country,
+      countryCode: r.countryCode,
+      code: r.code,
+      flag: r.flag
+    });
+
+    return {
+      lat: best.lat,
+      lng: best.lng,
+      placeName: meta.placeName,
+      city: meta.placeName,
+      subPlace: meta.subPlace || '',
+      region: meta.region || '',
+      country: meta.country || '',
+      countryCode: meta.countryCode || '',
+      code: meta.code || '',
+      flag: meta.flag || '',
+      confidence: 0.96,
+      locationSource: 'itinerary_range',
+      rangeId: r.id !== undefined ? r.id : null,
+      reasoning: `Asignado por tramo del itinerario en ${meta.placeName}${meta.subPlace ? ' · ' + meta.subPlace : ''}.`
+    };
+  }
+
+  function msToWallIso(ms) {
+    if (!Number.isFinite(ms)) return '';
+    return new Date(ms).toISOString().slice(0, 19);
+  }
+
+  function deriveRangesFromStops(stops = [], padHours = 1) {
+    if (!Array.isArray(stops) || stops.length === 0) return [];
+    const padMs = Math.max(0, Number(padHours === undefined ? 1 : padHours) || 0) * 3600 * 1000;
+    const drafts = [];
+
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      if (!s || !hasValidCoords(s)) continue;
+      let rawStartMs = Number.isFinite(s.startMs) ? s.startMs : parseDateMs(s.startAt);
+      let rawEndMs = Number.isFinite(s.endMs) ? s.endMs : parseDateMs(s.endAt);
+      if (!Number.isFinite(rawStartMs) && Number.isFinite(rawEndMs)) rawStartMs = rawEndMs;
+      if (!Number.isFinite(rawEndMs) && Number.isFinite(rawStartMs)) rawEndMs = rawStartMs;
+      if (!Number.isFinite(rawStartMs) || !Number.isFinite(rawEndMs)) continue;
+      if (rawEndMs < rawStartMs) rawEndMs = rawStartMs;
+
+      drafts.push({
+        stop: s,
+        rawStartMs,
+        rawEndMs,
+        startMs: rawStartMs - padMs,
+        endMs: rawEndMs + padMs
+      });
+    }
+
+    drafts.sort((a, b) => {
+      if (a.rawStartMs !== b.rawStartMs) return a.rawStartMs - b.rawStartMs;
+      return a.rawEndMs - b.rawEndMs;
+    });
+
+    for (let i = 0; i < drafts.length - 1; i++) {
+      const cur = drafts[i];
+      const next = drafts[i + 1];
+      if (cur.endMs > next.startMs) {
+        const midpoint = Math.floor((cur.rawEndMs + next.rawStartMs) / 2);
+        const clamped = Math.max(cur.startMs, Math.min(next.endMs, midpoint));
+        cur.endMs = clamped;
+        next.startMs = clamped;
+      }
+    }
+
+    return drafts.map((d, idx) => {
+      const s = d.stop;
+      const subPlace =
+        Array.isArray(s.subPlaces) && s.subPlaces.length > 0
+          ? s.subPlaces[0]
+          : (s.subPlace || '');
+      return {
+        id: s.key ? `range-${s.key}` : `range-${idx + 1}`,
+        stopKey: s.key || null,
+        placeName: s.placeName || s.title || '',
+        subPlace,
+        region: s.region || '',
+        country: s.country || '',
+        countryCode: s.countryCode || '',
+        code: s.code || '',
+        flag: s.flag || '',
+        lat: Number(s.lat),
+        lng: Number(s.lng),
+        startAt: msToWallIso(d.startMs),
+        endAt: msToWallIso(d.endMs),
+        startMs: d.startMs,
+        endMs: d.endMs
+      };
+    });
   }
 
   function buildJourney(params) {
@@ -348,15 +546,43 @@
       }
     }
 
+    function normalizeTimelinePlace(itemObj) {
+      const rawName = itemObj.placeName || itemObj.city || '';
+      const rawSub = itemObj.subPlace || '';
+      if (ViajeGeo && typeof ViajeGeo.normalizePlaceResult === 'function' && (rawName || rawSub)) {
+        return ViajeGeo.normalizePlaceResult({
+          placeName: rawName,
+          subPlace: rawSub,
+          region: itemObj.region,
+          country: itemObj.country,
+          countryCode: itemObj.countryCode,
+          code: itemObj.code,
+          flag: itemObj.flag
+        });
+      }
+      return {
+        placeName: rawName,
+        subPlace: rawSub,
+        region: itemObj.region || '',
+        country: itemObj.country || '',
+        countryCode: itemObj.countryCode || '',
+        code: itemObj.code || '',
+        flag: itemObj.flag || ''
+      };
+    }
+
     const timelineItems = [];
     for (let i = 0; i < locatedPhotos.length; i++) {
       const p = locatedPhotos[i];
+      const normPlace = normalizeTimelinePlace(p);
       timelineItems.push({
         kind: 'photo',
         data: p,
         lat: Number(p.lat),
         lng: Number(p.lng),
-        placeName: p.placeName || '',
+        placeName: normPlace.placeName || '',
+        subPlace: normPlace.subPlace || '',
+        normMeta: normPlace,
         timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
         iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
         seq: i
@@ -367,12 +593,15 @@
     for (let i = 0; i < activeNotes.length; i++) {
       const n = activeNotes[i];
       if (hasValidCoords(n)) {
+        const normPlace = normalizeTimelinePlace(n);
         timelineItems.push({
           kind: 'note',
           data: n,
           lat: Number(n.lat),
           lng: Number(n.lng),
-          placeName: n.placeName || '',
+          placeName: normPlace.placeName || '',
+          subPlace: normPlace.subPlace || '',
+          normMeta: normPlace,
           timeMs: parseDateMs(n.takenAt || n.createdAt),
           iso: n.takenAt || n.createdAt || '',
           seq: locatedPhotos.length + i
@@ -440,14 +669,15 @@
       const lat = Number(cluster.centroidLat.toFixed(6));
       const lng = Number(cluster.centroidLng.toFixed(6));
 
-      // Pick dominant place metadata from items
+      // Pick dominant normalized place metadata from items
       const counts = new Map();
       let bestCandidate = null;
       for (let i = 0; i < cluster.items.length; i++) {
-        const d = cluster.items[i].data;
-        if (d.placeName) {
-          const k = normalizeStr(d.placeName);
-          const prev = counts.get(k) || { count: 0, sample: d };
+        const it = cluster.items[i];
+        const candMeta = it.normMeta && it.normMeta.placeName ? it.normMeta : it.data;
+        if (candMeta && candMeta.placeName) {
+          const k = normalizeStr(candMeta.placeName);
+          const prev = counts.get(k) || { count: 0, sample: candMeta };
           prev.count += 1;
           counts.set(k, prev);
           if (!bestCandidate || prev.count > bestCandidate.count) {
@@ -462,6 +692,19 @@
       const key = `${baseSlug}-${occurrenceBySlug[baseSlug]}`;
 
       const override = stopOverrides[key] || stopOverrides[indexLabel] || {};
+
+      const subPlaces = [];
+      const seenSubPlaces = new Set();
+      const metaPlaceNorm = normalizeStr(meta.placeName);
+      for (let i = 0; i < cluster.items.length; i++) {
+        const it = cluster.items[i];
+        const sp = it.subPlace ? String(it.subPlace).trim() : '';
+        if (!sp) continue;
+        const spNorm = normalizeStr(sp);
+        if (!spNorm || spNorm === metaPlaceNorm || seenSubPlaces.has(spNorm)) continue;
+        seenSubPlaces.add(spNorm);
+        subPlaces.push(sp);
+      }
 
       const stopPhotos = [];
       const stopNotes = [];
@@ -502,6 +745,7 @@
         indexLabel,
         key,
         placeName: meta.placeName,
+        subPlaces,
         title,
         customTitle: override.customTitle || null,
         region: meta.region,
@@ -1158,13 +1402,17 @@
   const api = {
     TRANSPORT_MODES,
     inferTransportMode,
+    parseDateMs,
     buildPhotoFingerprint,
     computeClockDeltaMs,
     formatDeltaHuman,
     isSuspiciousFutureDate,
     applyClockOffsetToPhotos,
     revertClockOffsetForCamera,
+    hasValidCoords,
     suggestLocationFromNeighbors,
+    matchItineraryRange,
+    deriveRangesFromStops,
     buildJourney,
     sanitizeTripForReadOnly,
     createSampleTripData
