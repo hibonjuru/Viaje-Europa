@@ -783,10 +783,20 @@
         const candBounds = getRangeTimeBounds(cand);
         if (!candBounds) continue;
 
-        if (candBounds.startMs <= refStartMs && candBounds.endMs > refEndMs) {
-          if (Number.isFinite(stopEndMs) && candBounds.endMs <= stopEndMs) continue;
+        if (candBounds.startMs <= refStartMs && candBounds.endMs >= refEndMs) {
+          if (childRange && refStartMs === candBounds.endMs) continue;
+          if (Number.isFinite(stopEndMs) && candBounds.endMs < stopEndMs) continue;
           const coords = resolveRangeCoords(cand, itineraryRanges, 0);
           if (!coords) continue;
+          if (ViajeGeo) {
+            const refCoords = hasValidCoords(stop)
+              ? { lat: Number(stop.lat), lng: Number(stop.lng) }
+              : (childRange ? resolveRangeCoords(childRange, itineraryRanges, 0) : null);
+            if (refCoords && hasValidCoords(refCoords)) {
+              const distKm = ViajeGeo.distanceKm(refCoords, coords);
+              if (Number.isFinite(distKm) && distKm > 120) continue;
+            }
+          }
           if (!bestParent || candBounds.duration < bestBounds.duration) {
             bestParent = cand;
             bestBounds = candBounds;
@@ -1288,10 +1298,152 @@
       }
     }
 
-    const excursionInfoByStopObj = new Map();
+    const rawExInfoByStop = new Map();
     for (let i = 0; i < stops.length; i++) {
       const s = stops[i];
       const exInfo = findExcursionParentForStop(s, itineraryRanges, rangeById);
+      if (exInfo && exInfo.parentMeta && exInfo.parentRange) {
+        s.isExcursion = true;
+        s.parentStopName = exInfo.parentMeta.placeName;
+        s.parentRangeId = exInfo.parentRange.id != null ? exInfo.parentRange.id : null;
+        rawExInfoByStop.set(s, exInfo);
+      }
+    }
+
+    // Ensure every excursion stop has its base stop immediately before it (or earlier in the same parent range window)
+    let reorderIdx = 0;
+    while (reorderIdx < stops.length) {
+      const exStop = stops[reorderIdx];
+      const exInfo = rawExInfoByStop.get(exStop);
+      if (!exInfo) {
+        reorderIdx += 1;
+        continue;
+      }
+
+      const parentRange = exInfo.parentRange;
+      const parentMeta = exInfo.parentMeta;
+      const parentNorm = normalizeStr(parentMeta.placeName);
+      const parentBounds = exInfo.parentBounds || getRangeTimeBounds(parentRange);
+
+      const isStopInParentWindow = (cand) => {
+        if (!cand || cand.isExcursion || normalizeStr(cand.placeName) !== parentNorm) return false;
+        if (!parentBounds) return true;
+        const cStart = Number.isFinite(cand.startMs) ? cand.startMs : parseDateMs(cand.startAt);
+        const cEnd = Number.isFinite(cand.endMs) ? cand.endMs : cStart;
+        if (!Number.isFinite(cStart)) return true;
+        const effEnd = Number.isFinite(cEnd) ? cEnd : cStart;
+        return effEnd >= parentBounds.startMs && cStart <= parentBounds.endMs;
+      };
+
+      let hasEarlierBase = false;
+      for (let j = reorderIdx - 1; j >= 0; j--) {
+        if (isStopInParentWindow(stops[j])) {
+          hasEarlierBase = true;
+          break;
+        }
+        // Also treat an immediately preceding same-place base stop (only separated by excursions of this parent) as base
+        const candEx = rawExInfoByStop.get(stops[j]);
+        if (candEx && candEx.parentMeta && normalizeStr(candEx.parentMeta.placeName) === parentNorm) {
+          continue;
+        }
+        if (!stops[j].isExcursion && normalizeStr(stops[j].placeName) === parentNorm) {
+          hasEarlierBase = true;
+        }
+        break;
+      }
+
+      if (hasEarlierBase) {
+        reorderIdx += 1;
+        continue;
+      }
+
+      let laterBaseIdx = -1;
+      for (let k = reorderIdx + 1; k < stops.length; k++) {
+        if (isStopInParentWindow(stops[k])) {
+          laterBaseIdx = k;
+          break;
+        }
+      }
+
+      if (laterBaseIdx !== -1) {
+        // Case A: Move later base stop immediately before exStop
+        const baseStop = stops.splice(laterBaseIdx, 1)[0];
+        const rangeStartMs = parentBounds ? parentBounds.startMs : parseDateMs(parentRange.startAt);
+        const baseStartMs = Number.isFinite(baseStop.startMs) ? baseStop.startMs : parseDateMs(baseStop.startAt);
+        if (Number.isFinite(rangeStartMs) && (!Number.isFinite(baseStartMs) || rangeStartMs < baseStartMs)) {
+          baseStop.startMs = rangeStartMs;
+          baseStop.startAt = (parentBounds && parentBounds.startAt) || parentRange.startAt || msToWallIso(rangeStartMs);
+        }
+        stops.splice(reorderIdx, 0, baseStop);
+        reorderIdx += 2;
+        continue;
+      }
+
+      // Case B: 0 photos in base stop -> insert lightweight range-base stop before exStop
+      const pCoords = exInfo.parentCoords || resolveRangeCoords(parentRange, itineraryRanges, 0);
+      if (pCoords) {
+        const pLat = Number(pCoords.lat.toFixed(6));
+        const pLng = Number(pCoords.lng.toFixed(6));
+        const rawStartMs = parentBounds ? parentBounds.startMs : parseDateMs(parentRange.startAt);
+        const rawEndMs = parentBounds ? parentBounds.endMs : parseDateMs(parentRange.endAt);
+        const baseStop = {
+          index: 0,
+          indexLabel: '',
+          key: '',
+          placeName: parentMeta.placeName,
+          subPlaces: [],
+          subDestinations: [],
+          title: parentMeta.placeName,
+          customTitle: null,
+          region: parentMeta.region || '',
+          country: parentMeta.country || '',
+          countryCode: parentMeta.countryCode || '',
+          code: parentMeta.code || '',
+          flag: parentMeta.flag || '',
+          lat: pLat,
+          lng: pLng,
+          dms: ViajeGeo ? ViajeGeo.formatDMS(pLat, pLng) : '',
+          startAt: (parentBounds && parentBounds.startAt) || parentRange.startAt || '',
+          endAt: (parentBounds && parentBounds.endAt) || parentRange.endAt || '',
+          startMs: Number.isFinite(rawStartMs) ? rawStartMs : null,
+          endMs: Number.isFinite(rawEndMs) ? rawEndMs : null,
+          photos: [],
+          notes: [],
+          coverPhotoId: null,
+          nextTransportOverride: null,
+          isRangeBase: true
+        };
+        stops.splice(reorderIdx, 0, baseStop);
+        reorderIdx += 2;
+        continue;
+      }
+
+      reorderIdx += 1;
+    }
+
+    // Re-index stops cleanly after any base-before-excursion reordering/insertions
+    const reindexOccurrenceBySlug = {};
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      const index = i + 1;
+      const indexLabel = String(index).padStart(2, '0');
+      const baseSlug = slugify(s.placeName);
+      reindexOccurrenceBySlug[baseSlug] = (reindexOccurrenceBySlug[baseSlug] || 0) + 1;
+      const key = `${baseSlug}-${reindexOccurrenceBySlug[baseSlug]}`;
+      s.index = index;
+      s.indexLabel = indexLabel;
+      s.key = key;
+
+      const override = stopOverrides[key] || stopOverrides[indexLabel] || {};
+      s.customTitle = override.customTitle || null;
+      s.title = override.customTitle ? String(override.customTitle).trim() : s.placeName;
+      s.nextTransportOverride = override.nextTransport || null;
+    }
+
+    const excursionInfoByStopObj = new Map();
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      const exInfo = rawExInfoByStop.get(s);
       if (exInfo && exInfo.parentMeta && exInfo.parentRange) {
         const parentNorm = normalizeStr(exInfo.parentMeta.placeName);
         let baseStop = null;

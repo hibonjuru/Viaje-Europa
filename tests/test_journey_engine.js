@@ -2164,6 +2164,190 @@ test('journey-engine: arrivalTransport on itineraryRanges and stableLegKey in st
   assert.strictEqual(segLondresParis.transport, 'train');
 });
 
+test('journey-engine: excursion Colonia inside Düsseldorf range always places Düsseldorf before Colonia (Case A & Case B)', () => {
+  const ranges = [
+    {
+      id: 'r-londres',
+      placeName: 'Londres',
+      country: 'Reino Unido',
+      countryCode: 'GB',
+      lat: 51.5074,
+      lng: -0.1278,
+      startAt: '2026-12-15T00:00:00',
+      endAt: '2026-12-21T15:04:00'
+    },
+    {
+      id: 'r-dusseldorf',
+      placeName: 'Düsseldorf',
+      country: 'Alemania',
+      countryCode: 'DE',
+      lat: 51.2277,
+      lng: 6.7735,
+      startAt: '2026-12-21T21:30:00',
+      endAt: '2026-12-26T00:40:00',
+      arrivalTransport: 'flight'
+    },
+    {
+      id: 'r-roma',
+      placeName: 'Roma',
+      country: 'Italia',
+      countryCode: 'IT',
+      lat: 41.9028,
+      lng: 12.4964,
+      startAt: '2026-12-26T18:20:00',
+      endAt: '2027-01-03T23:59:59',
+      arrivalTransport: 'flight'
+    }
+  ];
+
+  const photoLondres = {
+    id: 'p-lon',
+    takenAt: '2026-12-18T12:00:00',
+    lat: 51.5074,
+    lng: -0.1278,
+    placeName: 'Londres',
+    country: 'Reino Unido',
+    countryCode: 'GB',
+    locationSource: 'exif'
+  };
+  const photoColonia = {
+    id: 'p-cgn',
+    takenAt: '2026-12-22T14:00:00',
+    lat: 50.9375,
+    lng: 6.9603,
+    placeName: 'Colonia',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'exif'
+  };
+  const photoDusseldorf = {
+    id: 'p-dus',
+    takenAt: '2026-12-24T19:00:00',
+    lat: 51.2277,
+    lng: 6.7735,
+    placeName: 'Düsseldorf',
+    country: 'Alemania',
+    countryCode: 'DE',
+    locationSource: 'exif'
+  };
+  const photoRoma = {
+    id: 'p-rom',
+    takenAt: '2026-12-27T10:00:00',
+    lat: 41.9028,
+    lng: 12.4964,
+    placeName: 'Roma',
+    country: 'Italia',
+    countryCode: 'IT',
+    locationSource: 'exif'
+  };
+
+  // Case A: Colonia photo (22 dic) is BEFORE first Düsseldorf photo (24 dic), with NO separate Colonia range
+  const journeyA = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
+    photos: [photoLondres, photoColonia, photoDusseldorf, photoRoma]
+  });
+
+  assert.deepStrictEqual(
+    journeyA.stops.map((s) => s.placeName),
+    ['Londres', 'Düsseldorf', 'Colonia', 'Roma']
+  );
+  assert.deepStrictEqual(
+    journeyA.stops.map((s) => s.indexLabel),
+    ['01', '02', '03', '04']
+  );
+  assert.deepStrictEqual(
+    journeyA.stops.map((s) => s.key),
+    ['londres-1', 'dusseldorf-1', 'colonia-1', 'roma-1']
+  );
+
+  assert.strictEqual(journeyA.stops[1].startAt, '2026-12-21T21:30:00');
+  assert.strictEqual(journeyA.stops[1].photos.length, 1);
+  assert.strictEqual(journeyA.stops[2].isExcursion, true);
+  assert.strictEqual(journeyA.stops[2].parentStopName, 'Düsseldorf');
+  assert.strictEqual(journeyA.stops[2].parentRangeId, 'r-dusseldorf');
+  assert.strictEqual(journeyA.stops[2].parentStopKey, 'dusseldorf-1');
+
+  assert.strictEqual(journeyA.segments.length, 4);
+  assert.strictEqual(journeyA.segments[0].fromPlaceName, 'Londres');
+  assert.strictEqual(journeyA.segments[0].toPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyA.segments[0].transport, 'flight');
+
+  assert.strictEqual(journeyA.segments[1].fromPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyA.segments[1].toPlaceName, 'Colonia');
+  assert.ok(!journeyA.segments[1].isReturnArc);
+
+  assert.strictEqual(journeyA.segments[2].fromPlaceName, 'Colonia');
+  assert.strictEqual(journeyA.segments[2].toPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyA.segments[2].isReturnArc, true);
+
+  assert.strictEqual(journeyA.segments[3].fromPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyA.segments[3].toPlaceName, 'Roma');
+  assert.strictEqual(journeyA.segments[3].transport, 'flight');
+  assert.strictEqual(journeyA.segments[3].fromBaseStop, 'Düsseldorf');
+
+  // Case B: 0 photos in Düsseldorf, only Colonia (22 dic) inside Düsseldorf range
+  const journeyB = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
+    photos: [photoLondres, photoColonia, photoRoma]
+  });
+
+  assert.deepStrictEqual(
+    journeyB.stops.map((s) => s.placeName),
+    ['Londres', 'Düsseldorf', 'Colonia', 'Roma']
+  );
+  assert.deepStrictEqual(
+    journeyB.stops.map((s) => s.key),
+    ['londres-1', 'dusseldorf-1', 'colonia-1', 'roma-1']
+  );
+  assert.strictEqual(journeyB.stops[1].isRangeBase, true);
+  assert.strictEqual(journeyB.stops[1].photos.length, 0);
+  assert.strictEqual(journeyB.stops[1].notes.length, 0);
+  assert.strictEqual(journeyB.stops[1].startAt, '2026-12-21T21:30:00');
+  assert.strictEqual(journeyB.stops[1].endAt, '2026-12-26T00:40:00');
+  assert.strictEqual(journeyB.stops[2].isExcursion, true);
+  assert.strictEqual(journeyB.stops[2].parentStopName, 'Düsseldorf');
+  assert.strictEqual(journeyB.stops[2].parentStopKey, 'dusseldorf-1');
+
+  assert.strictEqual(journeyB.segments.length, 4);
+  assert.strictEqual(journeyB.segments[0].fromPlaceName, 'Londres');
+  assert.strictEqual(journeyB.segments[0].toPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyB.segments[0].transport, 'flight');
+  assert.strictEqual(journeyB.segments[1].fromPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyB.segments[1].toPlaceName, 'Colonia');
+  assert.strictEqual(journeyB.segments[2].fromPlaceName, 'Colonia');
+  assert.strictEqual(journeyB.segments[2].toPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyB.segments[2].isReturnArc, true);
+  assert.strictEqual(journeyB.segments[3].fromPlaceName, 'Düsseldorf');
+  assert.strictEqual(journeyB.segments[3].toPlaceName, 'Roma');
+  assert.strictEqual(journeyB.segments[3].transport, 'flight');
+  assert.strictEqual(journeyB.segments[3].fromBaseStop, 'Düsseldorf');
+
+  // Guard: a far-away photo (> 120 km, e.g. París ~410 km from Düsseldorf) without its own range is NOT treated as an excursion
+  const journeyFar = ViajeEngine.buildJourney({
+    itineraryRanges: ranges,
+    photos: [
+      photoLondres,
+      {
+        id: 'p-par-far',
+        takenAt: '2026-12-22T14:00:00',
+        lat: 48.8566,
+        lng: 2.3522,
+        placeName: 'París',
+        country: 'Francia',
+        countryCode: 'FR',
+        locationSource: 'exif'
+      },
+      photoDusseldorf,
+      photoRoma
+    ]
+  });
+  assert.deepStrictEqual(
+    journeyFar.stops.map((s) => s.placeName),
+    ['Londres', 'París', 'Düsseldorf', 'Roma']
+  );
+  assert.ok(!journeyFar.stops[1].isExcursion);
+});
+
 // ============================================================================
 // Runner
 // ============================================================================
