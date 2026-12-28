@@ -24,7 +24,8 @@
     trash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
     edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
     star: '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
-    clock: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
+    clock: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+    chevronDown: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>'
   };
 
   const MONTHS_ES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
@@ -37,6 +38,9 @@
     cameraClockOffsets: {},
     journey: null,
     activeStopKey: null,
+    railView: 'chrono', // 'chrono' | 'country'
+    collapsedCountries: new Set(),
+    journalSubFilter: { stopKey: null, value: 'ALL' },
     mobileView: 'map', // 'map' | 'route' | 'journal'
     desktopPanels: { rail: true, journal: true },
     palette: 'editorial',
@@ -52,6 +56,8 @@
     pickContext: null,        // { mode: 'pending'|'relocate'|'checkpoint', photoId, returnModal }
     checkpointCoords: null,   // { lat, lng, placeName, region, country, countryCode, code, flag }
     rangeDraftCity: null,
+    editingRangeId: null,
+    suggestedParentRange: null,
     toastTimer: null
   };
 
@@ -501,10 +507,61 @@
     card.hidden = !isEmpty || isReadOnly();
   }
 
+  function groupStopsByCountryFallback(stops) {
+    const groups = new Map();
+    for (const s of (stops || [])) {
+      const country = s.country || s.region || 'Otros destinos';
+      const key = (s.countryCode || country).toUpperCase();
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key,
+          country,
+          countryCode: s.countryCode || '',
+          flag: s.flag || '',
+          stops: []
+        });
+      }
+      groups.get(key).stops.push(s);
+    }
+    return Array.from(groups.values());
+  }
+
+  function renderStopItemHtml(s, showCountryInSub) {
+    const thumbHtml = s.coverThumbUrl
+      ? `<img class="stop-thumb-sm" src="${escapeHtml(s.coverThumbUrl)}" alt="" loading="lazy" />`
+      : `<div class="stop-thumb-sm stop-thumb-fallback">${escapeHtml(s.indexLabel)}</div>`;
+    const photoCount = Array.isArray(s.photos) ? s.photos.length : 0;
+    const subParts = [];
+    if (showCountryInSub) {
+      subParts.push(s.country || s.region || 'Ruta');
+    }
+    if (s.dateLabel) subParts.push(s.dateLabel);
+    if (!showCountryInSub && photoCount > 0) {
+      subParts.push(`${photoCount} ${photoCount === 1 ? 'foto' : 'fotos'}`);
+    }
+
+    return `
+      <div class="stop-item ${s.key === state.activeStopKey ? 'active' : ''}" data-stop-key="${escapeHtml(s.key)}">
+        <div class="stop-num">${escapeHtml(s.indexLabel)}</div>
+        ${thumbHtml}
+        <div class="stop-info">
+          <div class="stop-city">${escapeHtml(s.title)}</div>
+          <div class="stop-sub">${escapeHtml(subParts.join(' · ') || 'Ruta')}</div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderRail() {
     const el = $('rail-list');
     if (!el) return;
     const stops = state.journey ? state.journey.stops : [];
+
+    document.querySelectorAll('#rail-view-switch [data-rail-view]').forEach((btn) => {
+      const isAct = btn.dataset.railView === state.railView;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
 
     if (stops.length === 0) {
       el.innerHTML = `
@@ -516,30 +573,70 @@
       return;
     }
 
-    el.innerHTML = stops.map((s) => {
-      const leg = s.nextLeg;
-      const legColor = leg ? `var(--route-${leg.mode}, var(--accent))` : '';
-      const thumbHtml = s.coverThumbUrl
-        ? `<img class="stop-thumb-sm" src="${escapeHtml(s.coverThumbUrl)}" alt="" loading="lazy" />`
-        : `<div class="stop-thumb-sm stop-thumb-fallback">${escapeHtml(s.indexLabel)}</div>`;
+    if (state.railView === 'country') {
+      const segments = state.journey ? state.journey.segments : [];
+      const rawGroups = (global.ViajeEngine && typeof global.ViajeEngine.groupStopsByCountry === 'function')
+        ? global.ViajeEngine.groupStopsByCountry(stops, segments)
+        : groupStopsByCountryFallback(stops);
 
-      return `
-        <div class="stop-item ${s.key === state.activeStopKey ? 'active' : ''}" data-stop-key="${escapeHtml(s.key)}">
-          <div class="stop-num">${escapeHtml(s.indexLabel)}</div>
-          ${thumbHtml}
-          <div class="stop-info">
-            <div class="stop-city">${escapeHtml(s.title)}</div>
-            <div class="stop-sub">${escapeHtml(s.country || s.region || 'Ruta')} · ${escapeHtml(s.dateLabel)}</div>
-          </div>
-        </div>
-        ${leg ? `
-          <div class="leg-connector">
-            <div class="leg-line" style="background:${legColor}"></div>
-            <span class="leg-pill" style="color:${legColor}">${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)} · ${leg.km.toLocaleString('es-CL')} km</span></span>
-          </div>
-        ` : ''}
-      `;
-    }).join('');
+      el.innerHTML = rawGroups.map((g, idx) => {
+        const groupStops = Array.isArray(g.stops)
+          ? g.stops.map((item) => (typeof item === 'string' ? stops.find((st) => st.key === item) : item)).filter(Boolean)
+          : [];
+        const countryName = g.country || g.name || 'Otros destinos';
+        const countryKey = String(g.key || `${g.countryCode || countryName}::${idx}`);
+        const flag = g.flag || (groupStops[0] && groupStops[0].flag) || '';
+        const stopCount = Number.isFinite(g.stopCount) ? g.stopCount : groupStops.length;
+        const photoCount = Number.isFinite(g.photoCount)
+          ? g.photoCount
+          : groupStops.reduce((sum, st) => sum + (Array.isArray(st.photos) ? st.photos.length : 0), 0);
+        const isCollapsed = state.collapsedCountries.has(countryKey);
+
+        return `
+          <section class="country-chapter ${isCollapsed ? 'is-collapsed' : ''}">
+            <button class="country-chapter-head" type="button" data-toggle-country="${escapeHtml(countryKey)}" aria-expanded="${!isCollapsed}">
+              <div class="country-chapter-info">
+                <div class="country-chapter-title">
+                  ${flag ? `<span>${escapeHtml(flag)}</span>` : ''}
+                  <span class="country-chapter-name">${escapeHtml(countryName)}</span>
+                </div>
+                <div class="country-chapter-meta">${stopCount} ${stopCount === 1 ? 'parada' : 'paradas'} · ${photoCount} ${photoCount === 1 ? 'foto' : 'fotos'}</div>
+              </div>
+              <span class="country-chapter-chevron" aria-hidden="true">${ICONS.chevronDown}</span>
+            </button>
+            <div class="country-chapter-stops" ${isCollapsed ? 'hidden' : ''}>
+              ${groupStops.map((s) => renderStopItemHtml(s, false)).join('')}
+            </div>
+          </section>
+        `;
+      }).join('');
+
+      el.querySelectorAll('[data-toggle-country]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.toggleCountry;
+          if (state.collapsedCountries.has(key)) {
+            state.collapsedCountries.delete(key);
+          } else {
+            state.collapsedCountries.add(key);
+          }
+          renderRail();
+        });
+      });
+    } else {
+      el.innerHTML = stops.map((s) => {
+        const leg = s.nextLeg;
+        const legColor = leg ? `var(--route-${leg.mode}, var(--accent))` : '';
+        return `
+          ${renderStopItemHtml(s, true)}
+          ${leg ? `
+            <div class="leg-connector">
+              <div class="leg-line" style="background:${legColor}"></div>
+              <span class="leg-pill" style="color:${legColor}">${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)} · ${leg.km.toLocaleString('es-CL')} km</span></span>
+            </div>
+          ` : ''}
+        `;
+      }).join('');
+    }
 
     el.querySelectorAll('[data-stop-key]').forEach((row) => {
       row.addEventListener('click', () => {
@@ -582,6 +679,100 @@
     peekEl.classList.toggle('hidden-peek', shouldHide);
   }
 
+  function buildJournalSubDestFilters(stop) {
+    if (!stop || !Array.isArray(stop.photos) || stop.photos.length === 0) return [];
+    const norm = (v) => (global.ViajeGeo && typeof global.ViajeGeo.normalizeText === 'function')
+      ? global.ViajeGeo.normalizeText(v)
+      : String(v || '').trim().toLowerCase();
+    const stopPlace = stop.placeName || stop.title || 'Ciudad';
+    const stopPlaceNorm = norm(stopPlace);
+    const mainLabel = `${stopPlace} ciudad`;
+
+    if (Array.isArray(stop.subDestinations) && stop.subDestinations.length > 0) {
+      const chips = [];
+      const seenKeys = new Set();
+      stop.subDestinations.forEach((entry, idx) => {
+        if (!entry) return;
+        const isStr = typeof entry === 'string';
+        const label = isStr ? entry.trim() : String(entry.label || entry.name || entry.subPlace || entry.key || '').trim();
+        if (!label) return;
+        const rawKey = isStr ? label : String(entry.key || entry.id || label);
+        const key = `sd:${rawKey}:${idx}`;
+        if (seenKeys.has(norm(label))) return;
+        seenKeys.add(norm(label));
+
+        const isMainEntry = !isStr && Boolean(entry.isMain || entry.isPrimary || entry.isCityCenter);
+        const labelNorm = norm(label);
+        const subNorm = !isStr && entry.subPlace ? norm(entry.subPlace) : labelNorm;
+        let matchFn;
+        if (!isStr && Array.isArray(entry.photoIds)) {
+          const idSet = new Set(entry.photoIds);
+          matchFn = (p) => idSet.has(p.id);
+        } else if (isMainEntry || labelNorm === norm(mainLabel) || labelNorm === stopPlaceNorm) {
+          matchFn = (p) => !p.subPlace || norm(p.subPlace) === stopPlaceNorm || norm(p.subPlace) === labelNorm;
+        } else {
+          matchFn = (p) => norm(p.subPlace) === subNorm || norm(p.placeName) === subNorm;
+        }
+
+        const matchedCount = stop.photos.filter(matchFn).length;
+        const count = !isStr && Number.isFinite(Number(entry.count ?? entry.photoCount))
+          ? Number(entry.count ?? entry.photoCount)
+          : matchedCount;
+        if (count > 0) {
+          chips.push({ key, label, count, matchFn });
+        }
+      });
+
+      const unmatchedPhotos = stop.photos.filter((p) => !chips.some((c) => c.matchFn(p)));
+      if (chips.length === 1 && unmatchedPhotos.length > 0) {
+        const prevMatchers = chips.slice();
+        chips.unshift({
+          key: '__MAIN__',
+          label: mainLabel,
+          count: unmatchedPhotos.length,
+          matchFn: (p) => !prevMatchers.some((c) => c.matchFn(p))
+        });
+      }
+      return chips.length >= 2 ? chips : [];
+    }
+
+    const mainPhotos = [];
+    const subGroups = new Map();
+    for (const p of stop.photos) {
+      const sp = p && p.subPlace ? String(p.subPlace).trim() : '';
+      const spNorm = norm(sp);
+      if (!sp || spNorm === stopPlaceNorm) {
+        mainPhotos.push(p);
+      } else {
+        if (!subGroups.has(spNorm)) {
+          subGroups.set(spNorm, { key: `sub:${spNorm}`, label: sp, count: 0, spNorm });
+        }
+        subGroups.get(spNorm).count += 1;
+      }
+    }
+
+    if (subGroups.size === 0) return [];
+
+    const chips = [];
+    if (mainPhotos.length > 0) {
+      chips.push({
+        key: '__MAIN__',
+        label: mainLabel,
+        count: mainPhotos.length,
+        matchFn: (p) => !p.subPlace || norm(p.subPlace) === stopPlaceNorm
+      });
+    }
+    for (const grp of subGroups.values()) {
+      chips.push({
+        key: grp.key,
+        label: grp.label,
+        count: grp.count,
+        matchFn: (p) => norm(p.subPlace) === grp.spNorm
+      });
+    }
+    return chips.length >= 2 ? chips : [];
+  }
+
   function renderJournal() {
     const box = $('journal-content');
     if (!box) return;
@@ -610,6 +801,17 @@
     const visibleNotes = readOnly ? s.notes.filter((n) => !n.isPrivate && !n.private) : s.notes;
     const nextSeg = state.journey.segments.find((seg) => seg.fromKey === s.key) || null;
     const currentTransport = (state.stopOverrides[s.key] && state.stopOverrides[s.key].nextTransport) || (nextSeg ? nextSeg.transport : '');
+
+    const subFilters = buildJournalSubDestFilters(s);
+    if (state.journalSubFilter.stopKey !== s.key) {
+      state.journalSubFilter = { stopKey: s.key, value: 'ALL' };
+    }
+    const activeChip = subFilters.find((f) => f.key === state.journalSubFilter.value) || null;
+    const activeFilterKey = activeChip ? activeChip.key : 'ALL';
+    if (!activeChip && state.journalSubFilter.value !== 'ALL') {
+      state.journalSubFilter.value = 'ALL';
+    }
+    const filteredPhotos = activeChip ? s.photos.filter(activeChip.matchFn) : s.photos;
 
     box.innerHTML = `
       <div class="stop-hero">
@@ -708,11 +910,25 @@
       <div class="journal-section">
         <div class="section-head">
           <span class="eyebrow">Hoja de Contacto</span>
-          <span class="eyebrow">${s.photos.length} captura(s)</span>
+          <span class="eyebrow">${activeFilterKey !== 'ALL' ? `${filteredPhotos.length} de ${s.photos.length}` : `${s.photos.length}`} captura(s)</span>
         </div>
-        ${s.photos.length === 0 ? `<p class="muted-text" style="margin:0;">No hay fotografías asociadas a esta parada.</p>` : ''}
+        ${subFilters.length >= 2 ? `
+          <div class="subdest-filter-row" role="tablist" aria-label="Filtrar fotos por sub-destino">
+            <button class="subdest-chip ${activeFilterKey === 'ALL' ? 'active' : ''}" type="button" role="tab" aria-selected="${activeFilterKey === 'ALL'}" data-subdest-filter="ALL">
+              <span>Todo</span>
+              <span class="subdest-chip-count">(${s.photos.length})</span>
+            </button>
+            ${subFilters.map((f) => `
+              <button class="subdest-chip ${activeFilterKey === f.key ? 'active' : ''}" type="button" role="tab" aria-selected="${activeFilterKey === f.key}" data-subdest-filter="${escapeHtml(f.key)}">
+                <span>${escapeHtml(f.label)}</span>
+                <span class="subdest-chip-count">(${f.count})</span>
+              </button>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${filteredPhotos.length === 0 ? `<p class="muted-text" style="margin:0;">No hay fotografías asociadas a esta selección.</p>` : ''}
         <div class="photo-grid">
-          ${s.photos.map((p) => {
+          ${filteredPhotos.map((p) => {
             const thumb = getPhotoThumbUrl(p);
             const titleText = p.title || p.caption || p.fileName || 'Captura';
             const formatText = p.formatLabel || p.format || (p.isRaw ? 'RAW' : 'IMG');
@@ -740,6 +956,13 @@
         </div>
       </div>
     `;
+
+    box.querySelectorAll('[data-subdest-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.journalSubFilter = { stopKey: s.key, value: btn.dataset.subdestFilter || 'ALL' };
+        renderJournal();
+      });
+    });
 
     box.querySelectorAll('[data-step-stop]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -813,7 +1036,7 @@
 
     box.querySelectorAll('[data-open-photo]').forEach((fig) => {
       fig.addEventListener('click', () => {
-        openLightbox(fig.dataset.openPhoto, s.photos.map((p) => p.id));
+        openLightbox(fig.dataset.openPhoto, filteredPhotos.map((p) => p.id));
       });
     });
   }
@@ -1175,6 +1398,9 @@
     const el = $(id);
     if (!el) return;
     el.classList.remove('open');
+    if (id === 'upload-modal' && !state.pickContext) {
+      resetRangeForm({ skipPrefill: true });
+    }
   }
 
   function closeAllModals() {
@@ -1422,6 +1648,201 @@
   // =========================================================================
   // UPLOAD MODAL TABS & ITINERARY RANGES UI
   // =========================================================================
+  function populateRangeParentSelect(excludeRangeId) {
+    const select = $('range-parent-select');
+    if (!select) return;
+    const prevValue = select.value;
+    const ranges = (state.trip && Array.isArray(state.trip.itineraryRanges))
+      ? state.trip.itineraryRanges.slice()
+      : [];
+    const topLevel = ranges
+      .filter((r) => r && !r.parentRangeId && (!excludeRangeId || String(r.id) !== String(excludeRangeId)))
+      .sort((a, b) => {
+        const aMs = Number.isFinite(a.startMs) ? a.startMs : global.ViajeEngine.parseDateMs(a.startAt);
+        const bMs = Number.isFinite(b.startMs) ? b.startMs : global.ViajeEngine.parseDateMs(b.startAt);
+        if (Number.isFinite(aMs) && Number.isFinite(bMs)) return aMs - bMs;
+        return 0;
+      });
+
+    const optsHtml = ['<option value="">Ninguna (parada independiente)</option>'];
+    for (const r of topLevel) {
+      const name = r.placeName || r.city || 'Parada';
+      const dateHint = formatShortDateTime(r.startAt);
+      const label = `${r.flag ? r.flag + ' ' : ''}${name}${dateHint ? ' · ' + dateHint : ''}`;
+      optsHtml.push(`<option value="${escapeHtml(r.id)}">${escapeHtml(label)}</option>`);
+    }
+    select.innerHTML = optsHtml.join('');
+
+    if (prevValue && topLevel.some((r) => String(r.id) === String(prevValue))) {
+      select.value = prevValue;
+    } else {
+      select.value = '';
+    }
+  }
+
+  function findNearbyTopLevelRange(cityCandidate, excludeRangeId) {
+    if (!cityCandidate || !global.ViajeEngine.hasValidCoords(cityCandidate.lat, cityCandidate.lng)) {
+      return null;
+    }
+    const ranges = (state.trip && Array.isArray(state.trip.itineraryRanges))
+      ? state.trip.itineraryRanges
+      : [];
+    const topLevel = ranges.filter(
+      (r) => r && !r.parentRangeId && (!excludeRangeId || String(r.id) !== String(excludeRangeId))
+    );
+    if (topLevel.length === 0) return null;
+
+    const cLat = Number(cityCandidate.lat);
+    const cLng = Number(cityCandidate.lng);
+    const cName = cityCandidate.placeName || cityCandidate.name || cityCandidate.city || '';
+    const norm = (v) => (global.ViajeGeo && typeof global.ViajeGeo.normalizeText === 'function')
+      ? global.ViajeGeo.normalizeText(v)
+      : String(v || '').trim().toLowerCase();
+
+    let hit = null;
+    if (global.ViajeEngine && typeof global.ViajeEngine.findNearbyParentRange === 'function') {
+      hit = global.ViajeEngine.findNearbyParentRange(
+        { lat: cLat, lng: cLng },
+        topLevel,
+        excludeRangeId || null,
+        90
+      );
+    } else if (global.ViajeGeo && typeof global.ViajeGeo.distanceKm === 'function') {
+      let bestRange = null;
+      let bestKm = Infinity;
+      for (const r of topLevel) {
+        if (!global.ViajeEngine.hasValidCoords(r.lat, r.lng)) continue;
+        const km = global.ViajeGeo.distanceKm({ lat: cLat, lng: cLng }, { lat: Number(r.lat), lng: Number(r.lng) });
+        if (km <= 90 && km < bestKm) {
+          bestKm = km;
+          bestRange = r;
+        }
+      }
+      if (bestRange) {
+        hit = { range: bestRange, distanceKm: Math.round(bestKm) };
+      }
+    }
+
+    if (!hit) return null;
+    const parentRange = hit.range || hit.parentRange || (hit.id ? hit : null);
+    if (!parentRange || (excludeRangeId && String(parentRange.id) === String(excludeRangeId))) return null;
+
+    let distKm = Number(hit.distanceKm ?? hit.km ?? hit.distance);
+    if (!Number.isFinite(distKm) && global.ViajeGeo && typeof global.ViajeGeo.distanceKm === 'function') {
+      distKm = global.ViajeGeo.distanceKm({ lat: cLat, lng: cLng }, { lat: Number(parentRange.lat), lng: Number(parentRange.lng) });
+    }
+    distKm = Number.isFinite(distKm) ? Math.max(0, Math.round(distKm)) : 0;
+
+    if (norm(parentRange.placeName || parentRange.city) === norm(cName) && distKm < 1) {
+      return null;
+    }
+
+    return { range: parentRange, distanceKm: distKm };
+  }
+
+  function updateRangeParentSuggestion(cityCandidate) {
+    const wrapEl = $('range-parent-suggestion');
+    const btnEl = $('btn-accept-parent-suggestion');
+    const selectEl = $('range-parent-select');
+    if (!wrapEl || !btnEl || !selectEl) return;
+
+    const hit = findNearbyTopLevelRange(cityCandidate, state.editingRangeId);
+    if (!hit || !hit.range) {
+      state.suggestedParentRange = null;
+      wrapEl.hidden = true;
+      btnEl.textContent = '';
+      return;
+    }
+
+    if (String(selectEl.value) === String(hit.range.id)) {
+      state.suggestedParentRange = hit.range;
+      wrapEl.hidden = true;
+      return;
+    }
+
+    const parentName = hit.range.placeName || hit.range.city || 'esta parada';
+    const distText = hit.distanceKm < 1 ? 'A menos de 1 km' : `A ${hit.distanceKm} km`;
+    state.suggestedParentRange = hit.range;
+    btnEl.textContent = `${distText} de ${parentName} · ¿Agrupar dentro de ${parentName}?`;
+    wrapEl.hidden = false;
+  }
+
+  function resetRangeForm(options) {
+    const opts = options || {};
+    state.editingRangeId = null;
+    state.rangeDraftCity = null;
+    state.suggestedParentRange = null;
+
+    if ($('range-city-search')) $('range-city-search').value = '';
+    if ($('range-subplace')) $('range-subplace').value = '';
+    if ($('range-city-results')) {
+      $('range-city-results').hidden = true;
+      $('range-city-results').innerHTML = '';
+    }
+    populateRangeParentSelect(null);
+    if ($('range-parent-select')) $('range-parent-select').value = '';
+    if ($('range-parent-suggestion')) $('range-parent-suggestion').hidden = true;
+    if ($('btn-accept-parent-suggestion')) $('btn-accept-parent-suggestion').textContent = '';
+
+    if ($('range-start-dt')) $('range-start-dt').value = '';
+    if ($('range-end-dt')) $('range-end-dt').value = '';
+    if (!opts.skipPrefill) {
+      prefillRangeDefaultDatesIfEmpty();
+    }
+
+    if ($('btn-add-range')) $('btn-add-range').textContent = 'Agregar rango';
+    if ($('btn-cancel-range-edit')) $('btn-cancel-range-edit').hidden = true;
+    $('range-form-card')?.classList.remove('is-editing');
+  }
+
+  function startEditRange(rangeId) {
+    const ranges = (state.trip && Array.isArray(state.trip.itineraryRanges)) ? state.trip.itineraryRanges : [];
+    const r = ranges.find((item) => String(item.id) === String(rangeId));
+    if (!r) return;
+
+    state.editingRangeId = r.id;
+    state.rangeDraftCity = {
+      placeName: r.placeName || r.city || '',
+      subPlace: r.subPlace || '',
+      region: r.region || '',
+      country: r.country || '',
+      countryCode: r.countryCode || '',
+      code: r.code || '',
+      flag: r.flag || '',
+      lat: Number(r.lat),
+      lng: Number(r.lng)
+    };
+
+    if ($('range-city-search')) $('range-city-search').value = r.placeName || r.city || '';
+    if ($('range-subplace')) $('range-subplace').value = r.subPlace || '';
+    if ($('range-city-results')) {
+      $('range-city-results').hidden = true;
+      $('range-city-results').innerHTML = '';
+    }
+
+    populateRangeParentSelect(r.id);
+    if ($('range-parent-select')) {
+      const pid = r.parentRangeId ? String(r.parentRangeId) : '';
+      const hasOption = pid && Array.from($('range-parent-select').options).some((o) => o.value === pid);
+      $('range-parent-select').value = hasOption ? pid : '';
+    }
+
+    if ($('range-start-dt')) $('range-start-dt').value = toDatetimeLocalValue(r.startAt);
+    if ($('range-end-dt')) $('range-end-dt').value = toDatetimeLocalValue(r.endAt);
+
+    if ($('btn-add-range')) $('btn-add-range').textContent = 'Guardar cambios';
+    if ($('btn-cancel-range-edit')) $('btn-cancel-range-edit').hidden = false;
+    $('range-form-card')?.classList.add('is-editing');
+
+    updateRangeParentSuggestion(state.rangeDraftCity);
+    renderItineraryRanges();
+
+    const formCard = $('range-form-card');
+    if (formCard && typeof formCard.scrollIntoView === 'function') {
+      formCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
   function activateUploadTab(tabName) {
     const valid = ['upload', 'review', 'ranges'];
     const target = valid.includes(tabName) ? tabName : 'upload';
@@ -1431,6 +1852,7 @@
       renderReviewTray();
     } else if (target === 'ranges') {
       prefillRangeDefaultDatesIfEmpty();
+      populateRangeParentSelect(state.editingRangeId);
       renderItineraryRanges();
     }
   }
@@ -1478,13 +1900,14 @@
       ? state.trip.itineraryRanges.slice()
       : [];
 
-    ranges.sort((a, b) => {
+    const sortByStart = (a, b) => {
       const aMs = Number.isFinite(a.startMs) ? a.startMs : global.ViajeEngine.parseDateMs(a.startAt);
       const bMs = Number.isFinite(b.startMs) ? b.startMs : global.ViajeEngine.parseDateMs(b.startAt);
       if (Number.isFinite(aMs) && Number.isFinite(bMs)) return aMs - bMs;
       return 0;
-    });
+    };
 
+    populateRangeParentSelect(state.editingRangeId);
     if (badgeEl) badgeEl.textContent = String(ranges.length);
     if (!listEl) return;
 
@@ -1493,17 +1916,47 @@
       return;
     }
 
-    listEl.innerHTML = ranges.map((r) => {
+    const byId = new Map(ranges.map((r) => [String(r.id), r]));
+    const childrenByParent = new Map();
+    const topLevel = [];
+
+    for (const r of ranges) {
+      const pid = r.parentRangeId != null && r.parentRangeId !== '' ? String(r.parentRangeId) : '';
+      if (pid && pid !== String(r.id) && byId.has(pid)) {
+        if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+        childrenByParent.get(pid).push(r);
+      } else {
+        topLevel.push(r);
+      }
+    }
+
+    topLevel.sort(sortByStart);
+    const orderedEntries = [];
+    for (const parent of topLevel) {
+      orderedEntries.push({ range: parent, parentRange: null });
+      const children = childrenByParent.get(String(parent.id));
+      if (children && children.length > 0) {
+        children.sort(sortByStart);
+        for (const child of children) {
+          orderedEntries.push({ range: child, parentRange: parent });
+        }
+      }
+    }
+
+    listEl.innerHTML = orderedEntries.map(({ range: r, parentRange }) => {
       const matchCount = countPhotosMatchingRange(r);
       const titlePlace = r.placeName || r.city || 'Ciudad';
       const countryPart = r.country ? `, ${r.country}` : '';
       const subPlacePart = (r.subPlace && r.subPlace !== titlePlace) ? r.subPlace : '';
       const startLbl = formatDateTimeWithYear(r.startAt) || '—';
       const endLbl = formatDateTimeWithYear(r.endAt) || '—';
+      const isEditing = state.editingRangeId && String(state.editingRangeId) === String(r.id);
+      const parentName = parentRange ? (parentRange.placeName || parentRange.city || 'Parada') : '';
 
       return `
-        <article class="range-card">
+        <article class="range-card ${parentRange ? 'is-child' : ''} ${isEditing ? 'is-editing' : ''}">
           <div class="range-card-body">
+            ${parentRange ? `<div class="range-parent-connector">↳ Excursión dentro de ${escapeHtml(parentName)}</div>` : ''}
             <div class="range-card-title">
               <span>${escapeHtml(r.flag ? r.flag + ' ' : '')}${escapeHtml(titlePlace)}${escapeHtml(countryPart)}</span>
               ${subPlacePart ? `<span class="range-card-subplace">· ${escapeHtml(subPlacePart)}</span>` : ''}
@@ -1512,7 +1965,10 @@
           </div>
           <div class="range-card-meta">
             <span class="range-count-pill ${matchCount > 0 ? 'has-matches' : ''}">${matchCount} foto(s)</span>
-            <button class="btn btn-sm btn-danger-soft" type="button" data-delete-range="${escapeHtml(r.id)}" aria-label="Eliminar rango">
+            <button class="btn btn-sm range-edit-btn" type="button" data-edit-range="${escapeHtml(r.id)}" title="Editar rango" aria-label="Editar rango">
+              ${ICONS.edit}
+            </button>
+            <button class="btn btn-sm btn-danger-soft" type="button" data-delete-range="${escapeHtml(r.id)}" title="Eliminar rango" aria-label="Eliminar rango">
               ${ICONS.trash}
             </button>
           </div>
@@ -1520,14 +1976,33 @@
       `;
     }).join('');
 
+    listEl.querySelectorAll('[data-edit-range]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (isReadOnly()) return;
+        startEditRange(btn.dataset.editRange);
+      });
+    });
+
     listEl.querySelectorAll('[data-delete-range]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (isReadOnly()) return;
         const rangeId = btn.dataset.deleteRange;
         const trip = await ensureTripRecord();
-        trip.itineraryRanges = (trip.itineraryRanges || []).filter((r) => String(r.id) !== String(rangeId));
+        trip.itineraryRanges = (trip.itineraryRanges || [])
+          .filter((r) => String(r.id) !== String(rangeId))
+          .map((r) => {
+            if (r && r.parentRangeId && String(r.parentRangeId) === String(rangeId)) {
+              const copy = Object.assign({}, r);
+              delete copy.parentRangeId;
+              return copy;
+            }
+            return r;
+          });
         trip.updatedAt = new Date().toISOString();
         await global.ViajeStorage.saveTrip(trip);
+        if (state.editingRangeId && String(state.editingRangeId) === String(rangeId)) {
+          resetRangeForm();
+        }
         updateTopBarAndBadges();
         renderItineraryRanges();
         showToast('Rango eliminado');
@@ -1541,6 +2016,7 @@
     const subPlaceInput = ($('range-subplace')?.value || '').trim();
     const startVal = $('range-start-dt').value;
     const endVal = $('range-end-dt').value;
+    const rawParentId = $('range-parent-select') ? $('range-parent-select').value.trim() : '';
 
     const startMs = global.ViajeEngine.parseDateMs(startVal);
     const endMs = global.ViajeEngine.parseDateMs(endVal);
@@ -1592,9 +2068,10 @@
 
     const startAt = startVal.length === 16 ? `${startVal}:00` : startVal;
     const endAt = endVal.length === 16 ? `${endVal}:00` : endVal;
+    const editingId = state.editingRangeId ? String(state.editingRangeId) : null;
+    const parentRangeId = (rawParentId && rawParentId !== editingId) ? rawParentId : null;
 
-    trip.itineraryRanges.push({
-      id: makeId('range'),
+    const payload = {
       placeName: norm.placeName || rawPlace.placeName,
       subPlace: subPlaceInput ? (norm.subPlace || subPlaceInput) : '',
       region: norm.region || rawPlace.region || '',
@@ -1604,25 +2081,39 @@
       flag: norm.flag || rawPlace.flag || '',
       lat: Number(chosen.lat),
       lng: Number(chosen.lng),
+      parentRangeId,
       startAt,
       endAt,
       startMs,
       endMs
-    });
+    };
+
+    if (editingId) {
+      const idx = trip.itineraryRanges.findIndex((r) => String(r.id) === editingId);
+      if (idx >= 0) {
+        trip.itineraryRanges[idx] = Object.assign({}, trip.itineraryRanges[idx], payload);
+      } else {
+        trip.itineraryRanges.push(Object.assign({ id: editingId }, payload));
+      }
+      if (parentRangeId) {
+        trip.itineraryRanges.forEach((r) => {
+          if (r && r.parentRangeId && String(r.parentRangeId) === editingId) {
+            delete r.parentRangeId;
+          }
+        });
+      }
+    } else {
+      trip.itineraryRanges.push(Object.assign({ id: makeId('range') }, payload));
+    }
 
     trip.itineraryRanges.sort((a, b) => (a.startMs || 0) - (b.startMs || 0));
     trip.updatedAt = new Date().toISOString();
     await global.ViajeStorage.saveTrip(trip);
 
-    $('range-city-search').value = '';
-    $('range-subplace').value = '';
-    $('range-city-results').hidden = true;
-    $('range-city-results').innerHTML = '';
-    state.rangeDraftCity = null;
-
+    resetRangeForm();
     updateTopBarAndBadges();
     renderItineraryRanges();
-    showToast(`Rango guardado: ${norm.placeName || rawPlace.placeName}`);
+    showToast(`${editingId ? 'Rango actualizado' : 'Rango guardado'}: ${payload.placeName}`);
   }
 
   async function autoFillRangesFromStopsAction() {
@@ -2750,7 +3241,8 @@
     state.notes = seeded.notes || [];
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
-    state.rangeDraftCity = null;
+    state.journalSubFilter = { stopKey: null, value: 'ALL' };
+    resetRangeForm({ skipPrefill: true });
 
     if (state.trip && state.trip.globeTheme) {
       applyPalette(state.trip.globeTheme, false);
@@ -2770,7 +3262,8 @@
     state.notes = [];
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
-    state.rangeDraftCity = null;
+    state.journalSubFilter = { stopKey: null, value: 'ALL' };
+    resetRangeForm({ skipPrefill: true });
     refreshAllUI(false);
     if (state.globe) state.globe.focusRegion('atlantic');
     showToast('Bitácora vaciada');
@@ -2853,6 +3346,14 @@
     // Desktop & Mobile Navigation
     $('btn-toggle-rail').addEventListener('click', () => {
       setDesktopPanels($('route-rail').classList.contains('collapsed'), !$('journal-sheet').classList.contains('collapsed'));
+    });
+    document.querySelectorAll('#rail-view-switch [data-rail-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextView = btn.dataset.railView === 'country' ? 'country' : 'chrono';
+        if (state.railView === nextView) return;
+        state.railView = nextView;
+        renderRail();
+      });
     });
     $('btn-toggle-journal').addEventListener('click', () => {
       setDesktopPanels(!$('route-rail').classList.contains('collapsed'), $('journal-sheet').classList.contains('collapsed'));
@@ -2969,6 +3470,21 @@
     });
     $('btn-open-ranges-from-review').addEventListener('click', () => activateUploadTab('ranges'));
     $('btn-add-range').addEventListener('click', addItineraryRangeAction);
+    $('btn-cancel-range-edit').addEventListener('click', () => {
+      resetRangeForm();
+      renderItineraryRanges();
+    });
+    $('btn-accept-parent-suggestion').addEventListener('click', () => {
+      if (!state.suggestedParentRange) return;
+      const selectEl = $('range-parent-select');
+      if (selectEl) {
+        selectEl.value = String(state.suggestedParentRange.id);
+      }
+      if ($('range-parent-suggestion')) $('range-parent-suggestion').hidden = true;
+    });
+    $('range-parent-select').addEventListener('change', () => {
+      updateRangeParentSuggestion(state.rangeDraftCity);
+    });
     $('btn-auto-ranges').addEventListener('click', autoFillRangesFromStopsAction);
     $('btn-apply-ranges').addEventListener('click', () => runBatchTemporalMatch(false));
 
@@ -2978,6 +3494,7 @@
         const prevName = state.rangeDraftCity.placeName || state.rangeDraftCity.name || '';
         if (cur !== prevName) {
           state.rangeDraftCity = null;
+          updateRangeParentSuggestion(null);
         }
       }
     });
@@ -2993,6 +3510,7 @@
         subEl.value = c.subPlace;
       }
       $('range-city-results').hidden = true;
+      updateRangeParentSuggestion(c);
     });
 
     // Upload inputs + drag-and-drop

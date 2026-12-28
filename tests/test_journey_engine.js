@@ -1606,6 +1606,230 @@ test('geo-data: searchCitiesOnline ranks European Roma above Rome, GA and omits 
   assert.strictEqual(dusResults[0].flag, '🇩🇪');
 });
 
+test('journey-engine: parent-child excursion grouping in matchItineraryRange & clean subDestinations in buildJourney', () => {
+  const madridRange = {
+    id: 'r-madrid',
+    placeName: 'Madrid',
+    country: 'España',
+    countryCode: 'ES',
+    lat: 40.4168,
+    lng: -3.7038,
+    startAt: '2026-12-14T00:00:00',
+    endAt: '2026-12-17T23:59:59'
+  };
+  const toledoRange = {
+    id: 'r-toledo',
+    placeName: 'Toledo',
+    country: 'España',
+    countryCode: 'ES',
+    lat: 39.8628,
+    lng: -4.0273,
+    parentRangeId: 'r-madrid',
+    startAt: '2026-12-15T09:00:00',
+    endAt: '2026-12-15T19:00:00'
+  };
+  const ranges = [madridRange, toledoRange];
+
+  const madridMatch = ViajeEngine.matchItineraryRange('2026-12-14T16:00:00', ranges);
+  assert.ok(madridMatch);
+  assert.strictEqual(madridMatch.placeName, 'Madrid');
+  assert.strictEqual(madridMatch.city, 'Madrid');
+  assert.strictEqual(madridMatch.subPlace, '');
+  assert.strictEqual(madridMatch.parentRangeId, null);
+
+  const toledoMatch = ViajeEngine.matchItineraryRange('2026-12-15T12:30:00', ranges);
+  assert.ok(toledoMatch);
+  assert.strictEqual(toledoMatch.rangeId, 'r-toledo');
+  assert.strictEqual(toledoMatch.parentRangeId, 'r-madrid');
+  assert.strictEqual(toledoMatch.placeName, 'Madrid');
+  assert.strictEqual(toledoMatch.city, 'Madrid');
+  assert.strictEqual(toledoMatch.subPlace, 'Toledo');
+  assert.ok(Math.abs(toledoMatch.lat - 39.8628) < 0.001);
+  assert.ok(Math.abs(toledoMatch.lng - (-4.0273)) < 0.001);
+
+  // Child without coordinates falls back to parent coordinates
+  const childNoCoords = [
+    madridRange,
+    {
+      id: 'r-arcos',
+      placeName: 'Excursión Sierra',
+      parentRangeId: 'r-madrid',
+      startAt: '2026-12-16T10:00:00',
+      endAt: '2026-12-16T14:00:00'
+    }
+  ];
+  const fallbackMatch = ViajeEngine.matchItineraryRange('2026-12-16T11:00:00', childNoCoords);
+  assert.ok(fallbackMatch);
+  assert.strictEqual(fallbackMatch.placeName, 'Madrid');
+  assert.strictEqual(fallbackMatch.subPlace, 'Excursión Sierra');
+  assert.strictEqual(fallbackMatch.parentRangeId, 'r-madrid');
+  assert.ok(Math.abs(fallbackMatch.lat - 40.4168) < 0.001);
+
+  // buildJourney groups Madrid + Toledo photos into 1 clean stop 'Madrid' with subDestinations
+  const journey = ViajeEngine.buildJourney({
+    photos: [
+      {
+        id: 'mad-1',
+        takenAt: '2026-12-14T16:00:00',
+        lat: madridMatch.lat,
+        lng: madridMatch.lng,
+        placeName: madridMatch.placeName,
+        subPlace: madridMatch.subPlace,
+        country: madridMatch.country,
+        countryCode: madridMatch.countryCode
+      },
+      {
+        id: 'mad-2',
+        takenAt: '2026-12-14T18:30:00',
+        lat: 40.4200,
+        lng: -3.6887,
+        placeName: 'Madrid',
+        country: 'España',
+        countryCode: 'ES'
+      },
+      {
+        id: 'tol-1',
+        takenAt: '2026-12-15T12:30:00',
+        lat: toledoMatch.lat,
+        lng: toledoMatch.lng,
+        placeName: toledoMatch.placeName,
+        subPlace: toledoMatch.subPlace,
+        country: toledoMatch.country,
+        countryCode: toledoMatch.countryCode
+      },
+      {
+        id: 'bcn-1',
+        takenAt: '2026-12-18T11:00:00',
+        lat: 41.3874,
+        lng: 2.1686,
+        placeName: 'Barcelona',
+        country: 'España',
+        countryCode: 'ES'
+      }
+    ]
+  });
+
+  assert.strictEqual(journey.stops.length, 2);
+  const madridStop = journey.stops[0];
+  assert.strictEqual(madridStop.placeName, 'Madrid');
+  assert.strictEqual(madridStop.title, 'Madrid');
+  assert.ok(!madridStop.placeName.includes('+'));
+  assert.ok(!madridStop.title.includes('+'));
+  assert.strictEqual(madridStop.photos.length, 3);
+  assert.deepStrictEqual(madridStop.subDestinations, [
+    { label: 'Madrid ciudad', count: 2, isMain: true },
+    { label: 'Toledo', count: 1, isMain: false }
+  ]);
+
+  // Single-place stop stays uncluttered
+  const bcnStop = journey.stops[1];
+  assert.strictEqual(bcnStop.placeName, 'Barcelona');
+  assert.deepStrictEqual(bcnStop.subDestinations, []);
+});
+
+test('journey-engine: groupStopsByCountry builds consecutive country chapters with photoCount & internalKm', () => {
+  const journey = ViajeEngine.buildJourney({
+    photos: [
+      { id: 'cl-1', takenAt: '2026-12-10T07:00:00', lat: -35.4264, lng: -71.6554, placeName: 'Talca', country: 'Chile', countryCode: 'CL' },
+      { id: 'cl-2', takenAt: '2026-12-10T18:00:00', lat: -33.4489, lng: -70.6693, placeName: 'Santiago', country: 'Chile', countryCode: 'CL' },
+      { id: 'es-1', takenAt: '2026-12-11T17:00:00', lat: 41.3874, lng: 2.1686, placeName: 'Barcelona', country: 'España', countryCode: 'ES' },
+      { id: 'es-2', takenAt: '2026-12-12T10:00:00', lat: 41.4036, lng: 2.1744, placeName: 'Barcelona', country: 'España', countryCode: 'ES' },
+      { id: 'es-3', takenAt: '2026-12-14T15:00:00', lat: 40.4168, lng: -3.7038, placeName: 'Madrid', country: 'España', countryCode: 'ES' },
+      { id: 'it-1', takenAt: '2026-12-18T12:00:00', lat: 41.9028, lng: 12.4964, placeName: 'Roma', country: 'Italia', countryCode: 'IT' },
+      { id: 'cl-ret', takenAt: '2026-12-24T09:00:00', lat: -35.4264, lng: -71.6554, placeName: 'Talca', country: 'Chile', countryCode: 'CL' }
+    ],
+    notes: [
+      { id: 'n-es', takenAt: '2026-12-14T16:00:00', lat: 40.4168, lng: -3.7038, placeName: 'Madrid' }
+    ]
+  });
+
+  const chapters = ViajeEngine.groupStopsByCountry(journey.stops, journey.segments);
+  assert.strictEqual(chapters.length, 4);
+
+  // 1. Chile outbound
+  assert.strictEqual(chapters[0].country, 'Chile');
+  assert.strictEqual(chapters[0].countryCode, 'CL');
+  assert.strictEqual(chapters[0].flag, '🇨🇱');
+  assert.strictEqual(chapters[0].stops.length, 2);
+  assert.strictEqual(chapters[0].photoCount, 2);
+  assert.strictEqual(chapters[0].noteCount, 0);
+  assert.ok(chapters[0].internalKm >= 230 && chapters[0].internalKm <= 250, `Expected Talca-Santiago ~240km, got ${chapters[0].internalKm}`);
+
+  // 2. España (Barcelona -> Madrid)
+  assert.strictEqual(chapters[1].country, 'España');
+  assert.strictEqual(chapters[1].countryCode, 'ES');
+  assert.strictEqual(chapters[1].flag, '🇪🇸');
+  assert.strictEqual(chapters[1].stops.length, 2);
+  assert.strictEqual(chapters[1].photoCount, 3);
+  assert.strictEqual(chapters[1].noteCount, 1);
+  assert.ok(chapters[1].internalKm >= 490 && chapters[1].internalKm <= 520, `Expected BCN-MAD ~505km, got ${chapters[1].internalKm}`);
+  assert.strictEqual(chapters[1].startAt, '2026-12-11T17:00:00');
+  assert.strictEqual(chapters[1].endAt, '2026-12-14T16:00:00');
+
+  // 3. Italia
+  assert.strictEqual(chapters[2].country, 'Italia');
+  assert.strictEqual(chapters[2].countryCode, 'IT');
+  assert.strictEqual(chapters[2].stops.length, 1);
+  assert.strictEqual(chapters[2].photoCount, 1);
+  assert.strictEqual(chapters[2].internalKm, 0);
+
+  // 4. Chile return (separate consecutive visit)
+  assert.strictEqual(chapters[3].country, 'Chile');
+  assert.strictEqual(chapters[3].stops.length, 1);
+  assert.strictEqual(chapters[3].photoCount, 1);
+  assert.strictEqual(chapters[3].internalKm, 0);
+});
+
+test('journey-engine: findNearbyParentRange suggests Madrid for Toledo (<= 90km) and returns null for Barcelona (> 90km)', () => {
+  const ranges = [
+    {
+      id: 'r-madrid',
+      placeName: 'Madrid',
+      lat: 40.4168,
+      lng: -3.7038,
+      startAt: '2026-12-14T00:00:00',
+      endAt: '2026-12-17T23:59:59'
+    },
+    {
+      id: 'r-child-segovia',
+      placeName: 'Segovia',
+      lat: 40.9429,
+      lng: -4.1088,
+      parentRangeId: 'r-madrid',
+      startAt: '2026-12-16T09:00:00',
+      endAt: '2026-12-16T18:00:00'
+    },
+    {
+      id: 'r-toledo',
+      placeName: 'Toledo',
+      lat: 39.8628,
+      lng: -4.0273,
+      startAt: '2026-12-15T09:00:00',
+      endAt: '2026-12-15T18:00:00'
+    }
+  ];
+
+  // Toledo (~67 km from Madrid) suggests r-madrid (ignores r-toledo via excludeId & ignores child r-child-segovia)
+  const nearMadrid = ViajeEngine.findNearbyParentRange(
+    { lat: 39.8628, lng: -4.0273 },
+    ranges,
+    'r-toledo',
+    90
+  );
+  assert.ok(nearMadrid);
+  assert.strictEqual(nearMadrid.range.id, 'r-madrid');
+  assert.ok(nearMadrid.distanceKm >= 60 && nearMadrid.distanceKm <= 75, `Expected ~67km, got ${nearMadrid.distanceKm}`);
+
+  // Barcelona (~505 km from Madrid) -> null
+  const nearBarcelona = ViajeEngine.findNearbyParentRange(
+    { lat: 41.3874, lng: 2.1686 },
+    ranges,
+    null,
+    90
+  );
+  assert.strictEqual(nearBarcelona, null);
+});
+
 // ============================================================================
 // Runner
 // ============================================================================
