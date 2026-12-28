@@ -369,11 +369,15 @@
   // JOURNEY REBUILD & UI SYNCHRONIZATION
   // =========================================================================
   function buildEnrichedJourney() {
+    const itineraryRanges = (state.trip && Array.isArray(state.trip.itineraryRanges))
+      ? state.trip.itineraryRanges
+      : [];
     const journey = global.ViajeEngine.buildJourney({
       photos: state.photos,
       notes: state.notes,
       stopOverrides: state.stopOverrides,
-      clusterRadiusKm: state.clusterRadiusKm
+      clusterRadiusKm: state.clusterRadiusKm,
+      itineraryRanges
     });
 
     journey.stops = journey.stops.map((stop) => {
@@ -392,7 +396,10 @@
               mode: nextSeg.transport,
               label: nextSeg.transportLabel,
               routeName: nextSeg.transportLabel,
-              km: nextSeg.km
+              km: nextSeg.km,
+              stableKey: nextSeg.stableKey || '',
+              toName: nextSeg.toName || '',
+              toPlaceName: nextSeg.toPlaceName || nextSeg.toName || ''
             }
           : null
       });
@@ -623,19 +630,73 @@
         });
       });
     } else {
+      const readOnly = isReadOnly();
       el.innerHTML = stops.map((s) => {
         const leg = s.nextLeg;
         const legColor = leg ? `var(--route-${leg.mode}, var(--accent))` : '';
+        const legContent = leg ? `${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)} · ${leg.km.toLocaleString('es-CL')} km</span>` : '';
         return `
           ${renderStopItemHtml(s, true)}
           ${leg ? `
             <div class="leg-connector">
               <div class="leg-line" style="background:${legColor}"></div>
-              <span class="leg-pill" style="color:${legColor}">${ICONS[leg.mode] || ''} <span>${escapeHtml(leg.label)} · ${leg.km.toLocaleString('es-CL')} km</span></span>
+              ${!readOnly ? `
+                <button class="leg-pill is-clickable" type="button"
+                  data-cycle-leg="${escapeHtml(s.key)}"
+                  data-stable-leg="${escapeHtml(leg.stableKey || '')}"
+                  data-to-name="${escapeHtml(leg.toName || '')}"
+                  data-to-place="${escapeHtml(leg.toPlaceName || leg.toName || '')}"
+                  data-from-title="${escapeHtml(s.title || s.placeName || '')}"
+                  data-current-mode="${escapeHtml(leg.mode)}"
+                  style="color:${legColor}"
+                  title="Toca para cambiar vehículo">
+                  ${legContent}
+                </button>
+              ` : `
+                <span class="leg-pill" style="color:${legColor}">${legContent}</span>
+              `}
             </div>
           ` : ''}
         `;
       }).join('');
+
+      el.querySelectorAll('[data-cycle-leg]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (isReadOnly()) return;
+          const TRANSPORT_CYCLE = ['car', 'bus', 'train', 'flight', 'local'];
+          const fromKey = btn.dataset.cycleLeg;
+          const stableKey = btn.dataset.stableLeg;
+          const toName = btn.dataset.toName || '';
+          const toPlaceName = btn.dataset.toPlace || toName;
+          const fromTitle = btn.dataset.fromTitle || fromKey;
+          const currentMode = btn.dataset.currentMode || '';
+          const curIdx = TRANSPORT_CYCLE.indexOf(currentMode);
+          const nextMode = TRANSPORT_CYCLE[(curIdx + 1) % TRANSPORT_CYCLE.length];
+
+          if (stableKey) {
+            const prevStable = state.stopOverrides[stableKey] || {};
+            state.stopOverrides[stableKey] = Object.assign({}, prevStable, { nextTransport: nextMode });
+          }
+          if (fromKey) {
+            const prevFrom = state.stopOverrides[fromKey] || {};
+            const toPlaceKey = (toPlaceName && global.ViajeEngine && typeof global.ViajeEngine.normalizeLegKeyPart === 'function')
+              ? global.ViajeEngine.normalizeLegKeyPart(toPlaceName)
+              : undefined;
+            state.stopOverrides[fromKey] = Object.assign({}, prevFrom, {
+              nextTransport: nextMode,
+              nextTransportTo: toPlaceKey
+            });
+          }
+
+          await global.ViajeStorage.saveStopOverrides(state.stopOverrides);
+          refreshAllUI(false);
+
+          const modeInfo = global.ViajeEngine && global.ViajeEngine.TRANSPORT_MODES && global.ViajeEngine.TRANSPORT_MODES[nextMode];
+          const modeLabel = (modeInfo && modeInfo.label) || nextMode;
+          showToast(`${fromTitle}${toName ? ' → ' + toName : ''}: ${modeLabel}`);
+        });
+      });
     }
 
     el.querySelectorAll('[data-stop-key]').forEach((row) => {
@@ -800,7 +861,7 @@
     const readOnly = isReadOnly();
     const visibleNotes = readOnly ? s.notes.filter((n) => !n.isPrivate && !n.private) : s.notes;
     const nextSeg = state.journey.segments.find((seg) => seg.fromKey === s.key) || null;
-    const currentTransport = (state.stopOverrides[s.key] && state.stopOverrides[s.key].nextTransport) || (nextSeg ? nextSeg.transport : '');
+    const currentTransport = (nextSeg && nextSeg.transport) || (state.stopOverrides[s.key] && state.stopOverrides[s.key].nextTransport) || '';
 
     const subFilters = buildJournalSubDestFilters(s);
     if (state.journalSubFilter.stopKey !== s.key) {
@@ -991,8 +1052,19 @@
 
     box.querySelector('#select-next-transport')?.addEventListener('change', async (e) => {
       const mode = e.target.value;
+      if (nextSeg && nextSeg.stableKey) {
+        const prevStable = state.stopOverrides[nextSeg.stableKey] || {};
+        state.stopOverrides[nextSeg.stableKey] = Object.assign({}, prevStable, { nextTransport: mode });
+      }
       const prev = state.stopOverrides[s.key] || {};
-      state.stopOverrides[s.key] = Object.assign({}, prev, { nextTransport: mode });
+      const toPlaceName = nextSeg ? (nextSeg.toPlaceName || nextSeg.toName || '') : '';
+      const toPlaceKey = (toPlaceName && global.ViajeEngine && typeof global.ViajeEngine.normalizeLegKeyPart === 'function')
+        ? global.ViajeEngine.normalizeLegKeyPart(toPlaceName)
+        : undefined;
+      state.stopOverrides[s.key] = Object.assign({}, prev, {
+        nextTransport: mode,
+        nextTransportTo: toPlaceKey
+      });
       await global.ViajeStorage.saveStopOverrides(state.stopOverrides);
       refreshAllUI(false);
     });
@@ -1786,6 +1858,7 @@
 
     if ($('range-start-dt')) $('range-start-dt').value = '';
     if ($('range-end-dt')) $('range-end-dt').value = '';
+    if ($('range-transport-select')) $('range-transport-select').value = '';
     if (!opts.skipPrefill) {
       prefillRangeDefaultDatesIfEmpty();
     }
@@ -1829,6 +1902,7 @@
 
     if ($('range-start-dt')) $('range-start-dt').value = toDatetimeLocalValue(r.startAt);
     if ($('range-end-dt')) $('range-end-dt').value = toDatetimeLocalValue(r.endAt);
+    if ($('range-transport-select')) $('range-transport-select').value = r.arrivalTransport || '';
 
     if ($('btn-add-range')) $('btn-add-range').textContent = 'Guardar cambios';
     if ($('btn-cancel-range-edit')) $('btn-cancel-range-edit').hidden = false;
@@ -1952,6 +2026,12 @@
       const endLbl = formatDateTimeWithYear(r.endAt) || '—';
       const isEditing = state.editingRangeId && String(state.editingRangeId) === String(r.id);
       const parentName = parentRange ? (parentRange.placeName || parentRange.city || 'Parada') : '';
+      const transportModes = (global.ViajeEngine && global.ViajeEngine.TRANSPORT_MODES) || {};
+      const tKey = (r.arrivalTransport && transportModes[r.arrivalTransport]) ? r.arrivalTransport : '';
+      const tLabel = tKey ? transportModes[tKey].label : '';
+      const transportBadgeHtml = tKey
+        ? `<span class="range-transport-badge" style="color:var(--route-${escapeHtml(tKey)}, var(--accent))">${ICONS[tKey] || ''}<span>${escapeHtml(tLabel)}</span></span>`
+        : '';
 
       return `
         <article class="range-card ${parentRange ? 'is-child' : ''} ${isEditing ? 'is-editing' : ''}">
@@ -1964,6 +2044,7 @@
             <div class="range-card-dates">${escapeHtml(startLbl)} → ${escapeHtml(endLbl)}</div>
           </div>
           <div class="range-card-meta">
+            ${transportBadgeHtml}
             <span class="range-count-pill ${matchCount > 0 ? 'has-matches' : ''}">${matchCount} foto(s)</span>
             <button class="btn btn-sm range-edit-btn" type="button" data-edit-range="${escapeHtml(r.id)}" title="Editar rango" aria-label="Editar rango">
               ${ICONS.edit}
@@ -2003,8 +2084,7 @@
         if (state.editingRangeId && String(state.editingRangeId) === String(rangeId)) {
           resetRangeForm();
         }
-        updateTopBarAndBadges();
-        renderItineraryRanges();
+        refreshAllUI(false);
         showToast('Rango eliminado');
       });
     });
@@ -2017,6 +2097,9 @@
     const startVal = $('range-start-dt').value;
     const endVal = $('range-end-dt').value;
     const rawParentId = $('range-parent-select') ? $('range-parent-select').value.trim() : '';
+    const rawTransport = $('range-transport-select') ? $('range-transport-select').value.trim() : '';
+    const transportModes = (global.ViajeEngine && global.ViajeEngine.TRANSPORT_MODES) || {};
+    const arrivalTransport = (rawTransport && transportModes[rawTransport]) ? rawTransport : '';
 
     const startMs = global.ViajeEngine.parseDateMs(startVal);
     const endMs = global.ViajeEngine.parseDateMs(endVal);
@@ -2082,6 +2165,7 @@
       lat: Number(chosen.lat),
       lng: Number(chosen.lng),
       parentRangeId,
+      arrivalTransport,
       startAt,
       endAt,
       startMs,
@@ -2111,8 +2195,7 @@
     await global.ViajeStorage.saveTrip(trip);
 
     resetRangeForm();
-    updateTopBarAndBadges();
-    renderItineraryRanges();
+    refreshAllUI(false);
     showToast(`${editingId ? 'Rango actualizado' : 'Rango guardado'}: ${payload.placeName}`);
   }
 
@@ -2164,8 +2247,7 @@
       existing.sort((a, b) => (a.startMs || 0) - (b.startMs || 0));
       trip.updatedAt = new Date().toISOString();
       await global.ViajeStorage.saveTrip(trip);
-      updateTopBarAndBadges();
-      renderItineraryRanges();
+      refreshAllUI(false);
       showToast(`${addedCount} rango(s) agregado(s) desde tus paradas con GPS`);
     } else {
       showToast('Todos los rangos derivados de tus paradas ya están guardados');
@@ -2217,10 +2299,16 @@
       photo.placeLabel = photo.city && photo.country ? `${photo.city}, ${photo.country}` : (photo.city || null);
       photo.locationSource = c.locationSource || photo.locationSource || 'auto';
       photo.locationConfidence = c.confidence || 0.9;
+      photo.rangeId = c.locationSource === 'itinerary_range' && c.rangeId ? c.rangeId : null;
       photo.needsConfirmation = false;
     } else {
       photo.lat = null;
       photo.lng = null;
+      photo.city = null;
+      photo.placeName = null;
+      photo.subPlace = null;
+      photo.placeLabel = null;
+      photo.rangeId = null;
       photo.needsConfirmation = true;
       photo.locationSource = 'pending';
     }
@@ -2560,15 +2648,23 @@
     return true;
   }
 
-  async function runBatchTemporalMatch(silent) {
+  async function runBatchTemporalMatch(silent, options) {
+    const opts = options || {};
+    const includeRangeAssigned = Boolean(opts.includeRangeAssigned);
     const pending = state.journey ? state.journey.pendingPhotos : [];
-    if (pending.length === 0) {
+    const rangeAssigned = includeRangeAssigned
+      ? state.photos.filter((p) => p && !p.deletedAt && p.locationSource === 'itinerary_range')
+      : [];
+
+    if (pending.length === 0 && rangeAssigned.length === 0) {
       if (!silent) showToast('No hay fotos pendientes');
       return 0;
     }
 
     let resolvedCount = 0;
     let suggestedCount = 0;
+    let reevaluatedCount = 0;
+
     for (const photo of pending) {
       const res = await global.ViajeDetector.detectLocationCascade(
         photo,
@@ -2595,13 +2691,53 @@
       else if (shouldOverwrite && res.candidate) suggestedCount += 1;
     }
 
-    refreshAllUI(resolvedCount > 0);
+    for (const photo of rangeAssigned) {
+      const probe = Object.assign({}, photo, {
+        lat: null,
+        lng: null,
+        city: null,
+        placeName: null,
+        subPlace: null,
+        region: null,
+        country: null,
+        countryCode: null,
+        code: null,
+        flag: null,
+        rangeId: null
+      });
+      const res = await global.ViajeDetector.detectLocationCascade(
+        probe,
+        buildDetectorContext(photo, { enableOcr: false, enableVisionAI: false })
+      );
+      const nextCand = res && res.resolved ? res.candidate : null;
+      const changed = nextCand
+        ? (
+            Number(photo.lat) !== Number(nextCand.lat) ||
+            Number(photo.lng) !== Number(nextCand.lng) ||
+            (photo.placeName || '') !== (nextCand.placeName || nextCand.city || '') ||
+            (photo.subPlace || '') !== (nextCand.subPlace || '') ||
+            (photo.rangeId || null) !== (nextCand.rangeId || null) ||
+            photo.locationSource !== (nextCand.locationSource || 'auto')
+          )
+        : true;
+
+      if (changed) {
+        await applyDetectionResultToPhoto(photo, res);
+        await global.ViajeStorage.updatePhoto(photo);
+        reevaluatedCount += 1;
+      }
+    }
+
+    refreshAllUI(resolvedCount > 0 || reevaluatedCount > 0);
     renderReviewTray();
     renderItineraryRanges();
     if (!silent) {
-      showToast(`Nivel 2 (Rangos / Temporal): ${resolvedCount} ubicada(s), ${suggestedCount} sugerida(s)`);
+      const parts = [`${resolvedCount} ubicada(s)`];
+      if (reevaluatedCount > 0) parts.push(`${reevaluatedCount} reajustada(s) por rangos`);
+      if (suggestedCount > 0) parts.push(`${suggestedCount} sugerida(s)`);
+      showToast(`Nivel 2 (Rangos / Temporal): ${parts.join(', ')}`);
     }
-    return resolvedCount;
+    return resolvedCount + reevaluatedCount;
   }
 
   async function analyzePhotoVisualAI(photoId) {
@@ -3486,7 +3622,7 @@
       updateRangeParentSuggestion(state.rangeDraftCity);
     });
     $('btn-auto-ranges').addEventListener('click', autoFillRangesFromStopsAction);
-    $('btn-apply-ranges').addEventListener('click', () => runBatchTemporalMatch(false));
+    $('btn-apply-ranges').addEventListener('click', () => runBatchTemporalMatch(false, { includeRangeAssigned: true }));
 
     $('range-city-search').addEventListener('input', () => {
       if (state.rangeDraftCity) {
