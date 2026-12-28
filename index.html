@@ -19,23 +19,23 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=4" defer></script>
-  <script src="js/geo-data.js?v=4" defer></script>
-  <script src="js/raw-extractor.js?v=4" defer></script>
-  <script src="js/journey-engine.js?v=4" defer></script>
-  <script src="js/exif-processor.js?v=4" defer></script>
-  <script src="js/location-detector.js?v=4" defer></script>
-  <script src="js/storage.js?v=4" defer></script>
-  <script src="js/cloud.js?v=4" defer></script>
-  <script src="js/globe-view.js?v=4" defer></script>
-  <script src="js/app.js?v=4" defer></script>
+  <script src="cloud-config.js?v=5" defer></script>
+  <script src="js/geo-data.js?v=5" defer></script>
+  <script src="js/raw-extractor.js?v=5" defer></script>
+  <script src="js/journey-engine.js?v=5" defer></script>
+  <script src="js/exif-processor.js?v=5" defer></script>
+  <script src="js/location-detector.js?v=5" defer></script>
+  <script src="js/storage.js?v=5" defer></script>
+  <script src="js/cloud.js?v=5" defer></script>
+  <script src="js/globe-view.js?v=5" defer></script>
+  <script src="js/app.js?v=5" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -298,14 +298,14 @@
         </button>
       </div>
 
-      <div class="settings-tabs upload-tabs" role="tablist">
-        <button class="u-tab active" type="button" data-utab="upload">Subir archivos</button>
+      <div class="settings-tabs modal-tabs upload-tabs" role="tablist">
+        <button class="u-tab active" type="button" data-utab="upload">Subir</button>
         <button class="u-tab" type="button" data-utab="review">
-          <span>Bandeja de revisión</span>
+          <span>Revisión</span>
           <span id="review-tab-badge" class="badge-pill" hidden>0</span>
         </button>
         <button class="u-tab" type="button" data-utab="ranges">
-          <span>Rangos por fecha</span>
+          <span>Rangos</span>
           <span id="ranges-count-badge" class="badge-pill">0</span>
         </button>
       </div>
@@ -609,7 +609,7 @@
         </button>
       </div>
 
-      <div class="settings-tabs" role="tablist">
+      <div class="settings-tabs modal-tabs" role="tablist">
         <button class="s-tab active" type="button" data-stab="design">Diseño &amp; Viaje</button>
         <button class="s-tab" type="button" data-stab="ai">Detección &amp; Visión IA</button>
         <button class="s-tab" type="button" data-stab="backup">Respaldo &amp; Compartir</button>
