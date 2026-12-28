@@ -534,9 +534,10 @@
   }
 
   function renderStopItemHtml(s, showCountryInSub) {
+    const fallbackGlyph = s.isReturnToBase ? '↩' : s.indexLabel;
     const thumbHtml = s.coverThumbUrl
       ? `<img class="stop-thumb-sm" src="${escapeHtml(s.coverThumbUrl)}" alt="" loading="lazy" />`
-      : `<div class="stop-thumb-sm stop-thumb-fallback">${escapeHtml(s.indexLabel)}</div>`;
+      : `<div class="stop-thumb-sm stop-thumb-fallback ${s.isReturnToBase ? 'is-return' : ''}">${escapeHtml(fallbackGlyph)}</div>`;
     const photoCount = Array.isArray(s.photos) ? s.photos.length : 0;
     const subParts = [];
     if (showCountryInSub) {
@@ -547,13 +548,30 @@
       subParts.push(`${photoCount} ${photoCount === 1 ? 'foto' : 'fotos'}`);
     }
 
+    const isExcursionChrono = Boolean(showCountryInSub && s.isExcursion);
+    const isReturn = Boolean(s.isReturnToBase);
+    const itemClasses = [
+      'stop-item',
+      s.key === state.activeStopKey ? 'active' : '',
+      isExcursionChrono ? 'is-excursion' : '',
+      isReturn ? 'is-return-to-base' : ''
+    ].filter(Boolean).join(' ');
+
+    let editorialSubHtml = '';
+    if (isReturn) {
+      editorialSubHtml = `<div class="stop-sub stop-editorial-sub">Regreso desde ${escapeHtml(s.returnFrom || 'excursión')}</div>`;
+    } else if (isExcursionChrono) {
+      editorialSubHtml = `<div class="stop-sub stop-editorial-sub">Excursión desde ${escapeHtml(s.parentStopName || 'base')}</div>`;
+    }
+
     return `
-      <div class="stop-item ${s.key === state.activeStopKey ? 'active' : ''}" data-stop-key="${escapeHtml(s.key)}">
+      <div class="${itemClasses}" data-stop-key="${escapeHtml(s.key)}">
         <div class="stop-num">${escapeHtml(s.indexLabel)}</div>
         ${thumbHtml}
         <div class="stop-info">
           <div class="stop-city">${escapeHtml(s.title)}</div>
-          <div class="stop-sub">${escapeHtml(subParts.join(' · ') || 'Ruta')}</div>
+          ${editorialSubHtml}
+          ${!isReturn ? `<div class="stop-sub">${escapeHtml(subParts.join(' · ') || 'Ruta')}</div>` : ''}
         </div>
       </div>
     `;
@@ -734,7 +752,11 @@
 
     $('peek-kicker').textContent = `PARADA ${s.indexLabel}${s.country ? ' · ' + s.country.toUpperCase() : ''}`;
     $('peek-city').textContent = s.title;
-    $('peek-sub').textContent = `${s.notes.length} relato(s) · ${s.photos.length} foto(s) · ${s.dateLabel}`;
+    $('peek-sub').textContent = s.isReturnToBase
+      ? `Regreso desde ${s.returnFrom || 'excursión'}${s.dateLabel ? ' · ' + s.dateLabel : ''}`
+      : (s.isExcursion && s.parentStopName
+          ? `Excursión desde ${s.parentStopName} · ${s.photos.length} foto(s) · ${s.dateLabel}`
+          : `${s.notes.length} relato(s) · ${s.photos.length} foto(s) · ${s.dateLabel}`);
 
     const shouldHide = state.mobileView !== 'map' || tourPlaying;
     peekEl.classList.toggle('hidden-peek', shouldHide);
@@ -918,6 +940,16 @@
           <span>·</span>
           <span>${escapeHtml(s.dateLabel)}</span>
         </div>
+
+        ${s.isReturnToBase ? `
+          <div class="subplaces-row">
+            <span class="subplace-chip">Regreso desde ${escapeHtml(s.returnFrom || 'excursión')}</span>
+          </div>
+        ` : (s.isExcursion && s.parentStopName ? `
+          <div class="subplaces-row">
+            <span class="subplace-chip">Excursión desde ${escapeHtml(s.parentStopName)}</span>
+          </div>
+        ` : '')}
 
         ${Array.isArray(s.subPlaces) && s.subPlaces.length > 0 ? `
           <div class="subplaces-row">
@@ -1419,7 +1451,11 @@
       $('tour-city').textContent = s.country ? `${s.city}, ${s.country}` : s.city;
       const firstNote = Array.isArray(s.notes) && s.notes[0] ? (s.notes[0].body || s.notes[0].text || '') : '';
       const firstCaption = Array.isArray(s.photos) && s.photos[0] ? (s.photos[0].caption || s.photos[0].title || '') : '';
-      $('tour-quote').textContent = firstNote || firstCaption || s.dateLabel || '';
+      const rawStop = s.raw || {};
+      const excursionHint = rawStop.isReturnToBase
+        ? `Regreso desde ${rawStop.returnFrom || 'excursión'}`
+        : (rawStop.isExcursion && rawStop.parentStopName ? `Excursión desde ${rawStop.parentStopName}` : '');
+      $('tour-quote').textContent = firstNote || firstCaption || excursionHint || s.dateLabel || '';
       fillEl.style.background = 'var(--accent)';
       tourEl.classList.add('visible');
     } else if (info.phase === 'transit' && info.segment) {

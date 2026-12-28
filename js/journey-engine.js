@@ -448,41 +448,42 @@
     const r = best.range;
     const parentId = r.parentRangeId ? String(r.parentRangeId).trim() : '';
     const parent =
-      parentId && parentId !== r.id
-        ? itineraryRanges.find((cand) => cand && cand.id === parentId) || null
+      parentId && parentId !== String(r.id)
+        ? itineraryRanges.find((cand) => cand && String(cand.id) === parentId) || null
         : null;
 
-    let rawPlaceName;
-    let rawSubPlace;
-    let metaInput;
-
-    if (parent) {
-      rawPlaceName = parent.placeName || parent.city || parent.name || parent.label || '';
-      rawSubPlace = r.subPlace || r.placeName || r.city || r.name || r.label || '';
-      metaInput = {
-        placeName: rawPlaceName,
-        subPlace: rawSubPlace,
-        region: parent.region || r.region,
-        country: parent.country || r.country,
-        countryCode: parent.countryCode || r.countryCode,
-        code: parent.code || r.code,
-        flag: parent.flag || r.flag
-      };
-    } else {
-      rawPlaceName = r.placeName || r.city || r.name || r.label || '';
-      rawSubPlace = r.subPlace || '';
-      metaInput = {
-        placeName: rawPlaceName,
-        subPlace: rawSubPlace,
-        region: r.region,
-        country: r.country,
-        countryCode: r.countryCode,
-        code: r.code,
-        flag: r.flag
-      };
-    }
+    const rawPlaceName = r.placeName || r.city || r.name || r.label || '';
+    const rawSubPlace = r.subPlace || '';
+    const metaInput = {
+      placeName: rawPlaceName,
+      subPlace: rawSubPlace,
+      region: r.region || (parent && parent.region) || '',
+      country: r.country || (parent && parent.country) || '',
+      countryCode: r.countryCode || (parent && parent.countryCode) || '',
+      code: r.code || (parent && parent.code) || '',
+      flag: r.flag || (parent && parent.flag) || ''
+    };
 
     const meta = resolvePlaceMetadata(best.lat, best.lng, metaInput);
+
+    let parentPlaceName = null;
+    if (parent) {
+      const parentRawName = parent.placeName || parent.city || parent.name || parent.label || '';
+      const parentCoords = resolveRangeCoords(parent, itineraryRanges, 0);
+      if (parentCoords) {
+        const parentMeta = resolvePlaceMetadata(parentCoords.lat, parentCoords.lng, {
+          placeName: parentRawName,
+          region: parent.region,
+          country: parent.country,
+          countryCode: parent.countryCode,
+          code: parent.code,
+          flag: parent.flag
+        });
+        parentPlaceName = parentMeta.placeName || parentRawName || null;
+      } else {
+        parentPlaceName = parentRawName || null;
+      }
+    }
 
     return {
       lat: best.lat,
@@ -499,6 +500,7 @@
       locationSource: 'itinerary_range',
       rangeId: r.id !== undefined ? r.id : null,
       parentRangeId: parent ? parent.id : null,
+      parentPlaceName,
       reasoning: `Asignado por tramo del itinerario en ${meta.placeName}${meta.subPlace ? ' · ' + meta.subPlace : ''}.`
     };
   }
@@ -646,65 +648,176 @@
     return cur !== range ? cur : null;
   }
 
-  function findChildRangeMatchForPhoto(photo, normPlace, itineraryRanges, rangeById) {
-    if (!photo || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) return null;
-    const photoMs = parseDateMs(photo.takenAt || photo.rawTakenAt || photo.createdAt);
-    const photoPlaceNorm = normalizeStr((normPlace && normPlace.placeName) || photo.placeName || photo.city || '');
-    const photoSubNorm = normalizeStr((normPlace && normPlace.subPlace) || photo.subPlace || '');
+  function getRangeTimeBounds(r) {
+    if (!r || typeof r !== 'object') return null;
+    const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
+    const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
+    const startMs = parseDateMs(startVal);
+    const endMs = parseDateMs(endVal);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null;
+    return {
+      startMs,
+      endMs,
+      startAt: typeof startVal === 'string' && startVal ? startVal : msToWallIso(startMs),
+      endAt: typeof endVal === 'string' && endVal ? endVal : msToWallIso(endMs),
+      duration: endMs - startMs
+    };
+  }
 
-    let best = null;
-    let bestByRangeId = false;
+  function findMatchingRangeForStop(stop, itineraryRanges, rangeById) {
+    if (!stop || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) return null;
+    const stopPlaceNorm = normalizeStr(stop.placeName);
+    const stopStartMs = Number.isFinite(stop.startMs) ? stop.startMs : parseDateMs(stop.startAt);
+    const stopEndMs = Number.isFinite(stop.endMs) ? stop.endMs : (Number.isFinite(stopStartMs) ? stopStartMs : parseDateMs(stop.endAt));
+
+    if (Array.isArray(stop.photos) && rangeById) {
+      let bestById = null;
+      let bestByIdDur = Infinity;
+      for (let i = 0; i < stop.photos.length; i++) {
+        const p = stop.photos[i];
+        if (!p || p.rangeId == null || p.rangeId === '') continue;
+        const r = rangeById.get(String(p.rangeId));
+        if (!r) continue;
+        const rPlaceNorm = normalizeRangePlaceName(r);
+        if (stopPlaceNorm && rPlaceNorm && rPlaceNorm !== stopPlaceNorm) continue;
+        const b = getRangeTimeBounds(r);
+        const dur = b ? b.duration : Infinity;
+        if (!bestById || dur < bestByIdDur) {
+          bestById = r;
+          bestByIdDur = dur;
+        }
+      }
+      if (bestById) return bestById;
+    }
+
+    if (!stopPlaceNorm) return null;
+
+    let bestRange = null;
+    let bestContainsStart = false;
     let bestDuration = Infinity;
 
     for (let i = 0; i < itineraryRanges.length; i++) {
       const r = itineraryRanges[i];
       if (!r || typeof r !== 'object') continue;
-      const pid = r.parentRangeId != null ? String(r.parentRangeId).trim() : '';
-      if (!pid) continue;
-      const parent = resolveTopParentRange(r, rangeById);
-      if (!parent) continue;
+      const rPlaceNorm = normalizeRangePlaceName(r);
+      if (!rPlaceNorm || rPlaceNorm !== stopPlaceNorm) continue;
 
-      const byRangeId =
-        photo.rangeId != null &&
-        photo.rangeId !== '' &&
-        r.id != null &&
-        String(photo.rangeId) === String(r.id);
-
-      const childPlaceNorm = normalizeRangePlaceName(r);
-      const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
-      const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
-      const startMs = parseDateMs(startVal);
-      const endMs = parseDateMs(endVal);
-
-      let byPlaceAndTime = false;
-      if (
-        childPlaceNorm &&
-        (photoPlaceNorm === childPlaceNorm || photoSubNorm === childPlaceNorm) &&
-        Number.isFinite(photoMs) &&
-        Number.isFinite(startMs) &&
-        Number.isFinite(endMs) &&
-        endMs >= startMs &&
-        photoMs >= startMs &&
-        photoMs <= endMs
-      ) {
-        byPlaceAndTime = true;
+      const b = getRangeTimeBounds(r);
+      let containsStart = false;
+      if (Number.isFinite(stopStartMs) && b) {
+        containsStart = stopStartMs >= b.startMs && stopStartMs <= b.endMs;
+        const effEnd = Number.isFinite(stopEndMs) ? stopEndMs : stopStartMs;
+        const overlaps = b.startMs <= effEnd && b.endMs >= stopStartMs;
+        if (!containsStart && !overlaps) continue;
       }
 
-      if (!byRangeId && !byPlaceAndTime) continue;
-
-      const duration = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : Infinity;
+      const duration = b ? b.duration : Infinity;
       if (
-        !best ||
-        (byRangeId && !bestByRangeId) ||
-        (byRangeId === bestByRangeId && duration < bestDuration)
+        !bestRange ||
+        (containsStart && !bestContainsStart) ||
+        (containsStart === bestContainsStart && duration < bestDuration)
       ) {
-        best = { childRange: r, parentRange: parent };
-        bestByRangeId = byRangeId;
+        bestRange = r;
+        bestContainsStart = containsStart;
         bestDuration = duration;
       }
     }
 
-    return best;
+    return bestRange;
+  }
+
+  function findExcursionParentForStop(stop, itineraryRanges, rangeById) {
+    if (!stop || !Array.isArray(itineraryRanges) || itineraryRanges.length === 0) return null;
+    const stopPlaceNorm = normalizeStr(stop.placeName);
+    if (!stopPlaceNorm) return null;
+
+    const childRange = findMatchingRangeForStop(stop, itineraryRanges, rangeById);
+    const childBounds = childRange ? getRangeTimeBounds(childRange) : null;
+    const stopStartMs = Number.isFinite(stop.startMs) ? stop.startMs : parseDateMs(stop.startAt);
+    const stopEndMs = Number.isFinite(stop.endMs) ? stop.endMs : (Number.isFinite(stopStartMs) ? stopStartMs : parseDateMs(stop.endAt));
+
+    if (childRange && childRange.parentRangeId != null && String(childRange.parentRangeId).trim() !== '') {
+      const directParent = resolveTopParentRange(childRange, rangeById);
+      if (directParent && normalizeRangePlaceName(directParent) !== stopPlaceNorm) {
+        const parentCoords = resolveRangeCoords(directParent, itineraryRanges, 0);
+        if (parentCoords) {
+          const parentMeta = resolvePlaceMetadata(parentCoords.lat, parentCoords.lng, {
+            placeName: directParent.placeName || directParent.city || directParent.name || directParent.label || '',
+            region: directParent.region,
+            country: directParent.country,
+            countryCode: directParent.countryCode,
+            code: directParent.code,
+            flag: directParent.flag
+          });
+          const parentBounds = getRangeTimeBounds(directParent);
+          return {
+            childRange,
+            childBounds,
+            parentRange: directParent,
+            parentBounds,
+            parentCoords,
+            parentMeta,
+            viaParentRangeId: true,
+            parentContinuesAfter: true
+          };
+        }
+      }
+    }
+
+    const refStartMs = childBounds ? childBounds.startMs : stopStartMs;
+    const refEndMs = childBounds ? childBounds.endMs : stopEndMs;
+    if (Number.isFinite(refStartMs) && Number.isFinite(refEndMs)) {
+      let bestParent = null;
+      let bestBounds = null;
+      let bestCoords = null;
+
+      for (let i = 0; i < itineraryRanges.length; i++) {
+        const cand = itineraryRanges[i];
+        if (!cand || typeof cand !== 'object') continue;
+        if (childRange && cand === childRange) continue;
+        if (cand.parentRangeId != null && String(cand.parentRangeId).trim() !== '') continue;
+
+        const candPlaceNorm = normalizeRangePlaceName(cand);
+        if (!candPlaceNorm || candPlaceNorm === stopPlaceNorm) continue;
+
+        const candBounds = getRangeTimeBounds(cand);
+        if (!candBounds) continue;
+
+        if (candBounds.startMs <= refStartMs && candBounds.endMs > refEndMs) {
+          if (Number.isFinite(stopEndMs) && candBounds.endMs <= stopEndMs) continue;
+          const coords = resolveRangeCoords(cand, itineraryRanges, 0);
+          if (!coords) continue;
+          if (!bestParent || candBounds.duration < bestBounds.duration) {
+            bestParent = cand;
+            bestBounds = candBounds;
+            bestCoords = coords;
+          }
+        }
+      }
+
+      if (bestParent) {
+        const parentMeta = resolvePlaceMetadata(bestCoords.lat, bestCoords.lng, {
+          placeName: bestParent.placeName || bestParent.city || bestParent.name || bestParent.label || '',
+          region: bestParent.region,
+          country: bestParent.country,
+          countryCode: bestParent.countryCode,
+          code: bestParent.code,
+          flag: bestParent.flag
+        });
+        return {
+          childRange,
+          childBounds,
+          parentRange: bestParent,
+          parentBounds: bestBounds,
+          parentCoords: bestCoords,
+          parentMeta,
+          viaParentRangeId: false,
+          parentContinuesAfter: true
+        };
+      }
+    }
+
+    return null;
   }
 
   function findArrivalTransportForStop(toStop, itineraryRanges) {
@@ -714,15 +827,20 @@
 
     const toStartMs = Number.isFinite(toStop.startMs) ? toStop.startMs : parseDateMs(toStop.startAt);
     const toEndMs = Number.isFinite(toStop.endMs) ? toStop.endMs : parseDateMs(toStop.endAt);
+    const photoRangeIds = new Set(
+      (Array.isArray(toStop.photos) ? toStop.photos : [])
+        .map((p) => (p && p.rangeId != null && p.rangeId !== '' ? String(p.rangeId) : ''))
+        .filter(Boolean)
+    );
 
     let bestMode = null;
+    let bestByRangeId = false;
     let bestContainsStart = false;
     let bestDuration = Infinity;
 
     for (let i = 0; i < itineraryRanges.length; i++) {
       const r = itineraryRanges[i];
       if (!r || typeof r !== 'object') continue;
-      if (r.parentRangeId && String(r.parentRangeId).trim() !== '') continue;
 
       const mode = r.arrivalTransport ? String(r.arrivalTransport).trim() : '';
       if (!mode || !TRANSPORT_MODES[mode]) continue;
@@ -730,26 +848,26 @@
       const rPlaceNorm = normalizeRangePlaceName(r);
       if (!rPlaceNorm || rPlaceNorm !== toPlaceNorm) continue;
 
-      const startVal = r.startAt !== undefined ? r.startAt : (r.start !== undefined ? r.start : (r.from !== undefined ? r.from : r.startMs));
-      const endVal = r.endAt !== undefined ? r.endAt : (r.end !== undefined ? r.end : (r.to !== undefined ? r.to : r.endMs));
-      const rStartMs = parseDateMs(startVal);
-      const rEndMs = parseDateMs(endVal);
+      const byRangeId = Boolean(r.id != null && photoRangeIds.has(String(r.id)));
 
+      const b = getRangeTimeBounds(r);
       let containsStart = false;
-      if (Number.isFinite(toStartMs) && Number.isFinite(rStartMs) && Number.isFinite(rEndMs) && rEndMs >= rStartMs) {
-        containsStart = toStartMs >= rStartMs && toStartMs <= rEndMs;
+      if (Number.isFinite(toStartMs) && b) {
+        containsStart = toStartMs >= b.startMs && toStartMs <= b.endMs;
         const effEnd = Number.isFinite(toEndMs) ? toEndMs : toStartMs;
-        const overlaps = rStartMs <= effEnd && rEndMs >= toStartMs;
-        if (!containsStart && !overlaps) continue;
+        const overlaps = b.startMs <= effEnd && b.endMs >= toStartMs;
+        if (!byRangeId && !containsStart && !overlaps) continue;
       }
 
-      const duration = Number.isFinite(rStartMs) && Number.isFinite(rEndMs) && rEndMs >= rStartMs ? rEndMs - rStartMs : Infinity;
+      const duration = b ? b.duration : Infinity;
       if (
         !bestMode ||
-        (containsStart && !bestContainsStart) ||
-        (containsStart === bestContainsStart && duration < bestDuration)
+        (byRangeId && !bestByRangeId) ||
+        (byRangeId === bestByRangeId && containsStart && !bestContainsStart) ||
+        (byRangeId === bestByRangeId && containsStart === bestContainsStart && duration < bestDuration)
       ) {
         bestMode = mode;
+        bestByRangeId = byRangeId;
         bestContainsStart = containsStart;
         bestDuration = duration;
       }
@@ -817,76 +935,60 @@
     const timelineItems = [];
     for (let i = 0; i < locatedPhotos.length; i++) {
       const p = locatedPhotos[i];
-      const normPlace = normalizeTimelinePlace(p);
-      const childFold = findChildRangeMatchForPhoto(p, normPlace, itineraryRanges, rangeById);
-
-      if (childFold && childFold.parentRange) {
-        const parent = childFold.parentRange;
-        const child = childFold.childRange;
-        const parentCoords = resolveRangeCoords(parent, itineraryRanges, 0);
-        const refLat = parentCoords ? parentCoords.lat : Number(p.lat);
-        const refLng = parentCoords ? parentCoords.lng : Number(p.lng);
-        const rawSub =
-          child.subPlace ||
-          child.placeName ||
-          child.city ||
-          child.name ||
-          child.label ||
-          normPlace.subPlace ||
-          '';
-        const parentMeta = resolvePlaceMetadata(refLat, refLng, {
-          placeName: parent.placeName || parent.city || parent.name || parent.label || '',
-          subPlace: rawSub,
-          region: parent.region,
-          country: parent.country,
-          countryCode: parent.countryCode,
-          code: parent.code,
-          flag: parent.flag
-        });
-        const effectiveSub =
-          parentMeta.subPlace ||
-          (normalizeStr(rawSub) !== normalizeStr(parentMeta.placeName) ? rawSub : '');
-        const effectivePhoto = Object.assign({}, p, {
-          placeName: parentMeta.placeName,
-          city: parentMeta.placeName,
-          subPlace: effectiveSub,
-          region: parentMeta.region || p.region || '',
-          country: parentMeta.country || p.country || '',
-          countryCode: parentMeta.countryCode || p.countryCode || '',
-          code: parentMeta.code || p.code || '',
-          flag: parentMeta.flag || p.flag || ''
-        });
-
-        timelineItems.push({
-          kind: 'photo',
-          data: effectivePhoto,
-          lat: Number(p.lat),
-          lng: Number(p.lng),
-          clusterLat: parentCoords ? parentCoords.lat : Number(p.lat),
-          clusterLng: parentCoords ? parentCoords.lng : Number(p.lng),
-          placeName: parentMeta.placeName || '',
-          subPlace: effectiveSub || '',
-          normMeta: parentMeta,
-          timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
-          iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
-          seq: i
-        });
-      } else {
-        timelineItems.push({
-          kind: 'photo',
-          data: p,
-          lat: Number(p.lat),
-          lng: Number(p.lng),
-          clusterLat: Number(p.lat),
-          clusterLng: Number(p.lng),
-          placeName: normPlace.placeName || '',
-          subPlace: normPlace.subPlace || '',
-          normMeta: normPlace,
-          timeMs: parseDateMs(p.takenAt || p.rawTakenAt || p.createdAt),
-          iso: p.takenAt || p.rawTakenAt || p.createdAt || '',
-          seq: i
-        });
+      let effectivePhoto = p;
+      if (p.locationSource === 'itinerary_range' && p.rangeId != null && p.rangeId !== '') {
+        const matchedRange = rangeById.get(String(p.rangeId));
+        if (matchedRange && matchedRange.parentRangeId) {
+          const parentRange = resolveTopParentRange(matchedRange, rangeById);
+          const rangePlaceNorm = normalizeRangePlaceName(matchedRange);
+          const photoPlaceNorm = normalizeStr(p.placeName || p.city || '');
+          const parentPlaceNorm = parentRange ? normalizeRangePlaceName(parentRange) : '';
+          if (
+            parentPlaceNorm &&
+            rangePlaceNorm &&
+            rangePlaceNorm !== parentPlaceNorm &&
+            photoPlaceNorm === parentPlaceNorm
+          ) {
+            const rangeCoords = resolveRangeCoords(matchedRange, itineraryRanges, 0);
+            const refLat = rangeCoords ? rangeCoords.lat : Number(p.lat);
+            const refLng = rangeCoords ? rangeCoords.lng : Number(p.lng);
+            const fixedMeta = resolvePlaceMetadata(refLat, refLng, {
+              placeName: matchedRange.placeName || matchedRange.city || matchedRange.name || matchedRange.label || '',
+              subPlace: matchedRange.subPlace || '',
+              region: matchedRange.region || (parentRange && parentRange.region) || '',
+              country: matchedRange.country || (parentRange && parentRange.country) || '',
+              countryCode: matchedRange.countryCode || (parentRange && parentRange.countryCode) || '',
+              code: matchedRange.code || (parentRange && parentRange.code) || '',
+              flag: matchedRange.flag || (parentRange && parentRange.flag) || ''
+            });
+            effectivePhoto = Object.assign({}, p, {
+              placeName: fixedMeta.placeName,
+              city: fixedMeta.placeName,
+              subPlace: fixedMeta.subPlace || '',
+              region: fixedMeta.region || p.region || '',
+              country: fixedMeta.country || p.country || '',
+              countryCode: fixedMeta.countryCode || p.countryCode || '',
+              code: fixedMeta.code || p.code || '',
+              flag: fixedMeta.flag || p.flag || ''
+            });
+          }
+        }
       }
+      const normPlace = normalizeTimelinePlace(effectivePhoto);
+      timelineItems.push({
+        kind: 'photo',
+        data: effectivePhoto,
+        lat: Number(effectivePhoto.lat),
+        lng: Number(effectivePhoto.lng),
+        clusterLat: Number(effectivePhoto.lat),
+        clusterLng: Number(effectivePhoto.lng),
+        placeName: normPlace.placeName || '',
+        subPlace: normPlace.subPlace || '',
+        normMeta: normPlace,
+        timeMs: parseDateMs(effectivePhoto.takenAt || effectivePhoto.rawTakenAt || effectivePhoto.createdAt),
+        iso: effectivePhoto.takenAt || effectivePhoto.rawTakenAt || effectivePhoto.createdAt || '',
+        seq: i
+      });
     }
 
     const nonLocatedNotes = [];
@@ -967,7 +1069,7 @@
     }
 
     const occurrenceBySlug = {};
-    const stops = clusters.map((cluster, idx) => {
+    let stops = clusters.map((cluster, idx) => {
       const index = idx + 1;
       const indexLabel = String(index).padStart(2, '0');
       const lat = Number(cluster.centroidLat.toFixed(6));
@@ -1142,6 +1244,112 @@
       }
     }
 
+    const excursionInfoByStopObj = new Map();
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      const exInfo = findExcursionParentForStop(s, itineraryRanges, rangeById);
+      if (exInfo && exInfo.parentMeta && exInfo.parentRange) {
+        s.isExcursion = true;
+        s.parentStopName = exInfo.parentMeta.placeName;
+        s.parentRangeId = exInfo.parentRange.id != null ? exInfo.parentRange.id : null;
+        excursionInfoByStopObj.set(s, exInfo);
+      }
+    }
+
+    const expandedStops = [];
+    const returnSourceMap = new Map();
+    for (let i = 0; i < stops.length; i++) {
+      const cur = stops[i];
+      expandedStops.push(cur);
+
+      const exInfo = excursionInfoByStopObj.get(cur);
+      if (exInfo && i < stops.length - 1) {
+        const nextStop = stops[i + 1];
+        const parentNorm = normalizeStr(exInfo.parentMeta.placeName);
+        const nextNorm = normalizeStr(nextStop.placeName);
+        if (nextNorm !== parentNorm && (exInfo.viaParentRangeId || exInfo.parentContinuesAfter)) {
+          const rLat = Number(exInfo.parentCoords.lat.toFixed(6));
+          const rLng = Number(exInfo.parentCoords.lng.toFixed(6));
+          const rawRetStartAt =
+            (exInfo.childBounds && exInfo.childBounds.endAt) ||
+            (exInfo.childRange && exInfo.childRange.endAt) ||
+            cur.endAt ||
+            cur.startAt ||
+            '';
+          const rawRetEndAt =
+            (exInfo.parentBounds && exInfo.parentBounds.endAt) ||
+            exInfo.parentRange.endAt ||
+            rawRetStartAt;
+          const retStartMs = parseDateMs(rawRetStartAt);
+          let retEndMs = parseDateMs(rawRetEndAt);
+          let retEndAt = rawRetEndAt;
+          if (Number.isFinite(retStartMs) && (!Number.isFinite(retEndMs) || retEndMs < retStartMs)) {
+            retEndMs = retStartMs;
+            retEndAt = rawRetStartAt;
+          }
+
+          const returnStop = {
+            placeName: exInfo.parentMeta.placeName,
+            subPlaces: [],
+            subDestinations: [],
+            region: exInfo.parentMeta.region,
+            country: exInfo.parentMeta.country,
+            countryCode: exInfo.parentMeta.countryCode,
+            code: exInfo.parentMeta.code,
+            flag: exInfo.parentMeta.flag,
+            lat: rLat,
+            lng: rLng,
+            dms: ViajeGeo ? ViajeGeo.formatDMS(rLat, rLng) : '',
+            startAt: rawRetStartAt,
+            endAt: retEndAt,
+            startMs: Number.isFinite(retStartMs) ? retStartMs : null,
+            endMs: Number.isFinite(retEndMs) ? retEndMs : null,
+            photos: [],
+            notes: [],
+            coverPhotoId: null,
+            isReturnToBase: true,
+            returnFrom: cur.placeName,
+            parentRangeId: exInfo.parentRange.id != null ? exInfo.parentRange.id : null
+          };
+          returnSourceMap.set(returnStop, { excursionStop: cur, exInfo });
+          expandedStops.push(returnStop);
+        }
+      }
+    }
+
+    const finalOccurrenceBySlug = {};
+    stops = expandedStops.map((s, idx) => {
+      const index = idx + 1;
+      const indexLabel = String(index).padStart(2, '0');
+      const baseSlug = slugify(s.placeName);
+      finalOccurrenceBySlug[baseSlug] = (finalOccurrenceBySlug[baseSlug] || 0) + 1;
+      const key = `${baseSlug}-${finalOccurrenceBySlug[baseSlug]}`;
+      const override = stopOverrides[key] || stopOverrides[indexLabel] || {};
+      const title = override.customTitle ? String(override.customTitle).trim() : s.placeName;
+      const coverPhotoId = s.isReturnToBase
+        ? null
+        : (override.coverPhotoId && s.photos.some((p) => p.id === override.coverPhotoId)
+            ? override.coverPhotoId
+            : (s.photos.length > 0 ? s.photos[0].id : null));
+
+      const reindexed = Object.assign({}, s, {
+        index,
+        indexLabel,
+        key,
+        title,
+        customTitle: override.customTitle || null,
+        coverPhotoId,
+        nextTransportOverride: override.nextTransport || null
+      });
+      if (excursionInfoByStopObj.has(s)) {
+        excursionInfoByStopObj.set(reindexed, excursionInfoByStopObj.get(s));
+      }
+      if (returnSourceMap.has(s)) {
+        returnSourceMap.set(reindexed, returnSourceMap.get(s));
+      }
+      return reindexed;
+    });
+
     const segments = [];
     let totalKm = 0;
     for (let i = 0; i < stops.length - 1; i++) {
@@ -1168,13 +1376,37 @@
           ? fromOverride.nextTransport
           : null;
 
-      const rangeArrivalTransport = findArrivalTransportForStop(to, itineraryRanges);
-
-      const transport =
-        stableTransport ||
-        fromTransport ||
-        rangeArrivalTransport ||
-        inferTransportMode(rawKm);
+      let transport = stableTransport || fromTransport;
+      if (!transport) {
+        const isReturnLeg = Boolean(
+          to.isReturnToBase ||
+          (from.isExcursion && from.parentStopName && normalizeStr(to.placeName) === normalizeStr(from.parentStopName))
+        );
+        if (isReturnLeg) {
+          const retInfo = returnSourceMap.get(to);
+          const exInfo = (retInfo && retInfo.exInfo) || excursionInfoByStopObj.get(from) || null;
+          const childRangeTransport =
+            exInfo &&
+            exInfo.childRange &&
+            exInfo.childRange.arrivalTransport &&
+            TRANSPORT_MODES[String(exInfo.childRange.arrivalTransport).trim()]
+              ? String(exInfo.childRange.arrivalTransport).trim()
+              : null;
+          const prevSeg = segments.length > 0 ? segments[segments.length - 1] : null;
+          const prevExcursionLegTransport =
+            prevSeg && prevSeg.toKey === from.key && prevSeg.transport && TRANSPORT_MODES[prevSeg.transport]
+              ? prevSeg.transport
+              : null;
+          transport =
+            childRangeTransport ||
+            prevExcursionLegTransport ||
+            findArrivalTransportForStop(from, itineraryRanges) ||
+            inferTransportMode(rawKm);
+        } else {
+          const rangeArrivalTransport = findArrivalTransportForStop(to, itineraryRanges);
+          transport = rangeArrivalTransport || inferTransportMode(rawKm);
+        }
+      }
 
       totalKm += km;
       segments.push({

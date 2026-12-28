@@ -740,6 +740,27 @@ button, label, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-c
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.stop-editorial-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  letter-spacing: 0.02em;
+}
+.stop-item.is-excursion {
+  margin-left: 14px;
+  border-left: 2px solid var(--accent-soft);
+  padding-left: 9px;
+}
+.stop-item.is-return-to-base {
+  background: var(--surface-hover);
+  border-color: var(--border-hairline);
+}
+.stop-thumb-fallback.is-return {
+  font-size: 15px;
+  background: var(--surface-solid);
+  border-color: var(--border-strong);
+  color: var(--ink-secondary);
+}
 
 .leg-connector {
   display: flex;
