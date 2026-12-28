@@ -29,7 +29,9 @@
     play: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
     pause: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
     playMobile: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
-    pauseMobile: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
+    pauseMobile: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+    checkSquare: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
+    check: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>'
   };
 
   const MONTHS_ES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
@@ -57,9 +59,15 @@
     cameraClockOffsets: {},
     journey: null,
     activeStopKey: null,
+    lastJournalStopKey: null,
     railView: 'chrono', // 'chrono' | 'country'
     collapsedCountries: new Set(),
     journalSubFilter: { stopKey: null, value: 'ALL' },
+    journalSelectMode: false,
+    selectedPhotoIds: new Set(),
+    batchEditMode: 'place', // 'place' | 'date'
+    batchDateMode: 'shift', // 'shift' | 'fixed'
+    batchChosenCity: null,
     mobileView: 'map', // 'map' | 'route' | 'journal'
     desktopPanels: { rail: true, journal: true },
     palette: 'editorial',
@@ -72,6 +80,8 @@
     photoUrlCache: new Map(), // photoId -> { thumbUrl, fullUrl, ownedThumb, ownedFull }
     aiThumbCache: new Map(),  // photoId -> base64
     lightbox: { open: false, photoId: null, listIds: [] },
+    lbRelocateScope: 'single', // 'single' | '1h' | '2h' | '4h' | 'day'
+    lbDateScope: 'single',     // 'single' | '1h' | '2h' | '4h' | 'day'
     pickContext: null,        // { mode: 'pending'|'relocate'|'checkpoint', photoId, returnModal }
     checkpointCoords: null,   // { lat, lng, placeName, region, country, countryCode, code, flag }
     rangeDraftCity: null,
@@ -958,6 +968,32 @@
     return chips.length >= 2 ? chips : [];
   }
 
+  function updateBatchBar() {
+    const bar = $('journal-batch-bar');
+    const sheet = $('journal-sheet');
+    if (!bar) return;
+    const journalVisible = isMobile()
+      ? state.mobileView === 'journal'
+      : Boolean(state.desktopPanels && state.desktopPanels.journal);
+    const show = Boolean(state.journalSelectMode && !isReadOnly() && journalVisible);
+    bar.hidden = !show;
+    if (sheet) sheet.classList.toggle('has-batch-bar', show);
+    const count = state.selectedPhotoIds.size;
+    const countEl = $('batch-bar-count');
+    if (countEl) countEl.textContent = `${count} sel.`;
+    const disabled = count === 0;
+    ['btn-batch-place', 'btn-batch-date', 'btn-batch-confirm', 'btn-batch-delete'].forEach((id) => {
+      const btn = $(id);
+      if (btn) btn.disabled = disabled;
+    });
+  }
+
+  function exitJournalSelectMode() {
+    state.journalSelectMode = false;
+    state.selectedPhotoIds.clear();
+    updateBatchBar();
+  }
+
   function renderJournal() {
     const box = $('journal-content');
     if (!box) return;
@@ -965,6 +1001,8 @@
     const s = stops.find((x) => x.key === state.activeStopKey) || stops[0] || null;
 
     if (!s) {
+      state.lastJournalStopKey = null;
+      exitJournalSelectMode();
       box.innerHTML = `
         <div class="stop-hero">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -979,6 +1017,12 @@
       `;
       box.querySelector('[data-close-sheets]')?.addEventListener('click', () => setMobileView('map'));
       return;
+    }
+
+    if (state.lastJournalStopKey !== s.key) {
+      state.lastJournalStopKey = s.key;
+      state.journalSelectMode = false;
+      state.selectedPhotoIds.clear();
     }
 
     const totalStr = String(stops.length).padStart(2, '0');
@@ -998,6 +1042,17 @@
       state.journalSubFilter.value = 'ALL';
     }
     const filteredPhotos = activeChip ? s.photos.filter(activeChip.matchFn) : s.photos;
+
+    const stopPhotoIds = new Set(s.photos.map((p) => p.id));
+    for (const pid of Array.from(state.selectedPhotoIds)) {
+      if (!stopPhotoIds.has(pid)) state.selectedPhotoIds.delete(pid);
+    }
+    if (readOnly || filteredPhotos.length === 0) {
+      state.journalSelectMode = false;
+      if (readOnly) state.selectedPhotoIds.clear();
+    }
+    const showSelectControls = !readOnly && filteredPhotos.length > 0;
+    const allFilteredSelected = showSelectControls && filteredPhotos.every((p) => state.selectedPhotoIds.has(p.id));
 
     box.innerHTML = `
       <div class="stop-hero">
@@ -1104,9 +1159,20 @@
       </div>
 
       <div class="journal-section">
-        <div class="section-head">
+        <div class="section-head journal-contact-head">
           <span class="eyebrow">Hoja de Contacto</span>
-          <span class="eyebrow">${activeFilterKey !== 'ALL' ? `${filteredPhotos.length} de ${s.photos.length}` : `${s.photos.length}`} captura(s)</span>
+          <div class="journal-contact-right">
+            <span class="eyebrow">${activeFilterKey !== 'ALL' ? `${filteredPhotos.length} de ${s.photos.length}` : `${s.photos.length}`} captura(s)</span>
+            ${showSelectControls ? (!state.journalSelectMode ? `
+              <button id="btn-journal-select-mode" class="btn btn-sm journal-select-btn" type="button">
+                ${ICONS.checkSquare}
+                <span>Seleccionar</span>
+              </button>
+            ` : `
+              <button id="btn-journal-select-all" class="btn btn-sm journal-select-btn" type="button">${allFilteredSelected ? 'Ninguna' : 'Todas'}</button>
+              <button id="btn-journal-select-done" class="btn btn-sm btn-primary journal-select-btn" type="button">Listo</button>
+            `) : ''}
+          </div>
         </div>
         ${subFilters.length >= 2 ? `
           <div class="subdest-filter-row" role="tablist" aria-label="Filtrar fotos por sub-destino">
@@ -1131,10 +1197,13 @@
             const specsText = p.cameraSpecs || p.camera || formatShortDateTime(p.takenAt);
             const isCalibrated = Number(p.timeShiftMs) !== 0;
             const showSubPlace = Boolean(p.subPlace && p.subPlace !== p.placeName);
+            const isSelectable = Boolean(state.journalSelectMode && !readOnly);
+            const isSelected = isSelectable && state.selectedPhotoIds.has(p.id);
             return `
-              <figure class="photo-frame" data-open-photo="${escapeHtml(p.id)}" style="margin:0;">
+              <figure class="photo-frame ${isSelectable ? 'is-selectable' : ''} ${isSelected ? 'is-selected' : ''}" data-open-photo="${escapeHtml(p.id)}" style="margin:0;">
                 <div class="photo-img-wrap">
                   ${thumb ? `<img src="${escapeHtml(thumb)}" alt="${escapeHtml(titleText)}" loading="lazy" />` : ''}
+                  ${isSelectable ? `<span class="photo-select-check" aria-hidden="true">${ICONS.check}</span>` : ''}
                   <span class="raw-tag">${escapeHtml(formatText)}</span>
                   ${(p.favorite || isCalibrated) ? `
                     <div class="photo-badge-tr">
@@ -1152,6 +1221,38 @@
         </div>
       </div>
     `;
+
+    box.querySelector('#btn-journal-select-mode')?.addEventListener('click', () => {
+      if (readOnly) return;
+      const prevScroll = box.scrollTop;
+      state.journalSelectMode = true;
+      state.selectedPhotoIds.clear();
+      renderJournal();
+      box.scrollTop = prevScroll;
+    });
+
+    box.querySelector('#btn-journal-select-done')?.addEventListener('click', () => {
+      const prevScroll = box.scrollTop;
+      exitJournalSelectMode();
+      renderJournal();
+      box.scrollTop = prevScroll;
+    });
+
+    box.querySelector('#btn-journal-select-all')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget;
+      const allNow = filteredPhotos.length > 0 && filteredPhotos.every((p) => state.selectedPhotoIds.has(p.id));
+      if (allNow) {
+        filteredPhotos.forEach((p) => state.selectedPhotoIds.delete(p.id));
+      } else {
+        filteredPhotos.forEach((p) => state.selectedPhotoIds.add(p.id));
+      }
+      box.querySelectorAll('.photo-frame[data-open-photo]').forEach((fig) => {
+        fig.classList.toggle('is-selected', state.selectedPhotoIds.has(fig.dataset.openPhoto));
+      });
+      const nextAll = filteredPhotos.length > 0 && filteredPhotos.every((p) => state.selectedPhotoIds.has(p.id));
+      btn.textContent = nextAll ? 'Ninguna' : 'Todas';
+      updateBatchBar();
+    });
 
     box.querySelectorAll('[data-subdest-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1244,15 +1345,37 @@
 
     box.querySelectorAll('[data-open-photo]').forEach((fig) => {
       fig.addEventListener('click', () => {
+        if (state.journalSelectMode && !readOnly) {
+          const pid = fig.dataset.openPhoto;
+          if (state.selectedPhotoIds.has(pid)) {
+            state.selectedPhotoIds.delete(pid);
+          } else {
+            state.selectedPhotoIds.add(pid);
+          }
+          fig.classList.toggle('is-selected', state.selectedPhotoIds.has(pid));
+          const selectAllBtn = box.querySelector('#btn-journal-select-all');
+          if (selectAllBtn) {
+            const nextAll = filteredPhotos.length > 0 && filteredPhotos.every((p) => state.selectedPhotoIds.has(p.id));
+            selectAllBtn.textContent = nextAll ? 'Ninguna' : 'Todas';
+          }
+          updateBatchBar();
+          return;
+        }
         openLightbox(fig.dataset.openPhoto, filteredPhotos.map((p) => p.id));
       });
     });
+
+    updateBatchBar();
   }
 
   // =========================================================================
   // NAVIGATION & PANEL CONTROLS
   // =========================================================================
   function selectStop(stopKey, shouldFly) {
+    if (stopKey !== state.activeStopKey) {
+      state.journalSelectMode = false;
+      state.selectedPhotoIds.clear();
+    }
     state.activeStopKey = stopKey;
     if (state.globe) {
       state.globe.setActiveStop(stopKey, { fly: Boolean(shouldFly) });
@@ -1287,6 +1410,7 @@
     journal.classList.toggle('collapsed', !showJournal);
     $('btn-toggle-rail').classList.toggle('is-active', showRail);
     $('btn-toggle-journal').classList.toggle('is-active', showJournal);
+    updateBatchBar();
   }
 
   function setMobileView(view) {
@@ -1318,6 +1442,7 @@
       btn.classList.toggle('active', btn.dataset.mtab === view);
     });
     renderMobilePeekCard();
+    updateBatchBar();
   }
 
   function attachSheetSwipeDismiss(sheetEl, onDismiss) {
@@ -1711,7 +1836,7 @@
   }
 
   function closeAllModals() {
-    ['upload-modal', 'clock-modal', 'checkpoint-modal', 'settings-modal'].forEach(closeModal);
+    ['upload-modal', 'clock-modal', 'checkpoint-modal', 'settings-modal', 'batch-edit-modal'].forEach(closeModal);
     closeLightbox();
   }
 
@@ -1799,20 +1924,18 @@
       });
       openModal('upload-modal');
     } else if (ctx.mode === 'relocate' && ctx.photoId) {
-      await assignLocationToPhoto(ctx.photoId, {
-        lat: loc.lat,
-        lng: loc.lng,
-        placeName: loc.placeName,
-        city: loc.placeName,
-        region: loc.region,
-        country: loc.country,
-        countryCode: loc.countryCode,
-        code: loc.code,
-        flag: loc.flag,
-        locationSource: 'manual_map',
-        confidence: 1.0
-      });
-      openLightbox(ctx.photoId, state.lightbox.listIds);
+      const anchor = state.photos.find((x) => x && x.id === ctx.photoId);
+      const scoped = anchor ? getScopedLightboxPhotos(anchor, ctx.scope || 'single') : [];
+      if (scoped.length > 0) {
+        const applied = await applyManualLocationToPhotos(scoped, Object.assign({}, loc, { locationSource: 'manual_map' }));
+        refreshAllUI(true);
+        openLightbox(ctx.photoId, state.lightbox.listIds);
+        if (applied.count > 0) {
+          showToast(`${applied.count} foto(s) movidas a ${applied.placeName}`);
+        }
+      } else {
+        openLightbox(ctx.photoId, state.lightbox.listIds);
+      }
     } else if (ctx.mode === 'checkpoint') {
       state.checkpointCoords = loc;
       $('cp-selected-coords').hidden = false;
@@ -4018,6 +4141,398 @@
   }
 
   // =========================================================================
+  // BATCH EDITING & TIME-WINDOW HELPERS (BOCETO A + BOCETO C)
+  // =========================================================================
+  function shiftWallIso(isoOrRaw, deltaMs) {
+    const baseMs = global.ViajeEngine.parseDateMs(isoOrRaw);
+    if (!Number.isFinite(baseMs)) return null;
+    const shifted = new Date(baseMs + deltaMs);
+    const str = String(isoOrRaw || '').trim();
+    const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str);
+    if (!hasTz && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(str)) {
+      return shifted.toISOString().slice(0, 19);
+    }
+    return shifted.toISOString();
+  }
+
+  function resolvePlacePayloadForBatch(loc) {
+    if (!loc || !global.ViajeEngine.hasValidCoords(loc.lat, loc.lng)) return null;
+    const lat = Number(loc.lat);
+    const lng = Number(loc.lng);
+    const meta = global.ViajeGeo
+      ? (global.ViajeGeo.findNearestCity(lat, lng, 45)?.city || null)
+      : null;
+
+    const rawPlace = {
+      placeName: loc.placeName || loc.city || loc.name || (meta && meta.name) || 'Ubicación',
+      subPlace: '',
+      region: loc.region || (meta && meta.region) || '',
+      country: loc.country || (meta && meta.country) || '',
+      countryCode: loc.countryCode || (meta && meta.countryCode) || '',
+      code: loc.code || (meta && meta.code) || '',
+      flag: loc.flag || (meta && meta.flag) || ''
+    };
+
+    const norm = (global.ViajeGeo && typeof global.ViajeGeo.normalizePlaceResult === 'function')
+      ? global.ViajeGeo.normalizePlaceResult(rawPlace)
+      : rawPlace;
+
+    const placeName = norm.placeName || rawPlace.placeName || 'Ubicación';
+    const region = norm.region || rawPlace.region || '';
+    const country = norm.country || rawPlace.country || '';
+    const countryCode = norm.countryCode || rawPlace.countryCode || '';
+    const code = norm.code || rawPlace.code || '';
+    const flag = norm.flag || rawPlace.flag || '';
+    const placeLabel = placeName && country ? `${placeName}, ${country}` : placeName;
+
+    return { lat, lng, city: placeName, placeName, region, country, countryCode, code, flag, placeLabel };
+  }
+
+  async function applyManualLocationToPhotos(photosList, loc) {
+    const list = Array.isArray(photosList) ? photosList.filter((p) => p && !p.deletedAt) : [];
+    if (list.length === 0) return { count: 0, placeName: '' };
+    const resolved = resolvePlacePayloadForBatch(loc);
+    if (!resolved) {
+      showToast('Selecciona una ubicación con coordenadas válidas');
+      return { count: 0, placeName: '' };
+    }
+    const nowIso = new Date().toISOString();
+    const source = (loc && loc.locationSource) || 'manual_search';
+
+    for (const p of list) {
+      p.lat = resolved.lat;
+      p.lng = resolved.lng;
+      p.city = resolved.city;
+      p.placeName = resolved.placeName;
+      p.region = resolved.region;
+      p.country = resolved.country;
+      p.countryCode = resolved.countryCode;
+      p.code = resolved.code;
+      p.flag = resolved.flag;
+      p.placeLabel = resolved.placeLabel;
+      p.subPlace = null;
+      p.rangeId = null;
+      p.locationSource = source;
+      p.locationConfidence = 1.0;
+      p.locationConfirmed = true;
+      p.manualLock = true;
+      p.needsConfirmation = false;
+      p.updatedAt = nowIso;
+      await global.ViajeStorage.updatePhoto(p);
+    }
+
+    return { count: list.length, placeName: resolved.placeName };
+  }
+
+  async function applyManualDateToPhotos(photosList, computeTakenAtFn) {
+    const list = Array.isArray(photosList) ? photosList.filter((p) => p && !p.deletedAt) : [];
+    if (list.length === 0) return 0;
+    const nowIso = new Date().toISOString();
+    let updatedCount = 0;
+
+    for (const p of list) {
+      const nextTakenAt = computeTakenAtFn(p);
+      if (!nextTakenAt) continue;
+      p.takenAt = nextTakenAt;
+      p.rawTakenAt = nextTakenAt;
+      p.timeShiftMs = 0;
+      p.dateSource = 'manual';
+      p.suspiciousFutureClock = global.ViajeEngine.isSuspiciousFutureDate(nextTakenAt);
+      p.updatedAt = nowIso;
+      await global.ViajeStorage.updatePhoto(p);
+      updatedCount += 1;
+    }
+    return updatedCount;
+  }
+
+  function getSelectedJournalPhotos() {
+    if (!state.selectedPhotoIds || state.selectedPhotoIds.size === 0) return [];
+    return state.photos.filter((p) => p && !p.deletedAt && state.selectedPhotoIds.has(p.id));
+  }
+
+  async function confirmSelectedPhotosAction() {
+    if (isReadOnly()) return;
+    const selected = getSelectedJournalPhotos();
+    if (selected.length === 0) return;
+    const nowIso = new Date().toISOString();
+    for (const p of selected) {
+      p.needsConfirmation = false;
+      p.locationConfirmed = true;
+      p.manualLock = true;
+      p.updatedAt = nowIso;
+      await global.ViajeStorage.updatePhoto(p);
+    }
+    const count = selected.length;
+    exitJournalSelectMode();
+    refreshAllUI(true);
+    showToast(`${count} foto(s) confirmada(s)`);
+  }
+
+  async function deleteSelectedPhotosAction() {
+    if (isReadOnly()) return;
+    const selected = getSelectedJournalPhotos();
+    if (selected.length === 0) return;
+    if (!global.confirm(`¿Eliminar ${selected.length} foto(s) seleccionada(s) del viaje?`)) return;
+    const idSet = new Set(selected.map((p) => p.id));
+    for (const p of selected) {
+      await global.ViajeStorage.deletePhoto(p.id);
+      revokePhotoUrls(p.id);
+    }
+    state.photos = state.photos.filter((p) => p && !idSet.has(p.id));
+    const count = selected.length;
+    exitJournalSelectMode();
+    refreshAllUI(true);
+    showToast(`${count} foto(s) eliminada(s)`);
+  }
+
+  function renderBatchSelectedCity() {
+    const box = $('batch-city-selected');
+    const txt = $('batch-city-selected-text');
+    const applyBtn = $('btn-batch-apply-place');
+    const c = state.batchChosenCity;
+    if (!box || !txt || !applyBtn) return;
+    if (!c) {
+      box.hidden = true;
+      txt.textContent = '';
+      applyBtn.disabled = true;
+      return;
+    }
+    const name = c.placeName || c.name || c.city || 'Ubicación';
+    const country = c.country ? `, ${c.country}` : '';
+    txt.textContent = `${name}${country}`;
+    box.hidden = false;
+    applyBtn.disabled = false;
+  }
+
+  function activateBatchEditTab(mode) {
+    const next = mode === 'date' ? 'date' : 'place';
+    state.batchEditMode = next;
+    document.querySelectorAll('#batch-edit-modal .b-tab').forEach((t) => {
+      const active = t.dataset.betab === next;
+      t.classList.toggle('active', active);
+      t.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('#batch-edit-modal .be-pane').forEach((p) => {
+      p.classList.toggle('active', p.dataset.bepane === next);
+    });
+  }
+
+  function setBatchDateMode(mode) {
+    const next = mode === 'fixed' ? 'fixed' : 'shift';
+    state.batchDateMode = next;
+    document.querySelectorAll('#batch-date-mode-switch [data-batch-datemode]').forEach((btn) => {
+      const active = btn.dataset.batchDatemode === next;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    if ($('batch-date-shift-pane')) $('batch-date-shift-pane').hidden = next !== 'shift';
+    if ($('batch-date-fixed-pane')) $('batch-date-fixed-pane').hidden = next !== 'fixed';
+  }
+
+  function updateBatchShiftPreview() {
+    const el = $('batch-date-shift-preview');
+    if (!el) return;
+    const days = Number($('batch-shift-days')?.value) || 0;
+    const hours = Number($('batch-shift-hours')?.value) || 0;
+    const mins = Number($('batch-shift-mins')?.value) || 0;
+    const deltaMs = ((days * 24 + hours) * 60 + mins) * 60 * 1000;
+    const selected = getSelectedJournalPhotos();
+    const sample = selected.find((p) => p.takenAt || p.rawTakenAt);
+    const beforeIso = (sample && (sample.takenAt || sample.rawTakenAt)) || '2026-12-17T14:15:00';
+    const afterIso = shiftWallIso(beforeIso, deltaMs) || beforeIso;
+    el.textContent = `Ej: ${formatDateTimeWithYear(beforeIso)} → ${formatDateTimeWithYear(afterIso)}`;
+  }
+
+  function openBatchEditModal(mode) {
+    if (isReadOnly()) return;
+    const selected = getSelectedJournalPhotos();
+    if (selected.length === 0) {
+      showToast('Selecciona al menos una fotografía');
+      return;
+    }
+    const titleEl = $('batch-edit-modal-title');
+    if (titleEl) {
+      titleEl.textContent = `Editar ${selected.length} foto(s) seleccionada(s)`;
+    }
+
+    state.batchChosenCity = null;
+    if ($('batch-city-search')) $('batch-city-search').value = '';
+    if ($('batch-city-results')) {
+      $('batch-city-results').hidden = true;
+      $('batch-city-results').innerHTML = '';
+    }
+    renderBatchSelectedCity();
+
+    if ($('batch-shift-days')) $('batch-shift-days').value = '0';
+    if ($('batch-shift-hours')) $('batch-shift-hours').value = '0';
+    if ($('batch-shift-mins')) $('batch-shift-mins').value = '0';
+
+    const sample = selected.find((p) => p.takenAt || p.rawTakenAt);
+    const sampleDt = toDatetimeLocalValue(sample ? (sample.takenAt || sample.rawTakenAt) : new Date().toISOString());
+    if ($('batch-fixed-date')) $('batch-fixed-date').value = sampleDt.slice(0, 10);
+    if ($('batch-keep-time')) $('batch-keep-time').checked = true;
+    if ($('batch-fixed-time-wrap')) $('batch-fixed-time-wrap').hidden = true;
+    if ($('batch-fixed-time')) $('batch-fixed-time').value = sampleDt.slice(11, 16) || '12:00';
+
+    setBatchDateMode('shift');
+    updateBatchShiftPreview();
+    activateBatchEditTab(mode === 'date' ? 'date' : 'place');
+    openModal('batch-edit-modal');
+  }
+
+  async function applyBatchPlaceAction() {
+    if (isReadOnly()) return;
+    const selected = getSelectedJournalPhotos();
+    if (selected.length === 0) return;
+    if (!state.batchChosenCity) {
+      showToast('Elige una ciudad de la lista primero');
+      return;
+    }
+    const res = await applyManualLocationToPhotos(
+      selected,
+      Object.assign({}, state.batchChosenCity, { locationSource: 'manual_search' })
+    );
+    if (res.count === 0) return;
+    closeModal('batch-edit-modal');
+    exitJournalSelectMode();
+    refreshAllUI(true);
+    showToast(`${res.count} foto(s) movidas a ${res.placeName}`);
+  }
+
+  async function applyBatchDateAction() {
+    if (isReadOnly()) return;
+    const selected = getSelectedJournalPhotos();
+    if (selected.length === 0) return;
+
+    let resolverFn = null;
+    if (state.batchDateMode === 'fixed') {
+      const dateVal = ($('batch-fixed-date')?.value || '').trim();
+      if (!dateVal) {
+        showToast('Elige una fecha válida');
+        return;
+      }
+      const keepTime = Boolean($('batch-keep-time')?.checked);
+      const fixedTimeVal = ($('batch-fixed-time')?.value || '12:00').trim() || '12:00';
+      const normalizedFixedTime = fixedTimeVal.length === 5 ? `${fixedTimeVal}:00` : fixedTimeVal;
+
+      resolverFn = (p) => {
+        if (!keepTime) {
+          return `${dateVal}T${normalizedFixedTime}`;
+        }
+        const origStr = String(p.takenAt || p.rawTakenAt || '');
+        const parts = parseIsoParts(origStr);
+        const secMatch = origStr.match(/T\d{2}:\d{2}:(\d{2})/);
+        const hh = parts ? String(parts.hour).padStart(2, '0') : '12';
+        const mm = parts ? String(parts.min).padStart(2, '0') : '00';
+        const ss = secMatch ? secMatch[1] : '00';
+        return `${dateVal}T${hh}:${mm}:${ss}`;
+      };
+    } else {
+      const days = Number($('batch-shift-days')?.value) || 0;
+      const hours = Number($('batch-shift-hours')?.value) || 0;
+      const mins = Number($('batch-shift-mins')?.value) || 0;
+      const deltaMs = ((days * 24 + hours) * 60 + mins) * 60 * 1000;
+      if (deltaMs === 0) {
+        showToast('Indica días, horas o minutos para desplazar');
+        return;
+      }
+      const fallbackBase = new Date().toISOString().slice(0, 19);
+      resolverFn = (p) => shiftWallIso(p.takenAt || p.rawTakenAt || fallbackBase, deltaMs);
+    }
+
+    const updated = await applyManualDateToPhotos(selected, resolverFn);
+    closeModal('batch-edit-modal');
+    exitJournalSelectMode();
+    refreshAllUI(true);
+    showToast(`Fecha actualizada en ${updated} foto(s)`);
+  }
+
+  function getScopedLightboxPhotos(anchorPhoto, mode) {
+    if (!anchorPhoto) return [];
+    const activePhotos = state.photos.filter((p) => p && !p.deletedAt);
+    const m = mode || 'single';
+    if (global.ViajeEngine && typeof global.ViajeEngine.selectPhotosInTimeWindow === 'function') {
+      const res = global.ViajeEngine.selectPhotosInTimeWindow(activePhotos, anchorPhoto, m);
+      if (Array.isArray(res) && res.length > 0) return res;
+    }
+    if (m === 'single') return [anchorPhoto];
+    const anchorMs = global.ViajeEngine.parseDateMs(anchorPhoto.takenAt || anchorPhoto.rawTakenAt);
+    if (!Number.isFinite(anchorMs)) return [anchorPhoto];
+    if (m === 'day') {
+      const ap = parseIsoParts(anchorPhoto.takenAt || anchorPhoto.rawTakenAt);
+      if (!ap) return [anchorPhoto];
+      const matches = activePhotos.filter((p) => {
+        const pp = parseIsoParts(p.takenAt || p.rawTakenAt);
+        return pp && pp.year === ap.year && pp.month === ap.month && pp.day === ap.day;
+      });
+      return matches.length > 0 ? matches : [anchorPhoto];
+    }
+    const hoursMap = { '1h': 1, '2h': 2, '4h': 4 };
+    const windowMs = (hoursMap[m] || 0) * 3600 * 1000;
+    if (!windowMs) return [anchorPhoto];
+    const matches = activePhotos.filter((p) => {
+      const t = global.ViajeEngine.parseDateMs(p.takenAt || p.rawTakenAt);
+      return Number.isFinite(t) && Math.abs(t - anchorMs) <= windowMs;
+    });
+    return matches.length > 0 ? matches : [anchorPhoto];
+  }
+
+  function formatScopeSummary(scopedList) {
+    const list = Array.isArray(scopedList) ? scopedList : [];
+    if (list.length <= 1) return '1 foto seleccionada';
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    let minIso = '';
+    let maxIso = '';
+    for (const p of list) {
+      const iso = p && (p.takenAt || p.rawTakenAt);
+      const ms = global.ViajeEngine.parseDateMs(iso);
+      if (!Number.isFinite(ms)) continue;
+      if (ms < minMs) { minMs = ms; minIso = iso; }
+      if (ms > maxMs) { maxMs = ms; maxIso = iso; }
+    }
+    if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) {
+      return `${list.length} fotos seleccionadas`;
+    }
+    const pa = parseIsoParts(minIso);
+    const pb = parseIsoParts(maxIso);
+    if (pa && pb && pa.year === pb.year && pa.month === pb.month && pa.day === pb.day) {
+      const tA = `${String(pa.hour).padStart(2, '0')}:${String(pa.min).padStart(2, '0')}`;
+      const tB = `${String(pb.hour).padStart(2, '0')}:${String(pb.min).padStart(2, '0')}`;
+      return `${list.length} fotos entre ${tA} y ${tB}`;
+    }
+    return `${list.length} fotos (${formatShortDateTime(minIso)} – ${formatShortDateTime(maxIso)})`;
+  }
+
+  function setLightboxRelocateScope(mode) {
+    const next = mode || 'single';
+    state.lbRelocateScope = next;
+    document.querySelectorAll('#lb-relocate-scope-row [data-lb-relocate-scope]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.lbRelocateScope === next);
+    });
+    const infoEl = $('lb-relocate-scope-info');
+    if (infoEl) {
+      const p = state.photos.find((x) => x && x.id === state.lightbox.photoId);
+      const scoped = getScopedLightboxPhotos(p, next);
+      infoEl.textContent = formatScopeSummary(scoped);
+    }
+  }
+
+  function setLightboxDateScope(mode) {
+    const next = mode || 'single';
+    state.lbDateScope = next;
+    document.querySelectorAll('#lb-date-scope-row [data-lb-date-scope]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.lbDateScope === next);
+    });
+    const infoEl = $('lb-date-scope-info');
+    if (infoEl) {
+      const p = state.photos.find((x) => x && x.id === state.lightbox.photoId);
+      const scoped = getScopedLightboxPhotos(p, next);
+      infoEl.textContent = formatScopeSummary(scoped);
+    }
+  }
+
+  // =========================================================================
   // PHOTO LIGHTBOX
   // =========================================================================
   function openLightbox(photoId, stopPhotoIds) {
@@ -4032,6 +4547,22 @@
     state.lightbox = { open: true, photoId, listIds };
     renderLightbox();
     $('lightbox-modal').classList.add('open');
+  }
+
+  function hideLightboxDatePanel() {
+    const panel = $('lb-date-panel');
+    const toggleBtn = $('lb-date-btn');
+    if (panel) panel.hidden = true;
+    if (toggleBtn) {
+      toggleBtn.classList.remove('is-active');
+      toggleBtn.setAttribute('aria-expanded', 'false');
+    }
+    state.lbDateScope = 'single';
+    document.querySelectorAll('#lb-date-scope-row [data-lb-date-scope]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.lbDateScope === 'single');
+    });
+    const infoEl = $('lb-date-scope-info');
+    if (infoEl) infoEl.textContent = '1 foto seleccionada';
   }
 
   function hideLightboxRelocatePanel() {
@@ -4049,10 +4580,18 @@
       toggleBtn.classList.remove('is-active');
       toggleBtn.setAttribute('aria-expanded', 'false');
     }
+    state.lbRelocateScope = 'single';
+    document.querySelectorAll('#lb-relocate-scope-row [data-lb-relocate-scope]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.lbRelocateScope === 'single');
+    });
+    const infoEl = $('lb-relocate-scope-info');
+    if (infoEl) infoEl.textContent = '1 foto seleccionada';
+    hideLightboxDatePanel();
   }
 
   function closeLightbox() {
     hideLightboxRelocatePanel();
+    hideLightboxDatePanel();
     state.lightbox.open = false;
     $('lightbox-modal').classList.remove('open');
   }
@@ -4069,6 +4608,7 @@
 
   function renderLightbox() {
     hideLightboxRelocatePanel();
+    hideLightboxDatePanel();
     const photo = state.photos.find((p) => p && p.id === state.lightbox.photoId);
     if (!photo) {
       closeLightbox();
@@ -4229,6 +4769,9 @@
     state.notes = seeded.notes || [];
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
+    state.lastJournalStopKey = null;
+    state.journalSelectMode = false;
+    state.selectedPhotoIds.clear();
     state.journalSubFilter = { stopKey: null, value: 'ALL' };
     resetRangeForm({ skipPrefill: true });
 
@@ -4250,6 +4793,9 @@
     state.notes = [];
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
+    state.lastJournalStopKey = null;
+    state.journalSelectMode = false;
+    state.selectedPhotoIds.clear();
     state.journalSubFilter = { stopKey: null, value: 'ALL' };
     state.sessionUploadedCount = 0;
     updateUploadSessionPill();
@@ -4656,6 +5202,43 @@
     });
     $('btn-cp-save').addEventListener('click', saveCheckpointModal);
 
+    // Floating Batch Bar & Batch Edit Modal events
+    $('btn-batch-place')?.addEventListener('click', () => openBatchEditModal('place'));
+    $('btn-batch-date')?.addEventListener('click', () => openBatchEditModal('date'));
+    $('btn-batch-confirm')?.addEventListener('click', confirmSelectedPhotosAction);
+    $('btn-batch-delete')?.addEventListener('click', deleteSelectedPhotosAction);
+
+    document.querySelectorAll('#batch-edit-modal .b-tab').forEach((tab) => {
+      tab.addEventListener('click', () => activateBatchEditTab(tab.dataset.betab));
+    });
+    wireWorldwideCitySearch($('batch-city-search'), $('batch-city-results'), (c) => {
+      state.batchChosenCity = c;
+      $('batch-city-search').value = c.placeName || c.name || c.city || '';
+      $('batch-city-results').hidden = true;
+      renderBatchSelectedCity();
+    });
+    $('btn-batch-clear-city')?.addEventListener('click', () => {
+      state.batchChosenCity = null;
+      if ($('batch-city-search')) {
+        $('batch-city-search').value = '';
+        $('batch-city-search').focus();
+      }
+      renderBatchSelectedCity();
+    });
+    $('btn-batch-apply-place')?.addEventListener('click', applyBatchPlaceAction);
+
+    document.querySelectorAll('#batch-date-mode-switch [data-batch-datemode]').forEach((btn) => {
+      btn.addEventListener('click', () => setBatchDateMode(btn.dataset.batchDatemode));
+    });
+    ['batch-shift-days', 'batch-shift-hours', 'batch-shift-mins'].forEach((id) => {
+      $(id)?.addEventListener('input', updateBatchShiftPreview);
+    });
+    $('batch-keep-time')?.addEventListener('change', (e) => {
+      const wrap = $('batch-fixed-time-wrap');
+      if (wrap) wrap.hidden = Boolean(e.target.checked);
+    });
+    $('btn-batch-apply-date')?.addEventListener('click', applyBatchDateAction);
+
     // Lightbox events
     $('lb-close-btn').addEventListener('click', closeLightbox);
     $('lightbox-modal').addEventListener('click', (e) => {
@@ -4694,9 +5277,11 @@
       const panel = $('lb-relocate-panel');
       if (!panel) return;
       if (panel.hidden) {
+        hideLightboxDatePanel();
         panel.hidden = false;
         $('lb-relocate-btn').classList.add('is-active');
         $('lb-relocate-btn').setAttribute('aria-expanded', 'true');
+        setLightboxRelocateScope('single');
         const resultsEl = $('lb-relocate-results');
         if (resultsEl) {
           resultsEl.hidden = true;
@@ -4712,44 +5297,70 @@
       }
     });
 
+    document.querySelectorAll('#lb-relocate-scope-row [data-lb-relocate-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setLightboxRelocateScope(btn.dataset.lbRelocateScope);
+      });
+    });
+
     wireWorldwideCitySearch($('lb-relocate-search'), $('lb-relocate-results'), async (c) => {
       if (isReadOnly()) return;
       const p = state.photos.find((x) => x.id === state.lightbox.photoId);
       if (!p) return;
+      const scoped = getScopedLightboxPhotos(p, state.lbRelocateScope);
       const placeName = c.placeName || c.name || '';
-      const ok = await assignLocationToPhoto(p.id, {
+      const res = await applyManualLocationToPhotos(scoped, {
         lat: c.lat,
         lng: c.lng,
         placeName,
         city: placeName,
-        subPlace: c.subPlace || '',
         region: c.region || '',
         country: c.country || '',
         countryCode: c.countryCode || '',
         code: c.code || '',
         flag: c.flag || '',
-        locationSource: 'manual_search',
-        confidence: 1.0
+        locationSource: 'manual_search'
       });
-      if (!ok) return;
+      if (res.count === 0) return;
       hideLightboxRelocatePanel();
       refreshAllUI(true);
       if (state.lightbox.open) {
         renderLightbox();
       }
-      const updatedPhoto = state.photos.find((x) => x.id === p.id);
-      const cityLabel = (updatedPhoto && updatedPhoto.placeName) || placeName || 'nueva ciudad';
-      showToast(`Ubicación actualizada a ${cityLabel}`);
+      showToast(`${res.count} foto(s) movidas a ${res.placeName || placeName || 'nueva ciudad'}`);
+    });
+
+    $('lb-confirm-loc-btn')?.addEventListener('click', async () => {
+      if (isReadOnly()) return;
+      const p = state.photos.find((x) => x.id === state.lightbox.photoId);
+      if (!p) return;
+      const scoped = getScopedLightboxPhotos(p, state.lbRelocateScope);
+      const nowIso = new Date().toISOString();
+      for (const sp of scoped) {
+        sp.manualLock = true;
+        sp.locationConfirmed = true;
+        sp.needsConfirmation = false;
+        sp.updatedAt = nowIso;
+        await global.ViajeStorage.updatePhoto(sp);
+      }
+      hideLightboxRelocatePanel();
+      refreshAllUI(false);
+      if (state.lightbox.open) {
+        renderLightbox();
+      }
+      showToast(`${scoped.length} foto(s) confirmada(s) en ${p.placeName || 'esta ubicación'}`);
     });
 
     $('lb-relocate-globe-btn').addEventListener('click', () => {
       if (isReadOnly()) return;
       const p = state.photos.find((x) => x.id === state.lightbox.photoId);
       if (!p) return;
+      const activeScope = state.lbRelocateScope || 'single';
       hideLightboxRelocatePanel();
       startPickOnGlobe({
         mode: 'relocate',
         photoId: p.id,
+        scope: activeScope,
         fromLightbox: true,
         bannerText: `Toca el nuevo punto en el globo 3D para: ${p.title || p.fileName}`
       });
@@ -4757,6 +5368,69 @@
 
     $('lb-relocate-cancel-btn').addEventListener('click', () => {
       hideLightboxRelocatePanel();
+    });
+
+    $('lb-date-btn')?.addEventListener('click', () => {
+      if (isReadOnly()) return;
+      const p = state.photos.find((x) => x.id === state.lightbox.photoId);
+      if (!p) return;
+      const panel = $('lb-date-panel');
+      if (!panel) return;
+      if (panel.hidden) {
+        hideLightboxRelocatePanel();
+        panel.hidden = false;
+        $('lb-date-btn').classList.add('is-active');
+        $('lb-date-btn').setAttribute('aria-expanded', 'true');
+        const dateInp = $('lb-date-input');
+        if (dateInp) {
+          dateInp.value = toDatetimeLocalValue(p.takenAt || p.rawTakenAt);
+        }
+        setLightboxDateScope('single');
+      } else {
+        hideLightboxDatePanel();
+      }
+    });
+
+    document.querySelectorAll('#lb-date-scope-row [data-lb-date-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setLightboxDateScope(btn.dataset.lbDateScope);
+      });
+    });
+
+    $('lb-date-apply-btn')?.addEventListener('click', async () => {
+      if (isReadOnly()) return;
+      const p = state.photos.find((x) => x.id === state.lightbox.photoId);
+      if (!p) return;
+      const rawVal = ($('lb-date-input')?.value || '').trim();
+      if (!rawVal) {
+        showToast('Elige una fecha y hora válida');
+        return;
+      }
+      const newAnchorTakenAt = rawVal.length === 16 ? `${rawVal}:00` : rawVal;
+      const scoped = getScopedLightboxPhotos(p, state.lbDateScope);
+      const anchorMs = global.ViajeEngine.parseDateMs(p.takenAt || p.rawTakenAt);
+      const targetMs = global.ViajeEngine.parseDateMs(newAnchorTakenAt);
+      const useSingleDirect = state.lbDateScope === 'single' || scoped.length <= 1 || !Number.isFinite(anchorMs) || !Number.isFinite(targetMs);
+      const deltaMs = useSingleDirect ? 0 : (targetMs - anchorMs);
+
+      const updated = await applyManualDateToPhotos(scoped, (sp) => {
+        if (useSingleDirect || sp.id === p.id) {
+          return newAnchorTakenAt;
+        }
+        const spBase = sp.takenAt || sp.rawTakenAt;
+        return shiftWallIso(spBase, deltaMs) || newAnchorTakenAt;
+      });
+
+      hideLightboxDatePanel();
+      refreshAllUI(false);
+      if (state.lightbox.open) {
+        renderLightbox();
+      }
+      showToast(`Fecha actualizada en ${updated} foto(s)`);
+    });
+
+    $('lb-date-cancel-btn')?.addEventListener('click', () => {
+      hideLightboxDatePanel();
     });
 
     $('lb-delete-btn').addEventListener('click', async () => {

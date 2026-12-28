@@ -19,24 +19,24 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=17" />
+  <link rel="stylesheet" href="styles.css?v=18" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=17" defer></script>
-  <script src="js/geo-data.js?v=17" defer></script>
-  <script src="js/raw-extractor.js?v=17" defer></script>
-  <script src="js/journey-engine.js?v=17" defer></script>
-  <script src="js/zip-importer.js?v=17" defer></script>
-  <script src="js/exif-processor.js?v=17" defer></script>
-  <script src="js/location-detector.js?v=17" defer></script>
-  <script src="js/storage.js?v=17" defer></script>
-  <script src="js/cloud.js?v=17" defer></script>
-  <script src="js/globe-view.js?v=17" defer></script>
-  <script src="js/app.js?v=17" defer></script>
+  <script src="cloud-config.js?v=18" defer></script>
+  <script src="js/geo-data.js?v=18" defer></script>
+  <script src="js/raw-extractor.js?v=18" defer></script>
+  <script src="js/journey-engine.js?v=18" defer></script>
+  <script src="js/zip-importer.js?v=18" defer></script>
+  <script src="js/exif-processor.js?v=18" defer></script>
+  <script src="js/location-detector.js?v=18" defer></script>
+  <script src="js/storage.js?v=18" defer></script>
+  <script src="js/cloud.js?v=18" defer></script>
+  <script src="js/globe-view.js?v=18" defer></script>
+  <script src="js/app.js?v=18" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -205,6 +205,29 @@
       <div class="sheet-handle"></div>
       <div id="journal-content" class="journal-scroll"></div>
     </aside>
+
+    <!-- Floating Batch Action Bar (Journal Selection Mode) -->
+    <div id="journal-batch-bar" class="journal-batch-bar glass" role="toolbar" aria-label="Acciones de lote" hidden>
+      <span id="batch-bar-count" class="batch-bar-count">0 sel.</span>
+      <div class="batch-bar-actions">
+        <button id="btn-batch-place" class="btn btn-sm" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          <span>Lugar</span>
+        </button>
+        <button id="btn-batch-date" class="btn btn-sm" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>Fecha</span>
+        </button>
+        <button id="btn-batch-confirm" class="btn btn-sm" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          <span>Confirmar</span>
+        </button>
+        <button id="btn-batch-delete" class="btn btn-sm btn-danger-soft" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          <span>Eliminar</span>
+        </button>
+      </div>
+    </div>
 
     <!-- Cinematic Tour Overlay Card -->
     <div id="tour-overlay" class="tour-overlay glass">
@@ -681,25 +704,59 @@
           </div>
           <div class="lb-action-row">
             <button id="lb-relocate-btn" class="btn btn-sm" type="button" aria-expanded="false">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
               <span>Reubicar</span>
             </button>
+            <button id="lb-date-btn" class="btn btn-sm" type="button" aria-expanded="false">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <span>Fecha</span>
+            </button>
             <button id="lb-delete-btn" class="btn btn-sm btn-danger-soft" type="button">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
               <span>Eliminar</span>
             </button>
           </div>
           <div id="lb-relocate-panel" class="lb-relocate-panel" hidden>
+            <div id="lb-relocate-scope-row" class="lb-scope-row" role="group" aria-label="Alcance de tiempo para reubicar">
+              <button class="lb-scope-chip active" type="button" data-lb-relocate-scope="single">Solo esta</button>
+              <button class="lb-scope-chip" type="button" data-lb-relocate-scope="1h">±1 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-relocate-scope="2h">±2 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-relocate-scope="4h">±4 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-relocate-scope="day">Mismo día</button>
+            </div>
+            <div id="lb-relocate-scope-info" class="lb-scope-info">1 foto seleccionada</div>
             <div class="lb-relocate-search-wrap">
               <input id="lb-relocate-search" class="input-clean" type="search" placeholder="Buscar ciudad (ej. Roma, Madrid)..." autocomplete="off" />
               <div id="lb-relocate-results" class="city-results lb-relocate-results" hidden></div>
             </div>
             <div class="lb-relocate-actions">
+              <button id="lb-confirm-loc-btn" class="btn btn-sm" type="button">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Confirmar aquí</span>
+              </button>
               <button id="lb-relocate-globe-btn" class="btn btn-sm" type="button">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
                 <span>Tocar en el globo 3D</span>
               </button>
               <button id="lb-relocate-cancel-btn" class="btn btn-sm" type="button">Cancelar</button>
+            </div>
+          </div>
+          <div id="lb-date-panel" class="lb-relocate-panel" hidden>
+            <div id="lb-date-scope-row" class="lb-scope-row" role="group" aria-label="Alcance de tiempo para fecha">
+              <button class="lb-scope-chip active" type="button" data-lb-date-scope="single">Solo esta</button>
+              <button class="lb-scope-chip" type="button" data-lb-date-scope="1h">±1 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-date-scope="2h">±2 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-date-scope="4h">±4 h</button>
+              <button class="lb-scope-chip" type="button" data-lb-date-scope="day">Mismo día</button>
+            </div>
+            <div id="lb-date-scope-info" class="lb-scope-info">1 foto seleccionada</div>
+            <div class="field-group">
+              <label class="field-label" for="lb-date-input">Nueva fecha y hora</label>
+              <input id="lb-date-input" class="input-clean input-dt" type="datetime-local" />
+            </div>
+            <div class="lb-relocate-actions">
+              <button id="lb-date-apply-btn" class="btn btn-primary btn-sm" type="button">Aplicar</button>
+              <button id="lb-date-cancel-btn" class="btn btn-sm" type="button">Cancelar</button>
             </div>
           </div>
         </div>
@@ -894,6 +951,103 @@
               <input id="cloud-share-url-input" class="input-clean" type="text" readonly />
               <button id="btn-copy-share-url" class="btn btn-sm btn-primary" type="button">Copiar URL</button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 6: BATCH EDIT SELECTED PHOTOS (PLACE & DATE)
+       ========================================================================= -->
+  <div id="batch-edit-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="batch-edit-modal-title">
+    <div class="modal-card modal-narrow">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Edición por Lote</span>
+          <h2 id="batch-edit-modal-title" class="modal-title">Editar 0 foto(s) seleccionada(s)</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="batch-edit-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="settings-tabs modal-tabs" role="tablist">
+        <button class="b-tab active" type="button" role="tab" aria-selected="true" data-betab="place">Lugar</button>
+        <button class="b-tab" type="button" role="tab" aria-selected="false" data-betab="date">Fecha</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Pane: Lugar -->
+        <div class="be-pane active" data-bepane="place">
+          <div class="field-group">
+            <label class="field-label" for="batch-city-search">Buscar ciudad o lugar (todo el mundo)</label>
+            <input id="batch-city-search" class="input-clean" type="search" placeholder="Ej: Roma, Talca, Barcelona, Hallstatt..." autocomplete="off" />
+            <div id="batch-city-results" class="city-results" hidden></div>
+          </div>
+
+          <div id="batch-city-selected" class="batch-city-selected" hidden>
+            <div class="batch-city-selected-copy">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              <span id="batch-city-selected-text"></span>
+            </div>
+            <button id="btn-batch-clear-city" class="icon-inline-btn" type="button" aria-label="Quitar ciudad seleccionada" title="Cambiar ciudad">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+          <div class="modal-actions-end">
+            <button class="btn" type="button" data-close-modal="batch-edit-modal">Cancelar</button>
+            <button id="btn-batch-apply-place" class="btn btn-primary" type="button" disabled>Mover aquí</button>
+          </div>
+        </div>
+
+        <!-- Pane: Fecha -->
+        <div class="be-pane" data-bepane="date">
+          <div id="batch-date-mode-switch" class="segmented-switch" role="tablist" aria-label="Modo de edición de fecha">
+            <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-batch-datemode="shift">Desplazar (±)</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-batch-datemode="fixed">Fijar fecha</button>
+          </div>
+
+          <div id="batch-date-shift-pane" class="batch-date-subpane">
+            <div class="batch-shift-grid">
+              <div class="field-group">
+                <label class="field-label" for="batch-shift-days">Días</label>
+                <input id="batch-shift-days" class="input-clean input-dt" type="number" step="1" value="0" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="batch-shift-hours">Horas</label>
+                <input id="batch-shift-hours" class="input-clean input-dt" type="number" step="1" value="0" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="batch-shift-mins">Minutos</label>
+                <input id="batch-shift-mins" class="input-clean input-dt" type="number" step="1" value="0" />
+              </div>
+            </div>
+            <div class="callout-card">
+              <div class="eyebrow" style="color:var(--accent)">Vista previa</div>
+              <div id="batch-date-shift-preview" class="muted-text" style="font-family:var(--font-mono);font-size:12px;margin-top:4px;"></div>
+            </div>
+          </div>
+
+          <div id="batch-date-fixed-pane" class="batch-date-subpane" hidden>
+            <div class="field-group">
+              <label class="field-label" for="batch-fixed-date">Fecha</label>
+              <input id="batch-fixed-date" class="input-clean input-dt" type="date" />
+            </div>
+            <label class="checkbox-row">
+              <input id="batch-keep-time" type="checkbox" checked />
+              <span>Conservar hora original de cada foto</span>
+            </label>
+            <div id="batch-fixed-time-wrap" class="field-group" hidden>
+              <label class="field-label" for="batch-fixed-time">Hora fija para todas</label>
+              <input id="batch-fixed-time" class="input-clean input-dt" type="time" value="12:00" />
+            </div>
+          </div>
+
+          <div class="modal-actions-end">
+            <button class="btn" type="button" data-close-modal="batch-edit-modal">Cancelar</button>
+            <button id="btn-batch-apply-date" class="btn btn-primary" type="button">Aplicar fecha</button>
           </div>
         </div>
       </div>

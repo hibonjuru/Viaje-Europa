@@ -310,6 +310,85 @@
     return photo.locationSource === 'exif' || photo.locationSource === 'itinerary_range';
   }
 
+  function isManualLocationSource(source) {
+    const s = String(source || '').trim().toLowerCase();
+    return s === 'manual' || s === 'manual_map' || s === 'manual_search' || s === 'manual_chip';
+  }
+
+  const TIME_WINDOW_HOURS = {
+    '1h': 1,
+    '2h': 2,
+    '4h': 4
+  };
+
+  function getWallDateDayKey(photo) {
+    if (!photo) return '';
+    const raw = photo.takenAt || photo.rawTakenAt;
+    if (typeof raw === 'string') {
+      const dayPart = raw.trim().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dayPart)) return dayPart;
+    }
+    const ms = parseDateMs(raw);
+    return Number.isFinite(ms) ? msToWallIso(ms).slice(0, 10) : '';
+  }
+
+  function selectPhotosInTimeWindow(photos, anchorPhoto, mode) {
+    if (!anchorPhoto) return [];
+    const anchorMs = parseDateMs(anchorPhoto.takenAt || anchorPhoto.rawTakenAt);
+    if (mode === 'single' || !Number.isFinite(anchorMs)) {
+      return [anchorPhoto];
+    }
+
+    const list = Array.isArray(photos) ? photos : [];
+    const selected = [];
+
+    if (mode === 'day') {
+      const anchorDay = getWallDateDayKey(anchorPhoto);
+      if (!anchorDay) return [anchorPhoto];
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (!p || p.deletedAt) continue;
+        const pDay = getWallDateDayKey(p);
+        if (pDay && pDay === anchorDay) {
+          selected.push(p);
+        }
+      }
+    } else if (Object.prototype.hasOwnProperty.call(TIME_WINDOW_HOURS, mode)) {
+      const windowMs = TIME_WINDOW_HOURS[mode] * 3600 * 1000;
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (!p || p.deletedAt) continue;
+        const pMs = parseDateMs(p.takenAt || p.rawTakenAt);
+        if (!Number.isFinite(pMs)) continue;
+        if (Math.abs(pMs - anchorMs) <= windowMs) {
+          selected.push(p);
+        }
+      }
+    } else {
+      return [anchorPhoto];
+    }
+
+    const anchorId = anchorPhoto.id != null && anchorPhoto.id !== '' ? String(anchorPhoto.id) : null;
+    const hasAnchor = selected.some(
+      (p) => p === anchorPhoto || (anchorId !== null && p && p.id != null && String(p.id) === anchorId)
+    );
+    if (!hasAnchor) {
+      selected.push(anchorPhoto);
+    }
+
+    selected.sort((a, b) => {
+      const aMs = parseDateMs(a.takenAt || a.rawTakenAt);
+      const bMs = parseDateMs(b.takenAt || b.rawTakenAt);
+      const aValid = Number.isFinite(aMs);
+      const bValid = Number.isFinite(bMs);
+      if (aValid && bValid && aMs !== bMs) return aMs - bMs;
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      return 0;
+    });
+
+    return selected;
+  }
+
   function suggestLocationFromNeighbors(photo, locatedPhotos, options) {
     if (!photo) return null;
     const targetMs = parseDateMs(photo.takenAt || photo.rawTakenAt);
@@ -1001,6 +1080,8 @@
     function normalizeIntoActiveMetroRange(itemObj, itemTimeMs, itemLat, itemLng) {
       if (
         !itemObj ||
+        isManualLocationSource(itemObj.locationSource) ||
+        itemObj.manualLock === true ||
         itineraryRanges.length === 0 ||
         !Number.isFinite(itemTimeMs) ||
         !hasValidCoords(itemLat, itemLng)
@@ -1117,7 +1198,13 @@
     for (let i = 0; i < locatedPhotos.length; i++) {
       const p = locatedPhotos[i];
       let effectivePhoto = p;
-      if (p.locationSource === 'itinerary_range' && p.rangeId != null && p.rangeId !== '') {
+      if (
+        p.manualLock !== true &&
+        !isManualLocationSource(p.locationSource) &&
+        p.locationSource === 'itinerary_range' &&
+        p.rangeId != null &&
+        p.rangeId !== ''
+      ) {
         const matchedRange = rangeById.get(String(p.rangeId));
         if (matchedRange && matchedRange.parentRangeId) {
           const parentRange = resolveTopParentRange(matchedRange, rangeById);
@@ -1155,7 +1242,8 @@
           }
         }
       } else if (
-        p.locationSource !== 'manual' &&
+        !isManualLocationSource(p.locationSource) &&
+        p.manualLock !== true &&
         p.locationSource !== 'itinerary_range' &&
         (p.geocodeSource === 'local-fallback' || p.geocodeResolved === false)
       ) {
@@ -1268,6 +1356,10 @@
       const itemLat = item.clusterLat !== undefined ? item.clusterLat : item.lat;
       const itemLng = item.clusterLng !== undefined ? item.clusterLng : item.lng;
       const itemPlaceNorm = normalizeStr(item.placeName);
+      const itemIsManualLocked = Boolean(
+        item.data &&
+        (isManualLocationSource(item.data.locationSource) || item.data.manualLock === true)
+      );
       const lastCluster = clusters.length > 0 ? clusters[clusters.length - 1] : null;
 
       let belongsToLast = false;
@@ -1281,8 +1373,14 @@
         const samePlace =
           itemPlaceNorm &&
           lastCluster.placeNorms.has(itemPlaceNorm);
+        const blocksDistanceMerge = Boolean(
+          itemPlaceNorm &&
+          !samePlace &&
+          lastCluster.placeNorms.size > 0 &&
+          (itemIsManualLocked || lastCluster.hasManualLocked)
+        );
 
-        if (dist <= clusterRadiusKm || samePlace) {
+        if (samePlace || (!blocksDistanceMerge && dist <= clusterRadiusKm)) {
           belongsToLast = true;
         }
       }
@@ -1294,7 +1392,8 @@
           sumLng: itemLng,
           centroidLat: itemLat,
           centroidLng: itemLng,
-          placeNorms: new Set(itemPlaceNorm ? [itemPlaceNorm] : [])
+          placeNorms: new Set(itemPlaceNorm ? [itemPlaceNorm] : []),
+          hasManualLocked: itemIsManualLocked
         };
         clusters.push(cluster);
       } else {
@@ -1304,6 +1403,7 @@
         lastCluster.centroidLat = lastCluster.sumLat / lastCluster.items.length;
         lastCluster.centroidLng = lastCluster.sumLng / lastCluster.items.length;
         if (itemPlaceNorm) lastCluster.placeNorms.add(itemPlaceNorm);
+        if (itemIsManualLocked) lastCluster.hasManualLocked = true;
       }
     }
 
@@ -2540,6 +2640,8 @@
     applyClockOffsetToPhotos,
     revertClockOffsetForCamera,
     hasValidCoords,
+    isManualLocationSource,
+    selectPhotosInTimeWindow,
     suggestLocationFromNeighbors,
     matchItineraryRange,
     deriveRangesFromStops,
