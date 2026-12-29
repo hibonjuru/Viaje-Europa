@@ -19,24 +19,24 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=23" />
+  <link rel="stylesheet" href="styles.css?v=24" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=23" defer></script>
-  <script src="js/geo-data.js?v=23" defer></script>
-  <script src="js/raw-extractor.js?v=23" defer></script>
-  <script src="js/journey-engine.js?v=23" defer></script>
-  <script src="js/zip-importer.js?v=23" defer></script>
-  <script src="js/exif-processor.js?v=23" defer></script>
-  <script src="js/location-detector.js?v=23" defer></script>
-  <script src="js/storage.js?v=23" defer></script>
-  <script src="js/cloud.js?v=23" defer></script>
-  <script src="js/globe-view.js?v=23" defer></script>
-  <script src="js/app.js?v=23" defer></script>
+  <script src="cloud-config.js?v=24" defer></script>
+  <script src="js/geo-data.js?v=24" defer></script>
+  <script src="js/raw-extractor.js?v=24" defer></script>
+  <script src="js/journey-engine.js?v=24" defer></script>
+  <script src="js/zip-importer.js?v=24" defer></script>
+  <script src="js/exif-processor.js?v=24" defer></script>
+  <script src="js/location-detector.js?v=24" defer></script>
+  <script src="js/storage.js?v=24" defer></script>
+  <script src="js/cloud.js?v=24" defer></script>
+  <script src="js/globe-view.js?v=24" defer></script>
+  <script src="js/app.js?v=24" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -89,6 +89,14 @@
       </div>
 
       <div class="action-cluster">
+        <button id="btn-open-unlock-requests" class="btn btn-mobile-circle" type="button" hidden aria-label="Solicitudes de desbloqueo" title="Solicitudes de desbloqueo">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span id="unlock-req-badge" class="unlock-req-badge" hidden>0</span>
+        </button>
+
         <button id="btn-open-settings" class="btn btn-mobile-circle" type="button" title="Ajustes y configuración" aria-label="Ajustes y configuración">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"/>
@@ -1212,6 +1220,38 @@
             <button id="btn-batch-apply-date" class="btn btn-primary" type="button">Aplicar fecha</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       MODAL 7: STOP LOCKS & UNLOCK REQUESTS
+       ========================================================================= -->
+  <div id="unlock-requests-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="unlock-requests-modal-title">
+    <div class="modal-card modal-narrow">
+      <div class="panel-head modal-head">
+        <div>
+          <span class="eyebrow" style="color:var(--accent)">Candados &amp; Desbloqueo</span>
+          <h2 id="unlock-requests-modal-title" class="modal-title">Solicitudes de desbloqueo</h2>
+        </div>
+        <button class="btn btn-icon" type="button" data-close-modal="unlock-requests-modal" aria-label="Cerrar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div id="unlock-requests-list" class="unlock-requests-list"></div>
+      </div>
+
+      <div class="unlock-modal-footer">
+        <button id="btn-refresh-unlock-requests" class="btn btn-sm" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>Actualizar</span>
+        </button>
+        <button id="btn-release-all-locks" class="btn btn-sm btn-warning-soft" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+          <span>Liberar todas las paradas</span>
+        </button>
       </div>
     </div>
   </div>
