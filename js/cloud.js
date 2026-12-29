@@ -276,6 +276,15 @@
     return Number.isFinite(ms) ? ms : 0;
   }
 
+  function extractReturnedUpdatedAt(res, fallback) {
+    if (!res || !res.data) return fallback;
+    var row = Array.isArray(res.data) ? res.data[0] : res.data;
+    if (row && typeof row.updated_at === 'string' && row.updated_at.trim()) {
+      return row.updated_at;
+    }
+    return fallback;
+  }
+
   function generateShareToken() {
     var chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     var len = 22;
@@ -622,7 +631,7 @@
     var remoteTripRow = remoteTripsRes.data && remoteTripsRes.data[0] ? remoteTripsRes.data[0] : null;
     var activeTripId = (localTrip && localTrip.id) || (remoteTripRow && remoteTripRow.id) || null;
 
-    if (localTrip && (!remoteTripRow || parseTimeMs(localTrip.updatedAt) >= parseTimeMs(remoteTripRow.updated_at))) {
+    if (localTrip && (!remoteTripRow || parseTimeMs(localTrip.updatedAt) > parseTimeMs(remoteTripRow.updated_at))) {
       var tripUpsert = {
         id: localTrip.id,
         owner_id: userId,
@@ -635,8 +644,23 @@
         share_token: localTrip.shareToken || null,
         updated_at: localTrip.updatedAt || new Date().toISOString()
       };
-      var tUpRes = await sb.from(TABLES.TRIPS).upsert(tripUpsert, { onConflict: 'id' });
-      if (tUpRes.error) throw tUpRes.error;
+      var tUpQuery = sb.from(TABLES.TRIPS).upsert(tripUpsert, { onConflict: 'id' });
+      if (tUpQuery && typeof tUpQuery.select === 'function') {
+        tUpQuery = tUpQuery.select('updated_at');
+      }
+      var tUpRes = await tUpQuery;
+      if (tUpRes && tUpRes.error) throw tUpRes.error;
+      var tripServerUpdatedAt = extractReturnedUpdatedAt(tUpRes, null);
+      if (tripServerUpdatedAt && tripServerUpdatedAt !== localTrip.updatedAt) {
+        localTrip.updatedAt = tripServerUpdatedAt;
+        if (storageApi && typeof storageApi.saveTrip === 'function') {
+          try {
+            await storageApi.saveTrip(Object.assign({}, localTrip, { updatedAt: tripServerUpdatedAt }));
+          } catch (_reconcileTripErr) {
+            /* ignore local reconciliation failure on partial mocks */
+          }
+        }
+      }
       stats.pushed.trips++;
       activeTripId = localTrip.id;
     } else if (remoteTripRow && (!localTrip || parseTimeMs(remoteTripRow.updated_at) > parseTimeMs(localTrip.updatedAt))) {
@@ -733,8 +757,28 @@
         updated_at: photo.updatedAt || new Date().toISOString(),
         deleted_at: photo.deletedAt || null
       };
-      var pUpRes = await sb.from(TABLES.PHOTOS).upsert(photoUpsert, { onConflict: 'id' });
-      if (pUpRes.error) throw pUpRes.error;
+      var pUpQuery = sb.from(TABLES.PHOTOS).upsert(photoUpsert, { onConflict: 'id' });
+      if (pUpQuery && typeof pUpQuery.select === 'function') {
+        pUpQuery = pUpQuery.select('updated_at');
+      }
+      var pUpRes = await pUpQuery;
+      if (pUpRes && pUpRes.error) throw pUpRes.error;
+      var photoServerUpdatedAt = extractReturnedUpdatedAt(pUpRes, null);
+      if (photoServerUpdatedAt && photoServerUpdatedAt !== photo.updatedAt) {
+        photo.updatedAt = photoServerUpdatedAt;
+        localPhotoMap.set(photo.id, photo);
+        if (storageApi) {
+          try {
+            if (typeof storageApi.updatePhoto === 'function') {
+              await storageApi.updatePhoto(photo);
+            } else if (typeof storageApi.putPhoto === 'function') {
+              await storageApi.putPhoto(photo, null);
+            }
+          } catch (_reconcilePhotoErr) {
+            /* ignore local reconciliation failure on partial mocks */
+          }
+        }
+      }
       stats.pushed.photos++;
       emitProgress('push_photos', 'Subiendo fotos (' + (pi + 1) + '/' + photosToPush.length + ')...', pi + 1, photosToPush.length);
     }
@@ -840,8 +884,24 @@
           updated_at: note.updatedAt || new Date().toISOString(),
           deleted_at: note.deletedAt || null
         };
-        var nUpRes = await sb.from(TABLES.NOTES).upsert(noteUpsert, { onConflict: 'id' });
-        if (nUpRes.error) throw nUpRes.error;
+        var nUpQuery = sb.from(TABLES.NOTES).upsert(noteUpsert, { onConflict: 'id' });
+        if (nUpQuery && typeof nUpQuery.select === 'function') {
+          nUpQuery = nUpQuery.select('updated_at');
+        }
+        var nUpRes = await nUpQuery;
+        if (nUpRes && nUpRes.error) throw nUpRes.error;
+        var noteServerUpdatedAt = extractReturnedUpdatedAt(nUpRes, null);
+        if (noteServerUpdatedAt && noteServerUpdatedAt !== note.updatedAt) {
+          note.updatedAt = noteServerUpdatedAt;
+          localNoteMap.set(note.id, note);
+          if (storageApi && typeof storageApi.putNote === 'function') {
+            try {
+              await storageApi.putNote(note);
+            } catch (_reconcileNoteErr) {
+              /* ignore local reconciliation failure on partial mocks */
+            }
+          }
+        }
         stats.pushed.notes++;
       }
       emitProgress('notes', 'Sincronizando notas...', notesDone, totalNotesWork);
@@ -1202,10 +1262,19 @@
       }
     }
 
-    var res = await sb
+    var shareUpQuery = sb
       .from(TABLES.TRIPS)
       .upsert(upsertRow, { onConflict: 'id' });
-    if (res.error) throw res.error;
+    if (shareUpQuery && typeof shareUpQuery.select === 'function') {
+      shareUpQuery = shareUpQuery.select('updated_at');
+    }
+    var res = await shareUpQuery;
+    if (res && res.error) throw res.error;
+
+    var shareServerUpdatedAt = extractReturnedUpdatedAt(res, null);
+    if (shareServerUpdatedAt && shareServerUpdatedAt !== updatedTrip.updatedAt) {
+      updatedTrip.updatedAt = shareServerUpdatedAt;
+    }
 
     if (storageApi && typeof storageApi.saveTrip === 'function') {
       await storageApi.saveTrip(updatedTrip);
