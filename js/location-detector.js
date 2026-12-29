@@ -475,7 +475,7 @@
     }
   }
 
-  async function queryGeminiVision(aiThumbBase64, apiKey, fetchFn) {
+  async function queryGeminiVision(aiThumbBase64, apiKey, fetchFn, timeoutMs) {
     var cleanBase64 = stripBase64DataUrlPrefix(aiThumbBase64);
     if (!cleanBase64 || !apiKey || typeof fetchFn !== 'function') {
       return {
@@ -484,6 +484,11 @@
           : (!cleanBase64 ? 'Miniatura no disponible para Visión IA.' : 'fetch no disponible para Visión IA.')
       };
     }
+
+    var effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : 20000;
 
     var geo = getGeo();
     var promptText =
@@ -523,12 +528,18 @@
         model +
         ':generateContent?key=' +
         encodeURIComponent(apiKey);
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timeoutId = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
       try {
-        var res = await fetchFn(url, {
+        var fetchInit = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        };
+        if (controller) {
+          fetchInit.signal = controller.signal;
+        }
+        var res = await fetchFn(url, fetchInit);
         if (!res || !res.ok) {
           var errDetail = '';
           if (res && typeof res.json === 'function') {
@@ -545,6 +556,10 @@
           continue;
         }
         var data = await res.json();
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
         var candidateText =
           data &&
           data.candidates &&
@@ -622,7 +637,16 @@
         }
         lastError = new Error('Respuesta sin ubicación reconocible en ' + model);
       } catch (err) {
-        lastError = err;
+        if (err && err.name === 'AbortError') {
+          lastError = new Error('Gemini timeout (' + effectiveTimeoutMs + 'ms) en ' + model);
+        } else {
+          lastError = err;
+        }
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
       }
     }
 

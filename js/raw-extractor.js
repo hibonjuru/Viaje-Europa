@@ -629,10 +629,12 @@
   }
 
   function findCr3PreviewCandidates(bytes) {
+    const MAX_CR3_BOX_DEPTH = 32;
     const containerTypes = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'uuid', 'meta']);
     const collected = [];
 
-    function walkBoxes(start, end) {
+    function walkBoxes(start, end, depth) {
+      if (depth > MAX_CR3_BOX_DEPTH) return;
       let pos = start;
       while (pos + 8 <= end) {
         let boxSize = readU32BE(bytes, pos);
@@ -664,7 +666,7 @@
           if (boxType === 'uuid') childStart += 16;
           else if (boxType === 'meta') childStart += 4;
           if (childStart + 8 <= payloadEnd) {
-            walkBoxes(childStart, payloadEnd);
+            walkBoxes(childStart, payloadEnd, depth + 1);
           }
         }
 
@@ -672,7 +674,7 @@
       }
     }
 
-    walkBoxes(0, bytes.length);
+    walkBoxes(0, bytes.length, 0);
     return rankJpegCandidates(collected);
   }
 
