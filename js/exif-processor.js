@@ -38,7 +38,17 @@
     });
   }
 
-  async function readFileBytesAsync(file) {
+  function warnExif(context, err) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ViajeExif] ' + context + ':', err && err.message ? err.message : err);
+    }
+  }
+
+  async function readFileBytesAsync(file, cancelState) {
+    if (cancelState && cancelState.aborted) {
+      throw new Error('ICLOUD_TIMEOUT');
+    }
+
     if (typeof file.arrayBuffer === 'function') {
       try {
         var ab1 = await file.arrayBuffer();
@@ -46,6 +56,10 @@
       } catch (_err1) {
         /* fallback below */
       }
+    }
+
+    if (cancelState && cancelState.aborted) {
+      throw new Error('ICLOUD_TIMEOUT');
     }
 
     if (
@@ -61,12 +75,32 @@
       }
     }
 
+    if (cancelState && cancelState.aborted) {
+      throw new Error('ICLOUD_TIMEOUT');
+    }
+
     if (typeof file.stream === 'function') {
+      var reader = null;
       try {
-        var reader = file.stream().getReader();
+        reader = file.stream().getReader();
+        if (cancelState) {
+          cancelState.cancel = function () {
+            try {
+              var cancelPromise = reader.cancel();
+              if (cancelPromise && typeof cancelPromise.catch === 'function') {
+                cancelPromise.catch(function () {});
+              }
+            } catch (_cancelErr) {
+              /* noop */
+            }
+          };
+        }
         var chunks = [];
         var total = 0;
         while (true) {
+          if (cancelState && cancelState.aborted) {
+            throw new Error('ICLOUD_TIMEOUT');
+          }
           var res = await reader.read();
           if (res.done) break;
           if (res.value) {
@@ -74,6 +108,9 @@
             chunks.push(u8);
             total += u8.byteLength;
           }
+        }
+        if (cancelState && cancelState.aborted) {
+          throw new Error('ICLOUD_TIMEOUT');
         }
         var out = new Uint8Array(total);
         var offset = 0;
@@ -83,18 +120,61 @@
         }
         return out;
       } catch (_err3) {
+        if (cancelState && cancelState.aborted) {
+          throw _err3;
+        }
         /* fallback below */
+      } finally {
+        if (cancelState) cancelState.cancel = null;
+        if (reader) {
+          try {
+            reader.releaseLock();
+          } catch (_relErr) {
+            /* noop */
+          }
+        }
       }
+    }
+
+    if (cancelState && cancelState.aborted) {
+      throw new Error('ICLOUD_TIMEOUT');
     }
 
     if (typeof FileReader !== 'undefined') {
       return new Promise(function (resolve, reject) {
+        if (cancelState && cancelState.aborted) {
+          reject(new Error('ICLOUD_TIMEOUT'));
+          return;
+        }
         var fr = new FileReader();
+        var cleanupFr = function () {
+          fr.onload = null;
+          fr.onerror = null;
+          fr.onabort = null;
+          if (cancelState) cancelState.cancel = null;
+        };
+        if (cancelState) {
+          cancelState.cancel = function () {
+            try {
+              fr.abort();
+            } catch (_abortErr) {
+              /* noop */
+            }
+          };
+        }
         fr.onload = function () {
-          resolve(new Uint8Array(fr.result));
+          var result = fr.result;
+          cleanupFr();
+          resolve(new Uint8Array(result));
         };
         fr.onerror = function () {
-          reject(fr.error || new Error('FileReader failed to read file bytes.'));
+          var err = fr.error || new Error('FileReader failed to read file bytes.');
+          cleanupFr();
+          reject(err);
+        };
+        fr.onabort = function () {
+          cleanupFr();
+          reject(new Error('FileReader aborted.'));
         };
         fr.readAsArrayBuffer(file);
       });
@@ -129,17 +209,29 @@
       ? options.timeoutMs
       : defaultTimeoutMs;
 
+    var cancelState = { aborted: false, cancel: null };
     var timerId = null;
     var timeoutPromise = new Promise(function (_resolve, reject) {
       timerId = setTimeout(function () {
+        cancelState.aborted = true;
+        if (typeof cancelState.cancel === 'function') {
+          try {
+            cancelState.cancel();
+          } catch (_cancelErr) {
+            /* noop */
+          }
+        }
         var err = new Error('ICLOUD_TIMEOUT: El archivo tardó demasiado en descargarse (posiblemente en iCloud)');
         err.code = 'ICLOUD_TIMEOUT';
         reject(err);
       }, timeoutMs);
     });
 
+    var readPromise = readFileBytesAsync(file, cancelState);
+    readPromise.catch(function () { /* prevent unhandled rejection after timeout */ });
+
     try {
-      return await Promise.race([readFileBytesAsync(file), timeoutPromise]);
+      return await Promise.race([readPromise, timeoutPromise]);
     } finally {
       if (timerId !== null) {
         clearTimeout(timerId);
@@ -429,7 +521,24 @@
       var script = document.createElement('script');
       script.src = HEIC_CDN_URL;
       script.async = true;
+      var settled = false;
+      var timeoutId = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        script.onload = null;
+        script.onerror = null;
+        if (script.parentNode) {
+          script.parentNode.removeChild(script);
+        }
+        heicLoaderPromise = null;
+        reject(new Error('Timed out loading heic2any from jsDelivr.'));
+      }, 20000);
       script.onload = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         if (typeof root.heic2any === 'function') {
           resolve(root.heic2any);
         } else {
@@ -438,6 +547,11 @@
         }
       };
       script.onerror = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         heicLoaderPromise = null;
         reject(new Error('Failed to load heic2any from jsDelivr.'));
       };
@@ -471,7 +585,8 @@
         }
       }
       return true;
-    } catch (_err) {
+    } catch (err) {
+      warnExif('isCanvasPureBlack failed', err);
       return false;
     }
   }
@@ -498,7 +613,8 @@
         }
       }
       return true;
-    } catch (_err) {
+    } catch (err) {
+      warnExif('isFullCanvasBlackSampled failed', err);
       return false;
     }
   }
@@ -508,10 +624,21 @@
       throw new Error('Image decoding is unavailable in this environment.');
     }
     var objectUrl = URL.createObjectURL(blob);
+    var imgEl = null;
     var revoked = false;
     var revokeUrl = function () {
       if (!revoked) {
         revoked = true;
+        if (imgEl) {
+          try {
+            imgEl.onload = null;
+            imgEl.onerror = null;
+            imgEl.src = '';
+          } catch (_imgErr) {
+            /* noop */
+          }
+          imgEl = null;
+        }
         try {
           URL.revokeObjectURL(objectUrl);
         } catch (_err) {
@@ -522,10 +649,15 @@
     try {
       var img = await new Promise(function (resolve, reject) {
         var el = new Image();
+        imgEl = el;
         el.onload = function () {
+          el.onload = null;
+          el.onerror = null;
           resolve(el);
         };
         el.onerror = function () {
+          el.onload = null;
+          el.onerror = null;
           reject(new Error('Native Image() failed to decode blob.'));
         };
         el.src = objectUrl;
@@ -588,7 +720,7 @@
 
       if (!looksHeic) {
         try {
-          var headBytes = await readFileBytes(sourceBlob.slice ? sourceBlob.slice(0, 32) : sourceBlob);
+          var headBytes = await readFileBytes(sourceBlob.slice ? sourceBlob.slice(0, 32) : sourceBlob, { timeoutMs: 5000 });
           looksHeic = isHeicBytes(headBytes);
         } catch (_sliceErr) {
           looksHeic = false;
@@ -665,6 +797,10 @@
       throw new Error('Canvas 2D is not available in this environment.');
     }
     var ctx = canvas.getContext('2d');
+    if (!ctx) {
+      releaseCanvas(canvas);
+      throw new Error('Canvas 2D context is unavailable.');
+    }
     ctx.drawImage(drawable, 0, 0, targetW, targetH);
     return canvas;
   }
@@ -682,8 +818,8 @@
     var rejectPureBlack = opts.rejectPureBlack !== false;
     var skipAiThumb = Boolean(opts.skipAiThumb);
     var defaultMaxFull = isMobileDevice() ? 1600 : 1920;
-    var maxFullDim = typeof opts.maxFullDim === 'number'
-      ? Math.min(1920, opts.maxFullDim)
+    var maxFullDim = (typeof opts.maxFullDim === 'number' && Number.isFinite(opts.maxFullDim) && opts.maxFullDim > 0)
+      ? Math.max(1, Math.min(1920, Math.round(opts.maxFullDim)))
       : defaultMaxFull;
 
     async function renderWithMode(forceImageElement) {
@@ -744,15 +880,18 @@
         releaseCanvas(aiCanvas);
         releaseCanvas(thumbCanvas);
         releaseCanvas(fullCanvas);
-        if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
+        if (decoded && typeof decoded.cleanup === 'function') {
+          try {
+            decoded.cleanup();
+          } catch (_cleanupErr) {
+            /* noop */
+          }
+        } else if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
           try {
             decoded.drawable.close();
           } catch (_closeErr) {
             /* noop */
           }
-        }
-        if (decoded && typeof decoded.cleanup === 'function') {
-          decoded.cleanup();
         }
       }
     }
@@ -782,15 +921,18 @@
         return uint8ToBase64(aiBytes);
       } finally {
         releaseCanvas(aiCanvas);
-        if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
+        if (decoded && typeof decoded.cleanup === 'function') {
+          try {
+            decoded.cleanup();
+          } catch (_cleanupErr) {
+            /* noop */
+          }
+        } else if (decoded && decoded.drawable && typeof decoded.drawable.close === 'function') {
           try {
             decoded.drawable.close();
           } catch (_closeErr) {
             /* noop */
           }
-        }
-        if (decoded && typeof decoded.cleanup === 'function') {
-          decoded.cleanup();
         }
       }
     }
@@ -855,15 +997,24 @@
         var mi = m[5] || '00';
         var ss = m[6] || '00';
         var tz = m[7] || '';
+        var yrN = Number(yr);
+        var moN = Number(mo);
+        var daN = Number(da);
+        var hhN = Number(hh);
+        var miN = Number(mi);
+        var ssN = Number(ss);
+        if (moN < 1 || moN > 12 || daN < 1 || daN > 31 || hhN > 23 || miN > 59 || ssN > 59) {
+          return null;
+        }
+        var calCheck = new Date(Date.UTC(yrN, moN - 1, daN));
+        if (
+          calCheck.getUTCFullYear() !== yrN ||
+          calCheck.getUTCMonth() !== moN - 1 ||
+          calCheck.getUTCDate() !== daN
+        ) {
+          return null;
+        }
         if (!tz) {
-          var moN = Number(mo);
-          var daN = Number(da);
-          var hhN = Number(hh);
-          var miN = Number(mi);
-          var ssN = Number(ss);
-          if (moN < 1 || moN > 12 || daN < 1 || daN > 31 || hhN > 23 || miN > 59 || ssN > 59) {
-            return null;
-          }
           return yr + '-' + mo + '-' + da + 'T' + hh + ':' + mi + ':' + ss;
         }
         var dTz = new Date(yr + '-' + mo + '-' + da + 'T' + hh + ':' + mi + ':' + ss + tz);
@@ -881,31 +1032,9 @@
     if (!rawTakenAt) return rawTakenAt;
     var shift = Number(timeShiftMs) || 0;
     if (shift === 0) return rawTakenAt;
-    var engine = getEngine();
     var str = String(rawTakenAt).trim();
     var hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str);
-    var baseMs = (engine && typeof engine.parseDateMs === 'function')
-      ? engine.parseDateMs(str)
-      : NaN;
-    if (!Number.isFinite(baseMs)) {
-      if (!hasTz) {
-        var m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/);
-        if (m) {
-          baseMs = Date.UTC(
-            Number(m[1]),
-            Number(m[2]) - 1,
-            Number(m[3]),
-            Number(m[4] || 0),
-            Number(m[5] || 0),
-            Number(m[6] || 0),
-            Number((m[7] || '0').padEnd(3, '0'))
-          );
-        }
-      }
-      if (!Number.isFinite(baseMs)) {
-        baseMs = Date.parse(str);
-      }
-    }
+    var baseMs = parseWallOrIsoMs(str);
     if (!Number.isFinite(baseMs)) return rawTakenAt;
     var shifted = new Date(baseMs + shift);
     if (!hasTz && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(str)) {
@@ -1193,7 +1322,8 @@
             );
           }
         }
-      } catch (_rawErr) {
+      } catch (rawErr) {
+        warnExif('RAW embedded JPEG extraction failed (' + fileName + ')', rawErr);
         embeddedCandidates = [];
       }
     }
@@ -1210,7 +1340,8 @@
           iptc: true,
           translateValues: true
         });
-      } catch (_exifrErr) {
+      } catch (exifrErr) {
+        warnExif('exifr.parse failed (' + fileName + ')', exifrErr);
         exifrMeta = null;
       }
       if (!exifrMeta && embeddedJpegBytes) {
@@ -1223,7 +1354,8 @@
             iptc: true,
             translateValues: true
           });
-        } catch (_exifrEmbErr) {
+        } catch (exifrEmbErr) {
+          warnExif('exifr.parse on embedded JPEG failed (' + fileName + ')', exifrEmbErr);
           exifrMeta = null;
         }
       }
@@ -1233,15 +1365,16 @@
     if (raw && typeof raw.parseBasicExif === 'function') {
       try {
         basicExif = raw.parseBasicExif(bytes);
-      } catch (_basicErr) {
+      } catch (basicErr) {
+        warnExif('parseBasicExif failed (' + fileName + ')', basicErr);
         basicExif = null;
       }
       if ((!basicExif || (!basicExif.lat && !basicExif.takenAt && !basicExif.DateTimeOriginal)) && embeddedJpegBytes) {
         try {
           var embBasic = raw.parseBasicExif(embeddedJpegBytes);
           basicExif = mergeExifData(basicExif, embBasic);
-        } catch (_embBasicErr) {
-          /* noop */
+        } catch (embBasicErr) {
+          warnExif('parseBasicExif on embedded JPEG failed (' + fileName + ')', embBasicErr);
         }
       }
     }
@@ -1521,18 +1654,25 @@
             fromCache = true;
             cacheHits++;
           }
-        } catch (_cacheReadErr) {
+        } catch (cacheReadErr) {
+          warnExif('geocode cache read failed (' + group.cellKey + ')', cacheReadErr);
           resolved = null;
         }
       }
 
       if (!resolved && (hasOnline || hasNominatim)) {
-        var elapsed = Date.now() - lastNetworkTime;
-        if (lastNetworkTime > 0 && elapsed < throttleMs) {
-          await sleep(throttleMs - elapsed);
+        if (throttleMs > 0) {
+          var nowMs = Date.now();
+          var nextSlot = Math.max(nowMs, lastNetworkTime + throttleMs);
+          lastNetworkTime = nextSlot;
+          var waitMs = nextSlot - nowMs;
+          if (waitMs > 0) {
+            await sleep(waitMs);
+          }
+        } else {
+          lastNetworkTime = Math.max(lastNetworkTime, Date.now());
         }
         try {
-          lastNetworkTime = Date.now();
           networkCalls++;
           var geoCallOpts = throttleMs === 0 ? { skipThrottle: true } : undefined;
           var apiRes = hasOnline
@@ -1550,7 +1690,8 @@
               fallbackCount++;
             }
           }
-        } catch (_nomErr) {
+        } catch (nomErr) {
+          warnExif('reverse geocode online failed (' + group.cellKey + ')', nomErr);
           resolved = null;
         }
       }
@@ -1579,8 +1720,8 @@
         ) {
           try {
             await storageApi.setGeocode(group.cellKey, resolved);
-          } catch (_cacheWriteErr) {
-            /* noop */
+          } catch (cacheWriteErr) {
+            warnExif('geocode cache write failed (' + group.cellKey + ')', cacheWriteErr);
           }
         }
 

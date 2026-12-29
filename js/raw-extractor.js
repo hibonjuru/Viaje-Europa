@@ -129,10 +129,11 @@
           mime: 'image/x-canon-cr3'
         };
       }
-      if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
+      const brandLower = brand.toLowerCase();
+      if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heis'].includes(brandLower)) {
         return { formatLabel: 'HEIC', ext: 'heic', isRaw: false, mime: 'image/heic' };
       }
-      if (brand === 'avif' || brand === 'avis') {
+      if (brandLower === 'avif' || brandLower === 'avis') {
         return { formatLabel: 'AVIF', ext: 'avif', isRaw: false, mime: 'image/avif' };
       }
     }
@@ -231,7 +232,6 @@
 
     let cur = start + 2;
     const len = bytes.length;
-    let sawMarkers = 0;
 
     while (cur + 1 < len) {
       while (cur < len && bytes[cur] === 0xff) {
@@ -241,7 +241,6 @@
 
       const marker = bytes[cur];
       cur += 1;
-      sawMarkers += 1;
 
       if (marker === 0xd9) {
         return cur;
@@ -278,7 +277,7 @@
       }
     }
 
-    return sawMarkers > 0 ? -1 : -1;
+    return -1;
   }
 
   function findJpegEndDepthTracked(bytes, start) {
@@ -447,12 +446,6 @@
     }
 
     return candidates;
-  }
-
-  function scanLargestJpegInRange(bytes, startOffset, endOffset, minBytes) {
-    const candidates = scanJpegCandidatesInRange(bytes, startOffset, endOffset, minBytes);
-    const ranked = rankJpegCandidates(candidates);
-    return ranked.length > 0 ? ranked[0].bytes : null;
   }
 
   function rankJpegCandidates(candidates) {
@@ -781,21 +774,7 @@
   }
 
   function parseIfd(bytes, tiffStart, ifdRelOffset, le) {
-    const tags = {};
-    const absOffset = tiffStart + ifdRelOffset;
-    if (absOffset < tiffStart || absOffset + 2 > bytes.length) return tags;
-
-    const entryCount = le ? readU16LE(bytes, absOffset) : readU16BE(bytes, absOffset);
-    if (entryCount > 512) return tags;
-
-    for (let i = 0; i < entryCount; i++) {
-      const entryOffset = absOffset + 2 + i * 12;
-      if (entryOffset + 12 > bytes.length) break;
-      const tagId = le ? readU16LE(bytes, entryOffset) : readU16BE(bytes, entryOffset);
-      tags[tagId] = readExifValue(bytes, tiffStart, entryOffset, le);
-    }
-
-    return tags;
+    return parseIfdWithNext(bytes, tiffStart, ifdRelOffset, le).tags;
   }
 
   function formatExifDate(str, tzOffset) {
@@ -1057,7 +1036,7 @@
           lng != null &&
           Math.abs(lat) <= 90 &&
           Math.abs(lng) <= 180 &&
-          !(lat === 0 && lng === 0)
+          !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)
         ) {
           result.lat = lat;
           result.lng = lng;

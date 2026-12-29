@@ -16,6 +16,7 @@
     heif: true,
     png: true,
     webp: true,
+    avif: true,
     tif: true,
     tiff: true,
     cr2: true,
@@ -37,6 +38,7 @@
     heif: 'image/heic',
     png: 'image/png',
     webp: 'image/webp',
+    avif: 'image/avif',
     tif: 'image/tiff',
     tiff: 'image/tiff'
   };
@@ -119,7 +121,24 @@
       var script = document.createElement('script');
       script.src = JSZIP_CDN_URL;
       script.async = true;
+      var settled = false;
+      var timeoutId = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        script.onload = null;
+        script.onerror = null;
+        if (script.parentNode) {
+          script.parentNode.removeChild(script);
+        }
+        jsZipLoaderPromise = null;
+        reject(new Error('Timed out loading JSZip from jsDelivr.'));
+      }, 20000);
       script.onload = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         if (root.JSZip && (typeof root.JSZip === 'function' || typeof root.JSZip.loadAsync === 'function')) {
           resolve(root.JSZip);
         } else {
@@ -128,6 +147,11 @@
         }
       };
       script.onerror = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         jsZipLoaderPromise = null;
         reject(new Error('Failed to load JSZip from jsDelivr.'));
       };
