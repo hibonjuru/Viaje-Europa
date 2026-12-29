@@ -393,9 +393,14 @@
   }
 
   function inferTransportMode(km) {
-    if (km < 35) return 'local';
-    if (km <= 350) return 'car';
-    if (km <= 850) return 'train';
+    if (globalScope && globalScope.ViajeEngine && typeof globalScope.ViajeEngine.inferTransportMode === 'function') {
+      return globalScope.ViajeEngine.inferTransportMode(km);
+    }
+    const d = Number(km);
+    if (!Number.isFinite(d) || d < 30) return 'local';
+    if (d < 140) return 'car';
+    if (d < 360) return 'bus';
+    if (d < 900) return 'train';
     return 'flight';
   }
 

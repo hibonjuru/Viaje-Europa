@@ -1355,7 +1355,7 @@
         const normPlace = normalizeTimelinePlace(effectiveNote);
         timelineItems.push({
           kind: 'note',
-          data: n,
+          data: effectiveNote,
           lat: Number(n.lat),
           lng: Number(n.lng),
           clusterLat: Number(n.lat),
@@ -2266,21 +2266,44 @@
 
   const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey|ownerId|owner_id|icloudSharedAlbumUrl|icloudLastSyncSummary|icloudLastSyncAt|icloudAlbumToken)$/i;
 
-  function stripSensitiveRecursive(node) {
-    if (Array.isArray(node)) {
-      return node.map(stripSensitiveRecursive);
+  function stripSensitiveRecursive(node, ancestors) {
+    if (!node || typeof node !== 'object') {
+      return node;
     }
-    if (node && typeof node === 'object') {
+    if (node instanceof Date) {
+      return new Date(node.getTime());
+    }
+    const seen = ancestors || new WeakSet();
+    if (seen.has(node)) {
+      return undefined;
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        const out = [];
+        for (let i = 0; i < node.length; i++) {
+          const item = node[i];
+          if (item && typeof item === 'object' && seen.has(item)) {
+            out.push(null);
+          } else {
+            out.push(stripSensitiveRecursive(item, seen));
+          }
+        }
+        return out;
+      }
       const out = {};
       const keys = Object.keys(node);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         if (SENSITIVE_KEY_RE.test(k)) continue;
-        out[k] = stripSensitiveRecursive(node[k]);
+        const val = node[k];
+        if (val && typeof val === 'object' && seen.has(val)) continue;
+        out[k] = stripSensitiveRecursive(val, seen);
       }
       return out;
+    } finally {
+      seen.delete(node);
     }
-    return node;
   }
 
   function sanitizeTripForReadOnly(exportBundle) {
