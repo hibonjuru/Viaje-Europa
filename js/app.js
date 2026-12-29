@@ -1401,11 +1401,25 @@
                 skipAiThumb: true,
                 rejectPureBlack: false
               });
-              if (comp && comp.fullBlob) {
+              if (comp && comp.fullBlob && comp.fullBlob.size > 0) {
                 photoBlob = comp.fullBlob;
               }
             } catch (_compErr) {
-              photoBlob = file;
+              if (typeof global.ViajeExif.processPhotoFile === 'function') {
+                try {
+                  const proc = await global.ViajeExif.processPhotoFile(file, {
+                    skipAiThumb: true,
+                    maxFullDim: 1200
+                  });
+                  if (proc && proc.fullBlob && proc.fullBlob.size > 0) {
+                    photoBlob = proc.fullBlob;
+                  }
+                } catch (_procErr) {
+                  photoBlob = file;
+                }
+              } else {
+                photoBlob = file;
+              }
             }
           }
 
@@ -5662,14 +5676,26 @@
       return;
     }
 
+    if (Array.isArray(state._unlockReqObjectUrls)) {
+      for (const u of state._unlockReqObjectUrls) {
+        try { URL.revokeObjectURL(u); } catch (_e) {}
+      }
+    }
+    state._unlockReqObjectUrls = [];
+
     listEl.innerHTML = reqs.map((r) => {
       const lock = locks.find((l) => l && (l.id === r.lockId || (l.placeNorm && l.placeNorm === r.placeNorm))) || null;
       const stopTitle = r.displayTitle || (lock && lock.displayTitle) || r.placeNorm || 'Parada';
       const clueText = r.clueText || (lock && lock.clueText) || '';
       const dateText = formatShortDateTime(r.createdAt) || '';
+      const hasPhotoRef = Boolean(r.photoUrl || r.photoPath);
       return `
         <article class="unlock-req-card" data-req-id="${escapeHtml(r.id)}">
-          ${r.photoUrl ? `<img class="unlock-req-photo" src="${escapeHtml(r.photoUrl)}" alt="Foto enviada para ${escapeHtml(stopTitle)}" loading="lazy" />` : ''}
+          ${hasPhotoRef ? `
+            <div class="unlock-req-photo-wrap" data-photo-wrap="${escapeHtml(r.id)}">
+              <img class="unlock-req-photo" decoding="async" ${r.photoUrl ? `src="${escapeHtml(r.photoUrl)}"` : ''} data-unlock-photo-path="${escapeHtml(r.photoPath || '')}" data-unlock-fallback-url="${escapeHtml(r.photoUrl || '')}" alt="Foto enviada para ${escapeHtml(stopTitle)}" />
+            </div>
+          ` : ''}
           <div class="unlock-req-body">
             <div class="unlock-req-head">
               <h3 class="unlock-req-stop">${escapeHtml(stopTitle)}</h3>
@@ -5691,6 +5717,58 @@
         </article>
       `;
     }).join('');
+
+    listEl.querySelectorAll('img.unlock-req-photo').forEach((imgEl) => {
+      const photoPath = imgEl.dataset.unlockPhotoPath || '';
+      const fallbackUrl = imgEl.dataset.unlockFallbackUrl || '';
+      const renderPhotoFallback = (hrefUrl) => {
+        const wrap = imgEl.closest('.unlock-req-photo-wrap');
+        if (!wrap) return;
+        const safeHref = hrefUrl && /^https?:|^blob:/i.test(hrefUrl) ? escapeHtml(hrefUrl) : '';
+        wrap.innerHTML = `
+          <div class="unlock-empty" style="padding:18px 14px;border-bottom:1px solid var(--border-hairline);">
+            <div class="muted-text" style="margin:0;">No se pudo previsualizar esta imagen en el navegador.</div>
+            ${safeHref ? `<a class="btn btn-sm" href="${safeHref}" target="_blank" rel="noopener noreferrer">Abrir foto</a>` : ''}
+          </div>
+        `;
+      };
+
+      const loadViaAuthDownload = async () => {
+        if (imgEl.dataset.authFallbackTried === '1') {
+          renderPhotoFallback(fallbackUrl);
+          return;
+        }
+        imgEl.dataset.authFallbackTried = '1';
+        if (!photoPath || !global.ViajeCloud || typeof global.ViajeCloud.downloadStoragePathBlob !== 'function') {
+          renderPhotoFallback(fallbackUrl);
+          return;
+        }
+        try {
+          const blob = await global.ViajeCloud.downloadStoragePathBlob(photoPath);
+          if (!blob || blob.size <= 0) {
+            renderPhotoFallback(fallbackUrl);
+            return;
+          }
+          const objUrl = URL.createObjectURL(blob);
+          state._unlockReqObjectUrls.push(objUrl);
+          imgEl.src = objUrl;
+        } catch (_err) {
+          renderPhotoFallback(fallbackUrl);
+        }
+      };
+
+      imgEl.addEventListener('error', () => {
+        if (imgEl.dataset.authFallbackTried === '1') {
+          renderPhotoFallback(imgEl.src || fallbackUrl);
+        } else {
+          loadViaAuthDownload();
+        }
+      });
+
+      if (!imgEl.getAttribute('src') && photoPath) {
+        loadViaAuthDownload();
+      }
+    });
 
     async function handleReviewDecision(btn, decision) {
       const reqId = decision === 'approved' ? btn.dataset.approveReq : btn.dataset.rejectReq;
