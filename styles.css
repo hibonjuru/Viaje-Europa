@@ -277,7 +277,7 @@ html, body {
   border-left: 7px solid var(--vehicle-color, var(--accent));
 }
 
-button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-card, .journal-stepper button, .s-tab, .u-tab, .b-tab, .seg-btn, .subdest-chip, .photo-frame, .photo-select-check, .journal-select-btn, .journal-batch-bar button, .lb-scope-chip, .shortcut-guide-summary {
+button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .palette-card, .journal-stepper button, .s-tab, .u-tab, .b-tab, .seg-btn, .subdest-chip, .photo-frame, .photo-select-check, .journal-select-btn, .journal-load-more-btn, .journal-load-all-btn, .journal-batch-bar button, .lb-scope-chip, .shortcut-guide-summary {
   touch-action: manipulation;
 }
 .mobile-zoom-stack, .mobile-region-row, .mobile-tabbar, .desktop-dock, .top-bar {
@@ -1220,6 +1220,9 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   object-fit: cover;
   display: block;
 }
+.photo-img-wrap img[data-lazy-thumb-id]:not([src]) {
+  opacity: 0;
+}
 .raw-tag {
   position: absolute;
   top: 7px;
@@ -1276,6 +1279,54 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.journal-load-more-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 4px;
+  max-width: 100%;
+}
+.journal-load-more-btn {
+  flex: 1 1 200px;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 8px 14px;
+  white-space: normal;
+  flex-shrink: 1;
+  text-align: center;
+  line-height: 1.25;
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+  touch-action: manipulation;
+}
+.journal-load-more-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.journal-load-all-btn {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: normal;
+  flex-shrink: 1;
+  text-align: center;
+  color: var(--ink-secondary);
+  border-color: var(--border-hairline);
+  background: transparent;
+  touch-action: manipulation;
+}
+.journal-load-all-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
 }
 
 /* Journal Selection Mode & Floating Batch Bar */
@@ -3629,5 +3680,15 @@ select.input-clean option {
     padding: 0 8px;
     font-size: 11px;
     gap: 4px;
+  }
+  .journal-load-more-wrap {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .journal-load-more-btn,
+  .journal-load-all-btn {
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: 100%;
   }
 }

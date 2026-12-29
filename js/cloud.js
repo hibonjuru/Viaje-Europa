@@ -750,6 +750,45 @@
     return downloadBlobSafe(sb, bucket, path);
   }
 
+  /**
+   * Downloads a photo's thumbnail Blob from Supabase Storage (fallback for lazy thumb loading).
+   */
+  async function downloadPhotoThumbBlob(photo) {
+    var path = typeof photo === 'string'
+      ? photo
+      : (photo && (photo.thumbPath || photo.thumb_path));
+    if (!path) return null;
+    var sb = requireClient();
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    return downloadBlobSafe(sb, bucket, path);
+  }
+
+  /**
+   * Generates a browser-cacheable signed URL for a Storage object path (defaults to 6 hours).
+   */
+  async function createSignedUrlForPath(path, expiresIn) {
+    var cleanPath = String(path || '').trim();
+    if (!cleanPath) return null;
+    var ttl = Number(expiresIn) > 0 ? Number(expiresIn) : 21600;
+    try {
+      var sb = requireClient();
+      var cfg = getConfig();
+      var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+      var storageBucket = sb.storage.from(bucket);
+      if (!storageBucket || typeof storageBucket.createSignedUrl !== 'function') {
+        return null;
+      }
+      var res = await storageBucket.createSignedUrl(cleanPath, ttl);
+      if (res && !res.error && res.data) {
+        return res.data.signedUrl || res.data.signedURL || null;
+      }
+    } catch (_err) {
+      /* non-blocking fallback */
+    }
+    return null;
+  }
+
   function sanitizeInboxFileName(name, index) {
     var base = String(name || '').split(/[\\/]/).pop() || ('file_' + index);
     var cleaned = base
@@ -1046,11 +1085,13 @@
    * Anonymous read-only fetch of a public trip + photos + notes
    * for ?share=<token> visitors.
    */
-  async function loadSharedTripByToken(token) {
+  async function loadSharedTripByToken(token, opts) {
     var cleanToken = String(token || '').trim();
     if (!cleanToken) {
       throw userError('Token de viaje compartido inválido.');
     }
+    var options = opts || {};
+    var expiresIn = Number(options.expiresIn) > 0 ? Number(options.expiresIn) : 21600;
     var sb = requireClient();
     var cfg = getConfig();
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
@@ -1096,22 +1137,52 @@
     });
 
     var storageBucket = sb.storage.from(bucket);
-    var canDownload = storageBucket && typeof storageBucket.download === 'function';
-    var canObjectUrl = root.URL && typeof root.URL.createObjectURL === 'function';
+    var uniqueThumbPaths = [];
+    var seenThumbPaths = new Set();
+    for (var pi = 0; pi < photos.length; pi++) {
+      var thumbPath = photos[pi] && photos[pi].thumbPath;
+      if (thumbPath && !seenThumbPaths.has(thumbPath)) {
+        seenThumbPaths.add(thumbPath);
+        uniqueThumbPaths.push(thumbPath);
+      }
+    }
 
-    await runWithConcurrency(photos, 6, async function (p) {
-      if (p.thumbPath) {
-        if (canDownload && canObjectUrl) {
-          var thumbBlob = await downloadBlobSafe(sb, bucket, p.thumbPath);
-          if (thumbBlob) {
-            p.thumbUrl = root.URL.createObjectURL(thumbBlob);
+    var signedUrlByPath = new Map();
+    if (
+      uniqueThumbPaths.length > 0 &&
+      storageBucket &&
+      typeof storageBucket.createSignedUrls === 'function'
+    ) {
+      var BATCH_SIZE = 100;
+      for (var offset = 0; offset < uniqueThumbPaths.length; offset += BATCH_SIZE) {
+        var chunk = uniqueThumbPaths.slice(offset, offset + BATCH_SIZE);
+        try {
+          var signedRes = await storageBucket.createSignedUrls(chunk, expiresIn);
+          if (signedRes && !signedRes.error && Array.isArray(signedRes.data)) {
+            for (var si = 0; si < signedRes.data.length; si++) {
+              var item = signedRes.data[si];
+              if (!item || item.error) continue;
+              var signedUrl = item.signedUrl || item.signedURL || null;
+              var itemPath = item.path || chunk[si] || null;
+              if (signedUrl && itemPath) {
+                signedUrlByPath.set(itemPath, signedUrl);
+              }
+            }
           }
-        } else if (storageBucket && typeof storageBucket.getPublicUrl === 'function') {
-          var pubThumb = storageBucket.getPublicUrl(p.thumbPath);
-          p.thumbUrl = pubThumb && pubThumb.data ? pubThumb.data.publicUrl : null;
+        } catch (_signedErr) {
+          /* non-blocking: leave thumbUrl = null so app.js lazy-loads visible thumbnails */
         }
       }
-    });
+    }
+
+    for (var pj = 0; pj < photos.length; pj++) {
+      var ph = photos[pj];
+      if (ph.thumbPath && signedUrlByPath.has(ph.thumbPath)) {
+        ph.thumbUrl = signedUrlByPath.get(ph.thumbPath);
+      } else if (ph.thumbPath) {
+        ph.thumbUrl = null;
+      }
+    }
 
     var notes = (Array.isArray(notesRes.data) ? notesRes.data : [])
       .map(unpackNoteRow)
@@ -1163,6 +1234,8 @@
     getSession: getSession,
     syncBidirectional: syncBidirectional,
     downloadPhotoFullBlob: downloadPhotoFullBlob,
+    downloadPhotoThumbBlob: downloadPhotoThumbBlob,
+    createSignedUrlForPath: createSignedUrlForPath,
     uploadFilesToInbox: uploadFilesToInbox,
     listInboxFiles: listInboxFiles,
     countInboxFiles: countInboxFiles,
