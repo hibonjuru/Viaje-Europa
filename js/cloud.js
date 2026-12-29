@@ -382,7 +382,11 @@
         : (Number.isFinite(Number(row.noteCount)) ? Number(row.noteCount) : 0),
       hasPendingRequest: row.has_pending_request !== undefined
         ? Boolean(row.has_pending_request)
-        : Boolean(row.hasPendingRequest)
+        : Boolean(row.hasPendingRequest),
+      lastRequestStatus: (row.last_request_status !== undefined && row.last_request_status !== null)
+        ? String(row.last_request_status)
+        : ((row.lastRequestStatus !== undefined && row.lastRequestStatus !== null) ? String(row.lastRequestStatus) : null),
+      lastRequestReviewedAt: row.last_request_reviewed_at || row.lastRequestReviewedAt || null
     };
   }
 

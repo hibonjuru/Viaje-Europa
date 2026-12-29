@@ -38,6 +38,7 @@
     unlock: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>',
     camera: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
     refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    alertCircle: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
     imagePlaceholder: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>'
   };
 
@@ -88,6 +89,13 @@
     stopLocks: [],
     unlockRequests: [],
     unlockSubmitting: false,
+    unlockPollTimer: null,
+    unlockPollInFlight: false,
+    sharedPollTimer: null,
+    sharedPollInFlight: false,
+    _unlockReqsLoadedOnce: false,
+    _lastOwnerPollAt: 0,
+    _lastSharedPollAt: 0,
     globe: null,
     photoUrlCache: new Map(), // photoId -> { thumbUrl, fullUrl, ownedThumb, ownedFull }
     aiThumbCache: new Map(),  // photoId -> base64
@@ -779,6 +787,7 @@
       renderReviewTray();
       renderItineraryRanges();
     }
+    syncSharedLockPolling();
   }
 
   function updateTopBarAndBadges() {
@@ -1343,7 +1352,18 @@
                 <span>Comprobar estado</span>
               </button>
             </div>
-          ` : ''}
+          ` : (lockInfo.lastRequestStatus === 'rejected' ? `
+            <div class="lock-rejected-note" role="status">
+              <div class="lock-rejected-head">
+                <span class="lock-rejected-icon" aria-hidden="true">${ICONS.alertCircle}</span>
+                <p class="lock-rejected-text">Tu foto anterior fue rechazada. Sube otra foto para intentar desbloquear ${escapeHtml(s.title)}.</p>
+              </div>
+              <button id="btn-check-unlock-status" class="btn btn-sm" type="button">
+                ${ICONS.refresh}
+                <span>Comprobar estado</span>
+              </button>
+            </div>
+          ` : '')}
 
           <div class="lock-form">
             <input id="unlock-msg-input" class="input-clean" type="text" maxlength="500" placeholder="Añade un mensaje opcional..." ${state.unlockSubmitting ? 'disabled' : ''} />
@@ -1370,7 +1390,19 @@
         if (btn) btn.disabled = true;
         try {
           const unlocked = await refreshSharedTripState(s);
-          showToast(unlocked ? `Parada desbloqueada: ${s.title}` : 'Aún esperando confirmación');
+          if (unlocked) {
+            showToast(`Parada desbloqueada: ${s.title}`);
+          } else {
+            const refreshedStop = state.journey && state.journey.stops
+              ? state.journey.stops.find((x) => x && x.key === state.activeStopKey)
+              : null;
+            const refreshedLock = refreshedStop && refreshedStop.lockInfo ? refreshedStop.lockInfo : null;
+            if (refreshedLock && !refreshedLock.hasPendingRequest && refreshedLock.lastRequestStatus === 'rejected') {
+              showToast('Tu foto anterior fue rechazada · sube otra foto');
+            } else {
+              showToast('Aún esperando confirmación');
+            }
+          }
         } catch (err) {
           showToast(err && err.message ? err.message : 'No se pudo comprobar el estado', 4500);
         } finally {
@@ -1432,11 +1464,16 @@
           });
 
           lockInfo.hasPendingRequest = true;
+          lockInfo.lastRequestStatus = 'pending';
           const lockMatch = state.stopLocks.find((l) => l && l.id === lockInfo.id);
-          if (lockMatch) lockMatch.hasPendingRequest = true;
+          if (lockMatch) {
+            lockMatch.hasPendingRequest = true;
+            lockMatch.lastRequestStatus = 'pending';
+          }
 
           state.unlockSubmitting = false;
           renderJournal();
+          syncSharedLockPolling();
           showToast('Foto enviada · Esperando confirmación');
         } catch (err) {
           state.unlockSubmitting = false;
@@ -1955,6 +1992,7 @@
     renderRail();
     renderJournal();
     renderMobilePeekCard();
+    syncSharedLockPolling();
   }
 
   function stepStop(delta) {
@@ -5563,60 +5601,191 @@
     badge.hidden = pendingCount === 0;
   }
 
-  async function refreshOwnerLocksAndRequests() {
+  async function refreshOwnerLocksAndRequests(opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
     if (isReadOnly() || !state.trip || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) {
       updateUnlockRequestsBadge();
       return;
     }
-    let sess = null;
-    try {
-      sess = await global.ViajeCloud.getSession();
-    } catch (_err) {
-      sess = null;
-    }
-    if (!sess || !sess.userId) {
-      const btn = $('btn-open-unlock-requests');
-      const badge = $('unlock-req-badge');
-      if (btn) btn.hidden = true;
-      if (badge) badge.hidden = true;
+    if (state.unlockPollInFlight && options.silent) {
       return;
     }
-
-    const prevSig = JSON.stringify(state.stopLocks || []);
-    let nextLocks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
-    let nextReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
+    state.unlockPollInFlight = true;
+    state._lastOwnerPollAt = Date.now();
 
     try {
-      nextLocks = await global.ViajeCloud.loadOwnerStopLocks(
-        state.trip.id,
-        state.trip.shareToken || undefined
+      let sess = null;
+      try {
+        sess = await global.ViajeCloud.getSession();
+      } catch (_err) {
+        sess = null;
+      }
+      if (!sess || !sess.userId) {
+        const btn = $('btn-open-unlock-requests');
+        const badge = $('unlock-req-badge');
+        if (btn) btn.hidden = true;
+        if (badge) badge.hidden = true;
+        return;
+      }
+
+      const prevSig = JSON.stringify(state.stopLocks || []);
+      const prevActiveLocksCount = (state.stopLocks || []).filter((l) => l && l.isLocked && !l.unlockedAt).length;
+      const prevPendingIds = new Set((state.unlockRequests || []).map((r) => r && r.id).filter(Boolean));
+      const prevReqSig = JSON.stringify(
+        (state.unlockRequests || []).map((r) => (r ? `${r.id || ''}:${r.status || 'pending'}` : ''))
       );
-    } catch (_err) {
-      nextLocks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
-    }
+      const prevHadInitialLoad = Boolean(state._unlockReqsLoadedOnce);
 
-    try {
-      nextReqs = await global.ViajeCloud.listUnlockRequests(state.trip.id, 'pending');
-    } catch (_err) {
-      nextReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
-    }
+      let nextLocks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
+      let nextReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
+      let reqsLoadedOk = false;
 
-    state.stopLocks = Array.isArray(nextLocks) ? nextLocks : [];
-    state.unlockRequests = Array.isArray(nextReqs) ? nextReqs : [];
-    updateUnlockRequestsBadge();
+      try {
+        nextLocks = await global.ViajeCloud.loadOwnerStopLocks(
+          state.trip.id,
+          state.trip.shareToken || undefined
+        );
+      } catch (_err) {
+        nextLocks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
+      }
 
-    if (JSON.stringify(state.stopLocks) !== prevSig) {
-      refreshAllUI(false);
-    }
-    if ($('unlock-requests-modal')?.classList.contains('open')) {
-      renderUnlockRequestsModal();
+      try {
+        nextReqs = await global.ViajeCloud.listUnlockRequests(state.trip.id, 'pending');
+        reqsLoadedOk = true;
+      } catch (_err) {
+        nextReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
+      }
+
+      state.stopLocks = Array.isArray(nextLocks) ? nextLocks : [];
+      state.unlockRequests = Array.isArray(nextReqs) ? nextReqs : [];
+      updateUnlockRequestsBadge();
+
+      if (reqsLoadedOk) {
+        const newReqs = state.unlockRequests.filter((r) => r && r.id && !prevPendingIds.has(r.id));
+        if (prevHadInitialLoad && newReqs.length > 0 && options.notifyNew !== false) {
+          showToast(
+            newReqs.length === 1
+              ? 'Nueva solicitud de desbloqueo'
+              : `${newReqs.length} nuevas solicitudes de desbloqueo`
+          );
+        }
+        state._unlockReqsLoadedOnce = true;
+      }
+
+      if (JSON.stringify(state.stopLocks) !== prevSig) {
+        refreshAllUI(false);
+      }
+
+      const nextReqSig = JSON.stringify(
+        state.unlockRequests.map((r) => (r ? `${r.id || ''}:${r.status || 'pending'}` : ''))
+      );
+      const nextActiveLocksCount = state.stopLocks.filter((l) => l && l.isLocked && !l.unlockedAt).length;
+      const modalChanged = prevReqSig !== nextReqSig || prevActiveLocksCount !== nextActiveLocksCount;
+
+      if ($('unlock-requests-modal')?.classList.contains('open') && modalChanged) {
+        renderUnlockRequestsModal();
+      }
+    } finally {
+      state.unlockPollInFlight = false;
     }
   }
 
-  async function refreshSharedTripState(prevStop) {
+  function stopUnlockLivePolling() {
+    if (state.unlockPollTimer) {
+      clearInterval(state.unlockPollTimer);
+      state.unlockPollTimer = null;
+    }
+  }
+
+  function startUnlockLivePolling() {
+    stopUnlockLivePolling();
+    if (isReadOnly()) return;
+    if (!global.ViajeCloud || !global.ViajeCloud.isConfigured()) return;
+    state.unlockPollTimer = setInterval(() => {
+      if (document.hidden || isReadOnly()) return;
+      if (!state.trip || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) return;
+      if (state.unlockPollInFlight) return;
+      refreshOwnerLocksAndRequests({ silent: true, notifyNew: true }).catch(() => {});
+    }, 12000);
+  }
+
+  function triggerOwnerUnlockPoll(force) {
+    if (document.hidden || isReadOnly()) return;
+    if (!state.trip || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) return;
+    if (state.unlockPollInFlight) return;
+    const now = Date.now();
+    if (!force && now - (state._lastOwnerPollAt || 0) < 3000) return;
+    refreshOwnerLocksAndRequests({ silent: true, notifyNew: true }).catch(() => {});
+  }
+
+  function hasPendingOrActiveLockedView() {
+    if (!isReadOnly() || state.readOnlyReason !== 'share' || !state.shareToken) return false;
+    if (!global.ViajeCloud || !global.ViajeCloud.isConfigured()) return false;
+    const locks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
+    const hasPending = locks.some(
+      (l) => l && l.isLocked && !l.unlockedAt && (l.hasPendingRequest || l.lastRequestStatus === 'pending')
+    );
+    if (hasPending) return true;
+    const stops = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
+    const activeStop = stops.find((x) => x && x.key === state.activeStopKey) || null;
+    return Boolean(activeStop && activeStop.isLocked);
+  }
+
+  function stopSharedLockPolling() {
+    if (state.sharedPollTimer) {
+      clearInterval(state.sharedPollTimer);
+      state.sharedPollTimer = null;
+    }
+  }
+
+  async function pollSharedTripSilently() {
+    if (document.hidden || !hasPendingOrActiveLockedView() || state.sharedPollInFlight) return;
+    state.sharedPollInFlight = true;
+    state._lastSharedPollAt = Date.now();
+    try {
+      const stops = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
+      const activeStop = stops.find((x) => x && x.key === state.activeStopKey) || null;
+      await refreshSharedTripState(activeStop, { silent: true, notifyTransitions: true });
+    } catch (_err) {
+      /* silent background poll */
+    } finally {
+      state.sharedPollInFlight = false;
+      syncSharedLockPolling();
+    }
+  }
+
+  function syncSharedLockPolling() {
+    if (!hasPendingOrActiveLockedView()) {
+      stopSharedLockPolling();
+      return;
+    }
+    if (state.sharedPollTimer) return;
+    state.sharedPollTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (!hasPendingOrActiveLockedView()) {
+        stopSharedLockPolling();
+        return;
+      }
+      if (state.sharedPollInFlight) return;
+      pollSharedTripSilently();
+    }, 12000);
+  }
+
+  function triggerSharedLockPoll(force) {
+    if (document.hidden || !hasPendingOrActiveLockedView()) return;
+    if (state.sharedPollInFlight) return;
+    const now = Date.now();
+    if (!force && now - (state._lastSharedPollAt || 0) < 3000) return;
+    pollSharedTripSilently();
+  }
+
+  async function refreshSharedTripState(prevStop, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
     if (!state.shareToken || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) {
       return false;
     }
+    state._lastSharedPollAt = Date.now();
+
     const targetStop = prevStop || (state.journey && state.journey.stops
       ? state.journey.stops.find((x) => x.key === state.activeStopKey)
       : null);
@@ -5624,6 +5793,26 @@
     const prevPlaceNorm = (targetStop && global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function')
       ? global.ViajeEngine.normalizePlaceLockKey(targetStop.placeName || targetStop.title)
       : '';
+
+    const prevStopsList = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
+    const prevStopsSnapshot = prevStopsList.map((st) => ({
+      key: st.key,
+      placeNorm: (global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function')
+        ? global.ViajeEngine.normalizePlaceLockKey(st.placeName || st.title)
+        : '',
+      lockId: st.lockInfo ? st.lockInfo.id : null,
+      title: st.title || st.placeName || 'Parada',
+      wasLocked: Boolean(st.isLocked),
+      prevPending: Boolean(
+        st.lockInfo && (st.lockInfo.hasPendingRequest || st.lockInfo.lastRequestStatus === 'pending')
+      )
+    }));
+
+    const prevLocksSig = JSON.stringify(state.stopLocks || []);
+    const prevPhotosSig = `${(state.photos || []).length}:${(state.photos || []).map((p) => (p ? `${p.id}:${p.updatedAt || ''}` : '')).join(',')}`;
+    const prevNotesSig = `${(state.notes || []).length}:${(state.notes || []).map((n) => (n ? `${n.id}:${n.updatedAt || ''}` : '')).join(',')}`;
+    const prevOverridesSig = JSON.stringify(state.stopOverrides || {});
+    const prevTripUpdatedAt = (state.trip && state.trip.updatedAt) || '';
 
     const shared = await global.ViajeCloud.loadSharedTripByToken(state.shareToken);
     state.trip = shared.trip;
@@ -5634,6 +5823,20 @@
     state.photos = shared.photos || [];
     state.notes = shared.notes || [];
     state.stopLocks = Array.isArray(shared.stopLocks) ? shared.stopLocks : [];
+
+    const nextLocksSig = JSON.stringify(state.stopLocks);
+    const nextPhotosSig = `${state.photos.length}:${state.photos.map((p) => (p ? `${p.id}:${p.updatedAt || ''}` : '')).join(',')}`;
+    const nextNotesSig = `${state.notes.length}:${state.notes.map((n) => (n ? `${n.id}:${n.updatedAt || ''}` : '')).join(',')}`;
+    const nextOverridesSig = JSON.stringify(state.stopOverrides);
+    const nextTripUpdatedAt = (state.trip && state.trip.updatedAt) || '';
+
+    const hasStateChanged = (
+      prevLocksSig !== nextLocksSig ||
+      prevPhotosSig !== nextPhotosSig ||
+      prevNotesSig !== nextNotesSig ||
+      prevOverridesSig !== nextOverridesSig ||
+      prevTripUpdatedAt !== nextTripUpdatedAt
+    );
 
     const rebuilt = buildEnrichedJourney();
     const matchedStop = (prevKey && rebuilt.stops.find((x) => x.key === prevKey)) ||
@@ -5647,7 +5850,49 @@
     if (matchedStop) {
       state.activeStopKey = matchedStop.key;
     }
-    refreshAllUI(false);
+
+    if (!options.silent || hasStateChanged) {
+      refreshAllUI(false);
+    } else {
+      syncSharedLockPolling();
+    }
+
+    if (options.notifyTransitions) {
+      let unlockedTitle = null;
+      let rejectedDetected = false;
+
+      for (const prev of prevStopsSnapshot) {
+        const nextStop = rebuilt.stops.find((x) => {
+          if (!x) return false;
+          if (prev.lockId && x.lockInfo && x.lockInfo.id === prev.lockId) return true;
+          if (prev.key && x.key === prev.key) return true;
+          if (prev.placeNorm && global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function') {
+            return global.ViajeEngine.normalizePlaceLockKey(x.placeName || x.title) === prev.placeNorm;
+          }
+          return false;
+        }) || null;
+
+        if (prev.wasLocked && nextStop && !nextStop.isLocked) {
+          if (!unlockedTitle) unlockedTitle = nextStop.title || prev.title;
+        } else if (
+          prev.prevPending &&
+          nextStop &&
+          nextStop.isLocked &&
+          nextStop.lockInfo &&
+          !nextStop.lockInfo.hasPendingRequest &&
+          nextStop.lockInfo.lastRequestStatus === 'rejected'
+        ) {
+          rejectedDetected = true;
+        }
+      }
+
+      if (unlockedTitle) {
+        showToast(`¡Parada desbloqueada: ${unlockedTitle}!`);
+      } else if (rejectedDetected) {
+        showToast('Tu foto anterior fue rechazada · intenta con otra');
+      }
+    }
+
     return Boolean(matchedStop && !matchedStop.isLocked);
   }
 
@@ -5721,6 +5966,12 @@
     listEl.querySelectorAll('img.unlock-req-photo').forEach((imgEl) => {
       const photoPath = imgEl.dataset.unlockPhotoPath || '';
       const fallbackUrl = imgEl.dataset.unlockFallbackUrl || '';
+      imgEl.title = 'Toca para ver la foto completa en una pestaña nueva';
+      imgEl.addEventListener('click', () => {
+        if (imgEl.src) {
+          global.open(imgEl.src, '_blank', 'noopener,noreferrer');
+        }
+      });
       const renderPhotoFallback = (hrefUrl) => {
         const wrap = imgEl.closest('.unlock-req-photo-wrap');
         if (!wrap) return;
@@ -5878,6 +6129,7 @@
     state.notes = seeded.notes || [];
     state.stopLocks = [];
     state.unlockRequests = [];
+    state._unlockReqsLoadedOnce = false;
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
     state.lastJournalStopKey = null;
@@ -5905,6 +6157,7 @@
     state.notes = [];
     state.stopLocks = [];
     state.unlockRequests = [];
+    state._unlockReqsLoadedOnce = false;
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
     state.lastJournalStopKey = null;
@@ -6213,6 +6466,8 @@
     $('btn-exit-readonly-preview').addEventListener('click', () => {
       state.previewReadOnly = false;
       refreshAllUI(false);
+      startUnlockLivePolling();
+      refreshOwnerLocksAndRequests({ silent: true, notifyNew: false }).catch(() => {});
     });
 
     // Close modals by backdrop or [data-close-modal]
@@ -6946,6 +7201,12 @@
       if (state.lockedReadOnly) return;
       state.previewReadOnly = !state.previewReadOnly;
       refreshAllUI(false);
+      if (state.previewReadOnly) {
+        stopUnlockLivePolling();
+      } else {
+        startUnlockLivePolling();
+        refreshOwnerLocksAndRequests({ silent: true, notifyNew: false }).catch(() => {});
+      }
       closeModal('settings-modal');
       showToast(state.previewReadOnly ? 'Vista previa de solo lectura activada' : 'Modo edición restaurado');
     });
@@ -6960,6 +7221,7 @@
         refreshCloudSettingsUI();
         refreshCloudInboxStatus();
         refreshICloudAlbumCard();
+        startUnlockLivePolling();
         showToast('Configuración de Supabase guardada');
       } catch (err) {
         showToast(err.message || 'Configuración inválida');
@@ -6972,6 +7234,8 @@
       $('cloud-anon-key').value = '';
       state.stopLocks = [];
       state.unlockRequests = [];
+      state._unlockReqsLoadedOnce = false;
+      stopUnlockLivePolling();
       refreshAllUI(false);
       refreshCloudSettingsUI();
       refreshCloudInboxStatus();
@@ -6986,6 +7250,7 @@
         await refreshCloudInboxStatus();
         await refreshICloudAlbumCard();
         await refreshOwnerLocksAndRequests();
+        startUnlockLivePolling();
         showToast('Sesión iniciada en Supabase');
       } catch (err) {
         showToast(err.message || 'Error al iniciar sesión');
@@ -7009,6 +7274,8 @@
         await global.ViajeCloud.signOut();
         state.stopLocks = [];
         state.unlockRequests = [];
+        state._unlockReqsLoadedOnce = false;
+        stopUnlockLivePolling();
         refreshAllUI(false);
         await refreshCloudSettingsUI();
         await refreshCloudInboxStatus();
@@ -7072,7 +7339,21 @@
     });
 
     global.addEventListener('resize', syncLayout);
+
+    function handleResumeVisibilityOrFocus() {
+      if (document.hidden) return;
+      if (!isReadOnly()) {
+        triggerOwnerUnlockPoll(false);
+      } else if (state.readOnlyReason === 'share' && state.shareToken) {
+        triggerSharedLockPoll(false);
+      }
+    }
+
+    global.addEventListener('focus', handleResumeVisibilityOrFocus);
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        handleResumeVisibilityOrFocus();
+      }
       if (uploadInProgress && document.visibilityState === 'visible') {
         acquireUploadWakeLock().then(() => {
           const hintEl = $('upload-phase-hint');
@@ -7105,6 +7386,12 @@
     await bootData();
     refreshAllUI(false);
     syncLayout();
+
+    if (!isReadOnly()) {
+      startUnlockLivePolling();
+    } else if (state.readOnlyReason === 'share') {
+      syncSharedLockPolling();
+    }
 
     if (state.journey && state.journey.stops.length > 0) {
       state.globe.focusRegion('atlantic');

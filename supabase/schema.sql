@@ -521,7 +521,9 @@ begin
           from public.viaje_unlock_requests r
           where r.lock_id = l.id
             and r.status = 'pending'
-        )
+        ),
+        'last_request_status', lr.status,
+        'last_request_reviewed_at', lr.reviewed_at
       )
       order by coalesce(nullif(trim(l.start_at), ''), ps.first_taken_at) asc nulls last, l.display_title asc
     ),
@@ -563,6 +565,13 @@ begin
         )
       )
   ) ns on true
+  left join lateral (
+    select r.status, r.reviewed_at
+    from public.viaje_unlock_requests r
+    where r.lock_id = l.id
+    order by r.created_at desc
+    limit 1
+  ) lr on true
   where l.trip_id = v_trip.id
     and l.share_token = v_trip.share_token;
 
