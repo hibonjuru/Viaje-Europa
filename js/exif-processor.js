@@ -1329,10 +1329,12 @@
     }
     var embeddedJpegBytes = embeddedCandidates.length > 0 ? embeddedCandidates[0] : null;
 
+    var exifrRawMeta = null;
+    var exifrEmbMeta = null;
     var exifrMeta = null;
     if (root.exifr && typeof root.exifr.parse === 'function') {
       try {
-        exifrMeta = await root.exifr.parse(bytes, {
+        exifrRawMeta = await root.exifr.parse(bytes, {
           tiff: true,
           exif: true,
           gps: true,
@@ -1342,11 +1344,18 @@
         });
       } catch (exifrErr) {
         warnExif('exifr.parse failed (' + fileName + ')', exifrErr);
-        exifrMeta = null;
+        exifrRawMeta = null;
       }
-      if (!exifrMeta && embeddedJpegBytes) {
+      var exifrHasCaptureDate = Boolean(
+        exifrRawMeta && (
+          exifrRawMeta.DateTimeOriginal ||
+          exifrRawMeta.CreateDate ||
+          exifrRawMeta.DateTimeDigitized
+        )
+      );
+      if ((!exifrRawMeta || !exifrHasCaptureDate) && embeddedJpegBytes) {
         try {
-          exifrMeta = await root.exifr.parse(embeddedJpegBytes, {
+          exifrEmbMeta = await root.exifr.parse(embeddedJpegBytes, {
             tiff: true,
             exif: true,
             gps: true,
@@ -1356,23 +1365,30 @@
           });
         } catch (exifrEmbErr) {
           warnExif('exifr.parse on embedded JPEG failed (' + fileName + ')', exifrEmbErr);
-          exifrMeta = null;
+          exifrEmbMeta = null;
         }
       }
+      exifrMeta = exifrRawMeta && exifrEmbMeta
+        ? mergeExifData(exifrRawMeta, exifrEmbMeta)
+        : (exifrRawMeta || exifrEmbMeta);
     }
 
+    var basicRawExif = null;
+    var embBasicExif = null;
     var basicExif = null;
     if (raw && typeof raw.parseBasicExif === 'function') {
       try {
-        basicExif = raw.parseBasicExif(bytes);
+        basicRawExif = raw.parseBasicExif(bytes);
+        basicExif = basicRawExif;
       } catch (basicErr) {
         warnExif('parseBasicExif failed (' + fileName + ')', basicErr);
+        basicRawExif = null;
         basicExif = null;
       }
-      if ((!basicExif || (!basicExif.lat && !basicExif.takenAt && !basicExif.DateTimeOriginal)) && embeddedJpegBytes) {
+      if ((!basicRawExif || (!basicRawExif.lat && !basicRawExif.dateTimeOriginal && !basicRawExif.takenAt && !basicRawExif.DateTimeOriginal)) && embeddedJpegBytes) {
         try {
-          var embBasic = raw.parseBasicExif(embeddedJpegBytes);
-          basicExif = mergeExifData(basicExif, embBasic);
+          embBasicExif = raw.parseBasicExif(embeddedJpegBytes);
+          basicExif = mergeExifData(basicRawExif, embBasicExif);
         } catch (embBasicErr) {
           warnExif('parseBasicExif on embedded JPEG failed (' + fileName + ')', embBasicErr);
         }
@@ -1398,19 +1414,35 @@
       mergedExif.Model || mergedExif.model
     ) || mergedExif.camera || '';
 
-    var exifDate =
-      normalizeExifDate(mergedExif.DateTimeOriginal) ||
-      normalizeExifDate(mergedExif.CreateDate) ||
-      normalizeExifDate(mergedExif.DateTimeDigitized) ||
-      normalizeExifDate(mergedExif.ModifyDate) ||
-      normalizeExifDate(mergedExif.takenAt);
+    var dateCandidates = [
+      ['exifr.DateTimeOriginal', mergedExif.DateTimeOriginal],
+      ['basic.DateTimeOriginal', (basicRawExif && basicRawExif.dateTimeOriginal) || (embBasicExif && embBasicExif.dateTimeOriginal)],
+      ['exifr.CreateDate', mergedExif.CreateDate],
+      ['basic.CreateDate', (basicRawExif && basicRawExif.createDate) || (embBasicExif && embBasicExif.createDate)],
+      ['exifr.DateTimeDigitized', mergedExif.DateTimeDigitized],
+      ['xmp.CreateDate', (basicRawExif && basicRawExif.xmpCreateDate) || (embBasicExif && embBasicExif.xmpCreateDate)],
+      ['exifr.ModifyDate', mergedExif.ModifyDate],
+      ['basic.ModifyDate', (basicRawExif && basicRawExif.modifyDate) || (embBasicExif && embBasicExif.modifyDate)],
+      ['basic.takenAt', mergedExif.takenAt]
+    ];
+    var exifDate = null;
+    var exifChosenFrom = null;
+    for (var dci = 0; dci < dateCandidates.length; dci++) {
+      var candNorm = normalizeExifDate(dateCandidates[dci][1]);
+      if (candNorm) {
+        exifDate = candNorm;
+        exifChosenFrom = dateCandidates[dci][0];
+        break;
+      }
+    }
 
-    var exifOffset = mergedExif.OffsetTimeOriginal || mergedExif.OffsetTime || null;
+    var exifOffset = mergedExif.OffsetTimeOriginal || mergedExif.OffsetTime || mergedExif.offsetTime || null;
     var hintDate = normalizeExifDate(filenameHints.date || filenameHints.takenAt);
     var fileModDate = (file && file.lastModified) ? normalizeExifDate(file.lastModified) : null;
 
     var rawTakenAt = exifDate || hintDate || fileModDate || formatWallClockDate(new Date());
     var dateSource = exifDate ? 'exif' : (hintDate ? 'filename' : (fileModDate ? 'file_modified' : 'import_time'));
+    var chosenFrom = exifDate ? exifChosenFrom : (hintDate ? 'filename' : (fileModDate ? 'file.lastModified' : 'import_time'));
 
     var offsets = opts.cameraClockOffsets || {};
     var candidateOffset = (camera && typeof offsets[camera] === 'number' && Number.isFinite(offsets[camera]))
@@ -1427,6 +1459,48 @@
     }
 
     var takenAt = timeShiftMs ? shiftTimestampConsistent(rawTakenAt, timeShiftMs) : rawTakenAt;
+
+    var pickDateDebug = function (obj) {
+      if (!obj) return null;
+      var out = {};
+      var fields = ['DateTimeOriginal', 'CreateDate', 'DateTimeDigitized', 'ModifyDate', 'OffsetTimeOriginal', 'OffsetTime'];
+      var hasAny = false;
+      for (var fi = 0; fi < fields.length; fi++) {
+        var f = fields[fi];
+        if (obj[f] !== undefined && obj[f] !== null && obj[f] !== '') {
+          out[f] = (f.indexOf('Offset') === 0) ? String(obj[f]) : (normalizeExifDate(obj[f]) || String(obj[f]));
+          hasAny = true;
+        }
+      }
+      return hasAny ? out : null;
+    };
+    var pickBasicDebug = function (obj) {
+      if (!obj) return null;
+      var out = {};
+      var fields = ['takenAt', 'dateTag', 'dateTimeOriginal', 'createDate', 'modifyDate', 'xmpCreateDate', 'offsetTime'];
+      var hasAny = false;
+      for (var fi = 0; fi < fields.length; fi++) {
+        var f = fields[fi];
+        if (obj[f] !== undefined && obj[f] !== null && obj[f] !== '') {
+          out[f] = String(obj[f]);
+          hasAny = true;
+        }
+      }
+      return hasAny ? out : null;
+    };
+    var dateDebug = {
+      dateSource: dateSource,
+      chosenFrom: chosenFrom,
+      rawTakenAt: rawTakenAt,
+      takenAt: takenAt,
+      detectedFormat: (formatInfo.formatLabel || formatInfo.ext || 'JPEG') + (isRaw ? ' (RAW)' : ''),
+      exifr: pickDateDebug(exifrRawMeta),
+      exifrEmbedded: pickDateDebug(exifrEmbMeta),
+      basic: pickBasicDebug(basicRawExif),
+      basicEmbedded: pickBasicDebug(embBasicExif),
+      filename: hintDate || null,
+      fileModified: fileModDate || null
+    };
 
     var xmpCity = mergedExif.xmpCity || mergedExif.City || mergedExif.city || mergedExif['photoshop:City'] || null;
     var xmpCountry = mergedExif.xmpCountry || mergedExif.Country || mergedExif.country || mergedExif['photoshop:Country'] || null;
@@ -1536,6 +1610,7 @@
       exifOffset: exifOffset,
       timeShiftMs: timeShiftMs,
       dateSource: dateSource,
+      dateDebug: dateDebug,
       camera: camera,
       cameraSpecs: mergedExif.cameraSpecs || null,
       lens: mergedExif.LensModel || mergedExif.lens || null,

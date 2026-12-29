@@ -975,7 +975,13 @@
       orientation: null,
       xmpCity: null,
       xmpCountry: null,
-      xmpLocation: null
+      xmpLocation: null,
+      dateTag: null,
+      dateTimeOriginal: null,
+      createDate: null,
+      modifyDate: null,
+      xmpCreateDate: null,
+      offsetTime: null
     };
 
     if (bytes.length < 16) return result;
@@ -996,10 +1002,30 @@
         result.orientation = ifd0[0x0112];
       }
 
-      const rawDate = exifIfd[0x9003] || exifIfd[0x9004] || ifd0[0x0132];
       const offsetTime = exifIfd[0x9011] || exifIfd[0x9010] || null;
+      if (!result.offsetTime && typeof offsetTime === 'string') {
+        result.offsetTime = offsetTime;
+      }
+      if (!result.dateTimeOriginal && typeof exifIfd[0x9003] === 'string') {
+        result.dateTimeOriginal = formatExifDate(exifIfd[0x9003], exifIfd[0x9011] || null);
+      }
+      if (!result.createDate && typeof exifIfd[0x9004] === 'string') {
+        result.createDate = formatExifDate(exifIfd[0x9004], exifIfd[0x9011] || offsetTime);
+      }
+      if (!result.modifyDate && typeof ifd0[0x0132] === 'string') {
+        result.modifyDate = formatExifDate(ifd0[0x0132], exifIfd[0x9010] || null);
+      }
+
+      const rawDateTag = exifIfd[0x9003]
+        ? 'DateTimeOriginal'
+        : (exifIfd[0x9004] ? 'CreateDate' : (ifd0[0x0132] ? 'ModifyDate' : null));
+      const rawDate = exifIfd[0x9003] || exifIfd[0x9004] || ifd0[0x0132];
       if (!result.takenAt && typeof rawDate === 'string') {
-        result.takenAt = formatExifDate(rawDate, offsetTime);
+        const formatted = formatExifDate(rawDate, offsetTime);
+        if (formatted) {
+          result.takenAt = formatted;
+          result.dateTag = rawDateTag;
+        }
       }
 
       if (result.focalLength == null) {
@@ -1049,13 +1075,17 @@
       result.xmpCity = xmp.city || null;
       result.xmpCountry = xmp.country || null;
       result.xmpLocation = xmp.location || null;
-      if (!result.takenAt && xmp.createDate) {
+      if (xmp.createDate) {
         const formattedXmpDate = formatExifDate(xmp.createDate, null);
         if (formattedXmpDate) {
-          result.takenAt = formattedXmpDate;
+          result.xmpCreateDate = formattedXmpDate;
         } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(xmp.createDate)) {
-          result.takenAt = xmp.createDate;
+          result.xmpCreateDate = xmp.createDate;
         }
+      }
+      if (!result.takenAt && result.xmpCreateDate) {
+        result.takenAt = result.xmpCreateDate;
+        result.dateTag = 'xmp:CreateDate';
       }
     }
 
