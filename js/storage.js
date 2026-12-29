@@ -102,7 +102,7 @@
 
   function uint8ToBase64(bytes) {
     if (!bytes || bytes.length === 0) return '';
-    var chunkSize = 0x8000;
+    var chunkSize = 0x2000;
     var parts = [];
     for (var i = 0; i < bytes.length; i += chunkSize) {
       var slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
@@ -201,6 +201,12 @@
           dbPromise = null;
         };
         resolve(db);
+      };
+
+      req.onblocked = function () {
+        if (typeof console !== 'undefined' && console.warn) {
+          console.warn('[ViajeStorage] Apertura de IndexedDB bloqueada por otra pestaña o conexión abierta.');
+        }
       };
 
       req.onerror = function () {
@@ -393,6 +399,11 @@
     await txComplete(tx);
   }
 
+  async function deletePhotoBlobs(id) {
+    if (!id) return;
+    return deleteOne('photo_blobs', id);
+  }
+
   async function getPhotoBlobs(id) {
     if (!id) return null;
     return getOne('photo_blobs', id);
@@ -464,8 +475,10 @@
             notes: engNotes
           };
         }
-      } catch (_sampleErr) {
-        /* fallback below */
+      } catch (sampleErr) {
+        if (typeof console !== 'undefined' && console.warn) {
+          console.warn('[ViajeStorage] Fallback en seedSampleTrip:', sampleErr && sampleErr.message ? sampleErr.message : sampleErr);
+        }
       }
     }
 
@@ -875,6 +888,13 @@
         addedNotes++;
       }
     } else {
+      var predecodedBlobs = new Map();
+      for (var preIdx = 0; preIdx < photos.length; preIdx++) {
+        var prePhoto = photos[preIdx];
+        if (!prePhoto || !prePhoto.id) continue;
+        predecodedBlobs.set(prePhoto.id, extractBlobs(prePhoto.id));
+      }
+
       await clearAll();
 
       if (data.trip) {
@@ -890,7 +910,7 @@
       for (var ri = 0; ri < photos.length; ri++) {
         var rPhoto = photos[ri];
         if (!rPhoto || !rPhoto.id) continue;
-        await putPhoto(rPhoto, extractBlobs(rPhoto.id));
+        await putPhoto(rPhoto, predecodedBlobs.get(rPhoto.id) || null);
         addedPhotos++;
       }
 
@@ -932,7 +952,10 @@
       var json = await res.json();
       if (!json || typeof json !== 'object') return null;
       return json;
-    } catch (_err) {
+    } catch (err) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[ViajeStorage] Error cargando viaje compartido estático (' + url + '):', err && err.message ? err.message : err);
+      }
       return null;
     }
   }
@@ -948,6 +971,7 @@
     putPhoto: putPhoto,
     updatePhoto: updatePhoto,
     deletePhoto: deletePhoto,
+    deletePhotoBlobs: deletePhotoBlobs,
     getPhotoBlobs: getPhotoBlobs,
     putNote: putNote,
     deleteNote: deleteNote,

@@ -609,7 +609,8 @@ async function extractPhotoMetadata(bytes, fileName, exifr) {
       if (Array.isArray(cands)) {
         embeddedCandidates = cands.filter((c) => c && c.length > 0);
       }
-    } catch (_err) {
+    } catch (err) {
+      console.warn(`[metadata] Error extrayendo preview embebido (${fileName}):`, err && err.message ? err.message : err);
       embeddedCandidates = [];
     }
   }
@@ -627,13 +628,15 @@ async function extractPhotoMetadata(bytes, fileName, exifr) {
     };
     try {
       exifrMeta = await exifr.parse(u8, exifrOpts);
-    } catch (_err) {
+    } catch (err) {
+      console.warn(`[metadata] Error en exifr.parse (${fileName}):`, err && err.message ? err.message : err);
       exifrMeta = null;
     }
     if (!exifrMeta && embeddedJpegBytes) {
       try {
         exifrMeta = await exifr.parse(embeddedJpegBytes, exifrOpts);
-      } catch (_err2) {
+      } catch (err2) {
+        console.warn(`[metadata] Error en exifr.parse de preview embebido (${fileName}):`, err2 && err2.message ? err2.message : err2);
         exifrMeta = null;
       }
     }
@@ -642,15 +645,16 @@ async function extractPhotoMetadata(bytes, fileName, exifr) {
   let basicExif = null;
   try {
     basicExif = ViajeRaw.parseBasicExif(u8);
-  } catch (_err) {
+  } catch (err) {
+    console.warn(`[metadata] Error en parseBasicExif (${fileName}):`, err && err.message ? err.message : err);
     basicExif = null;
   }
   if ((!basicExif || (!basicExif.lat && !basicExif.takenAt)) && embeddedJpegBytes) {
     try {
       const embBasic = ViajeRaw.parseBasicExif(embeddedJpegBytes);
       basicExif = mergeExifData(basicExif, embBasic);
-    } catch (_err2) {
-      /* noop */
+    } catch (err2) {
+      console.warn(`[metadata] Error en parseBasicExif de preview embebido (${fileName}):`, err2 && err2.message ? err2.message : err2);
     }
   }
 
@@ -896,7 +900,8 @@ function createOnlineGeocoder() {
         result = await ViajeGeo.reverseGeocodeOnline(lat, lng, fetchWithUserAgent, {
           skipThrottle: true
         });
-      } catch (_err) {
+      } catch (err) {
+        console.warn(`[geocode] Error en reverseGeocodeOnline (${lat}, ${lng}):`, err && err.message ? err.message : err);
         result = null;
       }
 
@@ -985,14 +990,17 @@ async function listStorageFilesRecursive(supabase, bucket, prefix) {
   return collected;
 }
 
-function extractICloudUrlFromTrip(tripRow) {
+function extractICloudUrlFromTrip(tripRow, opts) {
+  const includeEnvFallback = !opts || opts.includeEnvFallback !== false;
   const settings = tripRow && tripRow.settings && typeof tripRow.settings === 'object' ? tripRow.settings : {};
   const dataObj = tripRow && tripRow.data && typeof tripRow.data === 'object' ? tripRow.data : {};
   const raw =
     (tripRow && typeof tripRow.icloud_shared_album_url === 'string' ? tripRow.icloud_shared_album_url : '') ||
     (typeof settings.icloudSharedAlbumUrl === 'string' ? settings.icloudSharedAlbumUrl : '') ||
     (typeof dataObj.icloudSharedAlbumUrl === 'string' ? dataObj.icloudSharedAlbumUrl : '') ||
-    (typeof process.env.ICLOUD_SHARED_ALBUM_URL === 'string' ? process.env.ICLOUD_SHARED_ALBUM_URL : '');
+    (includeEnvFallback && typeof process.env.ICLOUD_SHARED_ALBUM_URL === 'string'
+      ? process.env.ICLOUD_SHARED_ALBUM_URL
+      : '');
   return String(raw || '').trim() || null;
 }
 
@@ -1023,14 +1031,34 @@ function extractTripConfig(tripRow) {
       ? dataObj.cameraClockOffsets
       : {});
 
-  const icloudSharedAlbumUrl =
-    String(
-      (typeof tripRow.icloud_shared_album_url === 'string' ? tripRow.icloud_shared_album_url : '') ||
-      (typeof settings.icloudSharedAlbumUrl === 'string' ? settings.icloudSharedAlbumUrl : '') ||
-      (typeof dataObj.icloudSharedAlbumUrl === 'string' ? dataObj.icloudSharedAlbumUrl : '')
-    ).trim() || null;
+  const icloudSharedAlbumUrl = extractICloudUrlFromTrip(tripRow, { includeEnvFallback: false });
 
   return { itineraryRanges, cameraClockOffsets, icloudSharedAlbumUrl };
+}
+
+const ICLOUD_FETCH_TIMEOUT_MS = 30000;
+const ICLOUD_DOWNLOAD_TIMEOUT_MS = 60000;
+
+async function fetchWithTimeout(fetchFn, url, init, timeoutMs) {
+  const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : ICLOUD_FETCH_TIMEOUT_MS;
+  if (typeof AbortController === 'undefined' || (init && init.signal)) {
+    return fetchFn(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Timeout de ${ms}ms al consultar ${url}`));
+  }, ms);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  try {
+    const reqInit = init ? Object.assign({}, init, { signal: controller.signal }) : { signal: controller.signal };
+    return await fetchFn(url, reqInit);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,7 +1315,7 @@ async function fetchICloudSharedAlbumStream(token, fetchFn) {
 
   for (let hop = 0; hop <= maxHops; hop++) {
     const endpoint = `https://${host}/${encodeURIComponent(cleanToken)}/sharedstreams/webstream`;
-    const res = await doFetch(endpoint, {
+    const res = await fetchWithTimeout(doFetch, endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1361,7 +1389,7 @@ async function fetchICloudAssetUrls(host, token, photoGuids, fetchFn) {
   for (let i = 0; i < guids.length; i += CHUNK_SIZE) {
     const chunk = guids.slice(i, i + CHUNK_SIZE);
     const endpoint = `https://${host.trim()}/${encodeURIComponent(cleanToken)}/sharedstreams/webasseturls`;
-    const res = await doFetch(endpoint, {
+    const res = await fetchWithTimeout(doFetch, endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1682,7 +1710,7 @@ async function fetchICloudModernAlbum(albumId, { china = false, fetchFn, maxPage
   };
 
   const resolveEndpoint = `${base}/database/1/com.apple.photos.cloud/production/public/records/resolve?${common}`;
-  const resolveRes = await doFetch(resolveEndpoint, {
+  const resolveRes = await fetchWithTimeout(doFetch, resolveEndpoint, {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -1762,7 +1790,7 @@ async function fetchICloudModernAlbum(albumId, { china = false, fetchFn, maxPage
 
   for (let page = 0; page < pageLimit; page++) {
     const queryEndpoint = `${partition}/database/1/com.apple.photos.cloud/production/shared/records/query?${common}&publicAccessAuthToken=${encodeURIComponent(token)}`;
-    const queryRes = await doFetch(queryEndpoint, {
+    const queryRes = await fetchWithTimeout(doFetch, queryEndpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -2133,6 +2161,7 @@ async function processICloudSharedAlbumForTrip({
   for (let i = 0; i < pendingItems.length; i++) {
     const item = pendingItems[i];
     const guid = item.guid;
+    const uploadedCleanupPaths = [];
 
     try {
       const assetUrl = item.getDownloadUrl();
@@ -2147,7 +2176,7 @@ async function processICloudSharedAlbumForTrip({
         throw new Error(`Host de descarga no permitido: ${parsedAssetUrl.hostname}`);
       }
 
-      const dlRes = await doFetch(assetUrl);
+      const dlRes = await fetchWithTimeout(doFetch, assetUrl, undefined, ICLOUD_DOWNLOAD_TIMEOUT_MS);
       if (!dlRes || !dlRes.ok) {
         throw new Error(`Error descargando foto iCloud ${guid}: HTTP ${dlRes ? dlRes.status : 'NO_RESPONSE'}`);
       }
@@ -2229,12 +2258,14 @@ async function processICloudSharedAlbumForTrip({
         upsert: true
       });
       if (upThumbErr) throw upThumbErr;
+      uploadedCleanupPaths.push(thumbPath);
 
       const { error: upFullErr } = await supabase.storage.from(activeBucket).upload(fullPath, rendered.fullBuffer, {
         contentType: 'image/webp',
         upsert: true
       });
       if (upFullErr) throw upFullErr;
+      uploadedCleanupPaths.push(fullPath);
 
       const photoRow = {
         id: photo.id,
@@ -2251,6 +2282,7 @@ async function processICloudSharedAlbumForTrip({
         .from('viaje_photos')
         .upsert(photoRow, { onConflict: 'id' });
       if (upsertErr) throw upsertErr;
+      uploadedCleanupPaths.length = 0;
 
       existingGuids.add(guid);
       existingFingerprints.add(photo.fingerprint);
@@ -2259,6 +2291,19 @@ async function processICloudSharedAlbumForTrip({
       }
       processed += 1;
     } catch (err) {
+      if (uploadedCleanupPaths.length > 0) {
+        try {
+          const storageRef = supabase && supabase.storage ? supabase.storage.from(activeBucket) : null;
+          if (storageRef && typeof storageRef.remove === 'function') {
+            const rmRes = await storageRef.remove(uploadedCleanupPaths);
+            if (rmRes && rmRes.error) {
+              console.warn(`[icloud] No se pudieron limpiar WebPs huérfanos (${uploadedCleanupPaths.join(', ')}):`, rmRes.error.message || rmRes.error);
+            }
+          }
+        } catch (cleanupErr) {
+          console.warn('[icloud] Error limpiando WebPs huérfanos:', cleanupErr && cleanupErr.message ? cleanupErr.message : cleanupErr);
+        }
+      }
       console.error(`[icloud] Error procesando foto ${guid} (trip ${tripId}):`, err && err.message ? err.message : err);
       failed += 1;
     }
@@ -2370,7 +2415,7 @@ async function runSupabaseMode(args) {
     ownerSummary.tripId = activeTripId;
 
     const { itineraryRanges, cameraClockOffsets } = extractTripConfig(tripRow);
-    const { allRows, existingFingerprints, manualLockedIds } = await loadActivePhotosForOwner(supabase, ownerId);
+    const { allRows, existingFingerprints } = await loadActivePhotosForOwner(supabase, ownerId);
     allPhotosByOwner.set(ownerId, allRows);
 
     for (let fIdx = 0; fIdx < files.length; fIdx++) {
@@ -2384,6 +2429,7 @@ async function runSupabaseMode(args) {
         continue;
       }
 
+      const uploadedCleanupPaths = [];
       try {
         // 1. Descargar buffer desde inbox/<owner_id>/...
         const { data: blobData, error: dlErr } = await supabase.storage.from(bucket).download(storagePath);
@@ -2437,10 +2483,8 @@ async function runSupabaseMode(args) {
           geocodeResult = await geocoder.reverseGeocode(numLat, numLng);
         }
 
+        // Deduplicación de fotos existentes (incluidas manualLock) ya realizada por fingerprint arriba.
         const photoId = generatePhotoId();
-        if (manualLockedIds.has(photoId)) {
-          continue;
-        }
 
         const thumbPath = `${ownerId}/${photoId}_thumb.webp`;
         const fullPath = `${ownerId}/${photoId}_full.webp`;
@@ -2472,12 +2516,14 @@ async function runSupabaseMode(args) {
           upsert: true
         });
         if (upThumbErr) throw upThumbErr;
+        uploadedCleanupPaths.push(thumbPath);
 
         const { error: upFullErr } = await supabase.storage.from(bucket).upload(fullPath, rendered.fullBuffer, {
           contentType: 'image/webp',
           upsert: true
         });
         if (upFullErr) throw upFullErr;
+        uploadedCleanupPaths.push(fullPath);
 
         // 6. Upsert en tabla aislada public.viaje_photos
         const photoRow = {
@@ -2495,6 +2541,7 @@ async function runSupabaseMode(args) {
           .from('viaje_photos')
           .upsert(photoRow, { onConflict: 'id' });
         if (upsertErr) throw upsertErr;
+        uploadedCleanupPaths.length = 0;
 
         existingFingerprints.add(photo.fingerprint);
         allRows.push(photoRow);
@@ -2510,6 +2557,19 @@ async function runSupabaseMode(args) {
           summary.deletedInbox += 1;
         }
       } catch (err) {
+        if (uploadedCleanupPaths.length > 0) {
+          try {
+            const storageRef = supabase && supabase.storage ? supabase.storage.from(bucket) : null;
+            if (storageRef && typeof storageRef.remove === 'function') {
+              const rmRes = await storageRef.remove(uploadedCleanupPaths);
+              if (rmRes && rmRes.error) {
+                console.warn(`[inbox] No se pudieron limpiar WebPs huérfanos (${uploadedCleanupPaths.join(', ')}):`, rmRes.error.message || rmRes.error);
+              }
+            }
+          } catch (cleanupErr) {
+            console.warn('[inbox] Error limpiando WebPs huérfanos:', cleanupErr && cleanupErr.message ? cleanupErr.message : cleanupErr);
+          }
+        }
         console.error(`[inbox] Error procesando ${storagePath}:`, err && err.message ? err.message : err);
         ownerSummary.failed += 1;
         summary.failed += 1;
@@ -2605,7 +2665,8 @@ function walkDirectoryFiles(rootDir) {
     let entries;
     try {
       entries = fs.readdirSync(cur, { withFileTypes: true });
-    } catch (_err) {
+    } catch (err) {
+      console.warn(`[local] No se pudo leer directorio ${cur}:`, err && err.message ? err.message : err);
       continue;
     }
     for (let i = 0; i < entries.length; i++) {
