@@ -9,6 +9,7 @@
   const PALETTE_STORAGE_KEY = 'viaje_europa_palette';
   const AI_PREFS_STORAGE_KEY = 'viaje_europa_ai_prefs';
   const RADIUS_STORAGE_KEY = 'viaje_europa_cluster_radius';
+  const JOURNAL_PAGE_SIZE = 24;
   const PALETTE_THEME_COLORS = {
     editorial: '#f7f3eb',
     nocturnal: '#0e1320',
@@ -63,6 +64,7 @@
     railView: 'chrono', // 'chrono' | 'country'
     collapsedCountries: new Set(),
     journalSubFilter: { stopKey: null, value: 'ALL' },
+    journalVisibleCount: JOURNAL_PAGE_SIZE,
     journalSelectMode: false,
     selectedPhotoIds: new Set(),
     batchEditMode: 'place', // 'place' | 'date'
@@ -251,6 +253,9 @@
   // =========================================================================
   // PHOTO URL LIFECYCLE MANAGEMENT
   // =========================================================================
+  const pendingThumbLoads = new Map();
+  let lazyThumbRenderToken = 0;
+
   function revokePhotoUrls(photoId) {
     const entry = state.photoUrlCache.get(photoId);
     if (!entry) return;
@@ -264,6 +269,8 @@
   }
 
   function clearAllPhotoUrls() {
+    lazyThumbRenderToken++;
+    pendingThumbLoads.clear();
     for (const id of Array.from(state.photoUrlCache.keys())) {
       revokePhotoUrls(id);
     }
@@ -343,6 +350,143 @@
     return getPhotoThumbUrl(photo);
   }
 
+  async function ensurePhotoThumbUrl(photoOrId) {
+    const photo = (typeof photoOrId === 'string')
+      ? state.photos.find((p) => p && p.id === photoOrId)
+      : photoOrId;
+    if (!photo || !photo.id) return '';
+    const existingUrl = getPhotoThumbUrl(photo);
+    if (existingUrl) return existingUrl;
+    if (pendingThumbLoads.has(photo.id)) {
+      return pendingThumbLoads.get(photo.id);
+    }
+
+    const task = (async () => {
+      if (state.readOnlyReason !== 'share') {
+        try {
+          const rec = await global.ViajeStorage.getPhotoBlobs(photo.id);
+          if (rec && rec.thumbBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            const entry = state.photoUrlCache.get(photo.id) || {
+              thumbUrl: null,
+              fullUrl: null,
+              ownedThumb: false,
+              ownedFull: false
+            };
+            if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
+              try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
+            }
+            entry.thumbUrl = URL.createObjectURL(rec.thumbBlob);
+            entry.ownedThumb = true;
+            state.photoUrlCache.set(photo.id, entry);
+            return entry.thumbUrl;
+          }
+        } catch (_err) {
+          /* continue to cloud lazy-load */
+        }
+      }
+
+      if (photo.thumbPath && global.ViajeCloud && global.ViajeCloud.isConfigured()) {
+        if (typeof global.ViajeCloud.createSignedUrlForPath === 'function') {
+          try {
+            const signedThumbUrl = await global.ViajeCloud.createSignedUrlForPath(photo.thumbPath, 21600);
+            if (signedThumbUrl) {
+              const entry = state.photoUrlCache.get(photo.id) || {
+                thumbUrl: null,
+                fullUrl: null,
+                ownedThumb: false,
+                ownedFull: false
+              };
+              if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
+                try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
+              }
+              entry.thumbUrl = signedThumbUrl;
+              entry.ownedThumb = false;
+              state.photoUrlCache.set(photo.id, entry);
+              return signedThumbUrl;
+            }
+          } catch (_signedErr) {
+            /* fallback to downloadPhotoThumbBlob */
+          }
+        }
+
+        if (typeof global.ViajeCloud.downloadPhotoThumbBlob === 'function') {
+          try {
+            const thumbBlob = await global.ViajeCloud.downloadPhotoThumbBlob(photo);
+            if (
+              thumbBlob &&
+              (typeof Blob === 'undefined' || thumbBlob instanceof Blob || typeof thumbBlob.arrayBuffer === 'function') &&
+              typeof URL !== 'undefined' &&
+              typeof URL.createObjectURL === 'function'
+            ) {
+              const entry = state.photoUrlCache.get(photo.id) || {
+                thumbUrl: null,
+                fullUrl: null,
+                ownedThumb: false,
+                ownedFull: false
+              };
+              if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
+                try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
+              }
+              entry.thumbUrl = URL.createObjectURL(thumbBlob);
+              entry.ownedThumb = true;
+              state.photoUrlCache.set(photo.id, entry);
+              return entry.thumbUrl;
+            }
+          } catch (_blobErr) {
+            /* ignore */
+          }
+        }
+      }
+
+      return '';
+    })().finally(() => {
+      pendingThumbLoads.delete(photo.id);
+    });
+
+    pendingThumbLoads.set(photo.id, task);
+    return task;
+  }
+
+  function hydrateVisibleLazyThumbs(container, visiblePhotos) {
+    if (!container || !Array.isArray(visiblePhotos) || visiblePhotos.length === 0) return;
+    const targets = visiblePhotos.filter((p) => p && p.id && !getPhotoThumbUrl(p) && p.thumbPath);
+    if (targets.length === 0) return;
+
+    const imgById = new Map();
+    container.querySelectorAll('img[data-lazy-thumb-id]').forEach((img) => {
+      if (img.dataset.lazyThumbId) {
+        imgById.set(img.dataset.lazyThumbId, img);
+      }
+    });
+    if (imgById.size === 0) return;
+
+    const token = ++lazyThumbRenderToken;
+    const concurrency = 4;
+    let cursor = 0;
+
+    async function worker() {
+      while (cursor < targets.length) {
+        if (token !== lazyThumbRenderToken) return;
+        const p = targets[cursor++];
+        if (!p) continue;
+        const url = await ensurePhotoThumbUrl(p);
+        if (!url) continue;
+        const img = imgById.get(p.id);
+        if (img && img.isConnected) {
+          img.src = url;
+          img.removeAttribute('data-lazy-thumb-id');
+        }
+      }
+    }
+
+    const workers = [];
+    const count = Math.min(concurrency, targets.length);
+    for (let i = 0; i < count; i++) {
+      workers.push(worker());
+    }
+    Promise.all(workers).catch(() => {});
+  }
+
   async function ensurePhotoFullUrl(photoOrId) {
     const photo = (typeof photoOrId === 'string')
       ? state.photos.find((p) => p && p.id === photoOrId)
@@ -354,33 +498,58 @@
     if (photo.fullDataUrl) return photo.fullDataUrl;
 
     let existing = null;
-    try {
-      existing = await global.ViajeStorage.getPhotoBlobs(photo.id);
-      if (existing && existing.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-        const entry = state.photoUrlCache.get(photo.id) || {
-          thumbUrl: null,
-          fullUrl: null,
-          ownedThumb: false,
-          ownedFull: false
-        };
-        if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
-          try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+    if (state.readOnlyReason !== 'share') {
+      try {
+        existing = await global.ViajeStorage.getPhotoBlobs(photo.id);
+        if (existing && existing.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          const entry = state.photoUrlCache.get(photo.id) || {
+            thumbUrl: null,
+            fullUrl: null,
+            ownedThumb: false,
+            ownedFull: false
+          };
+          if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
+            try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+          }
+          entry.fullUrl = URL.createObjectURL(existing.fullBlob);
+          entry.ownedFull = true;
+          if (!entry.thumbUrl && existing.thumbBlob) {
+            entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
+            entry.ownedThumb = true;
+          }
+          state.photoUrlCache.set(photo.id, entry);
+          return entry.fullUrl;
         }
-        entry.fullUrl = URL.createObjectURL(existing.fullBlob);
-        entry.ownedFull = true;
-        if (!entry.thumbUrl && existing.thumbBlob) {
-          entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
-          entry.ownedThumb = true;
-        }
-        state.photoUrlCache.set(photo.id, entry);
-        return entry.fullUrl;
+      } catch (_err) {
+        /* continue to cloud lazy-load or thumb fallback */
       }
-    } catch (_err) {
-      /* continue to cloud lazy-load or thumb fallback */
     }
 
     try {
       if (photo && photo.fullPath && global.ViajeCloud && global.ViajeCloud.isConfigured()) {
+        if (typeof global.ViajeCloud.createSignedUrlForPath === 'function') {
+          try {
+            const signedFullUrl = await global.ViajeCloud.createSignedUrlForPath(photo.fullPath, 21600);
+            if (signedFullUrl) {
+              const entry = state.photoUrlCache.get(photo.id) || {
+                thumbUrl: null,
+                fullUrl: null,
+                ownedThumb: false,
+                ownedFull: false
+              };
+              if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
+                try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+              }
+              entry.fullUrl = signedFullUrl;
+              entry.ownedFull = false;
+              state.photoUrlCache.set(photo.id, entry);
+              return signedFullUrl;
+            }
+          } catch (_signedErr) {
+            /* fallback to downloadPhotoFullBlob */
+          }
+        }
+
         const fullBlob = await global.ViajeCloud.downloadPhotoFullBlob(photo);
         if (fullBlob && (typeof Blob === 'undefined' || fullBlob instanceof Blob || typeof fullBlob.arrayBuffer === 'function')) {
           if (!state.lockedReadOnly) {
@@ -1047,6 +1216,7 @@
 
     if (!s) {
       state.lastJournalStopKey = null;
+      state.journalVisibleCount = JOURNAL_PAGE_SIZE;
       exitJournalSelectMode();
       box.innerHTML = `
         <div class="stop-hero">
@@ -1068,6 +1238,7 @@
       state.lastJournalStopKey = s.key;
       state.journalSelectMode = false;
       state.selectedPhotoIds.clear();
+      state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     }
 
     const totalStr = String(stops.length).padStart(2, '0');
@@ -1080,13 +1251,18 @@
     const subFilters = buildJournalSubDestFilters(s);
     if (state.journalSubFilter.stopKey !== s.key) {
       state.journalSubFilter = { stopKey: s.key, value: 'ALL' };
+      state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     }
     const activeChip = subFilters.find((f) => f.key === state.journalSubFilter.value) || null;
     const activeFilterKey = activeChip ? activeChip.key : 'ALL';
     if (!activeChip && state.journalSubFilter.value !== 'ALL') {
       state.journalSubFilter.value = 'ALL';
+      state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     }
     const filteredPhotos = activeChip ? s.photos.filter(activeChip.matchFn) : s.photos;
+    const totalFiltered = filteredPhotos.length;
+    const visibleLimit = Math.max(JOURNAL_PAGE_SIZE, Number(state.journalVisibleCount) || JOURNAL_PAGE_SIZE);
+    const visiblePhotos = filteredPhotos.slice(0, visibleLimit);
 
     const stopPhotoIds = new Set(s.photos.map((p) => p.id));
     for (const pid of Array.from(state.selectedPhotoIds)) {
@@ -1098,6 +1274,8 @@
     }
     const showSelectControls = !readOnly && filteredPhotos.length > 0;
     const allFilteredSelected = showSelectControls && filteredPhotos.every((p) => state.selectedPhotoIds.has(p.id));
+    const remainingCount = Math.max(0, totalFiltered - visiblePhotos.length);
+    const nextBatchCount = Math.min(JOURNAL_PAGE_SIZE, remainingCount);
 
     box.innerHTML = `
       <div class="stop-hero">
@@ -1235,7 +1413,7 @@
         ` : ''}
         ${filteredPhotos.length === 0 ? `<p class="muted-text" style="margin:0;">No hay fotografías asociadas a esta selección.</p>` : ''}
         <div class="photo-grid">
-          ${filteredPhotos.map((p) => {
+          ${visiblePhotos.map((p) => {
             const thumb = getPhotoThumbUrl(p);
             const titleText = p.title || p.caption || p.fileName || 'Captura';
             const formatText = p.formatLabel || p.format || (p.isRaw ? 'RAW' : 'IMG');
@@ -1247,7 +1425,11 @@
             return `
               <figure class="photo-frame ${isSelectable ? 'is-selectable' : ''} ${isSelected ? 'is-selected' : ''}" data-open-photo="${escapeHtml(p.id)}" style="margin:0;">
                 <div class="photo-img-wrap">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" alt="${escapeHtml(titleText)}" loading="lazy" />` : ''}
+                  ${thumb
+                    ? `<img src="${escapeHtml(thumb)}" alt="${escapeHtml(titleText)}" loading="lazy" decoding="async" />`
+                    : (p.thumbPath
+                      ? `<img data-lazy-thumb-id="${escapeHtml(p.id)}" alt="${escapeHtml(titleText)}" loading="lazy" decoding="async" />`
+                      : '')}
                   ${isSelectable ? `<span class="photo-select-check" aria-hidden="true">${ICONS.check}</span>` : ''}
                   <span class="raw-tag">${escapeHtml(formatText)}</span>
                   ${(p.favorite || isCalibrated) ? `
@@ -1264,8 +1446,34 @@
             `;
           }).join('')}
         </div>
+        ${remainingCount > 0 ? `
+          <div class="journal-load-more-wrap">
+            <button id="btn-journal-load-more" class="btn journal-load-more-btn" type="button">
+              Ver más fotos (${nextBatchCount} más · quedan ${remainingCount})
+            </button>
+            <button id="btn-journal-load-all" class="btn btn-sm journal-load-all-btn" type="button">
+              Ver todas (${totalFiltered})
+            </button>
+          </div>
+        ` : ''}
       </div>
     `;
+
+    hydrateVisibleLazyThumbs(box, visiblePhotos);
+
+    box.querySelector('#btn-journal-load-more')?.addEventListener('click', () => {
+      const prevScroll = box.scrollTop;
+      state.journalVisibleCount = (Number(state.journalVisibleCount) || JOURNAL_PAGE_SIZE) + JOURNAL_PAGE_SIZE;
+      renderJournal();
+      box.scrollTop = prevScroll;
+    });
+
+    box.querySelector('#btn-journal-load-all')?.addEventListener('click', () => {
+      const prevScroll = box.scrollTop;
+      state.journalVisibleCount = totalFiltered;
+      renderJournal();
+      box.scrollTop = prevScroll;
+    });
 
     box.querySelector('#btn-journal-select-mode')?.addEventListener('click', () => {
       if (readOnly) return;
@@ -1301,7 +1509,11 @@
 
     box.querySelectorAll('[data-subdest-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.journalSubFilter = { stopKey: s.key, value: btn.dataset.subdestFilter || 'ALL' };
+        const nextVal = btn.dataset.subdestFilter || 'ALL';
+        if (state.journalSubFilter.value !== nextVal || state.journalSubFilter.stopKey !== s.key) {
+          state.journalVisibleCount = JOURNAL_PAGE_SIZE;
+        }
+        state.journalSubFilter = { stopKey: s.key, value: nextVal };
         renderJournal();
       });
     });
@@ -1420,6 +1632,7 @@
     if (stopKey !== state.activeStopKey) {
       state.journalSelectMode = false;
       state.selectedPhotoIds.clear();
+      state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     }
     state.activeStopKey = stopKey;
     if (state.globe) {
@@ -5096,6 +5309,7 @@
     state.journalSelectMode = false;
     state.selectedPhotoIds.clear();
     state.journalSubFilter = { stopKey: null, value: 'ALL' };
+    state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     resetRangeForm({ skipPrefill: true });
 
     if (state.trip && state.trip.globeTheme) {
@@ -5120,6 +5334,7 @@
     state.journalSelectMode = false;
     state.selectedPhotoIds.clear();
     state.journalSubFilter = { stopKey: null, value: 'ALL' };
+    state.journalVisibleCount = JOURNAL_PAGE_SIZE;
     state.sessionUploadedCount = 0;
     updateUploadSessionPill();
     resetRangeForm({ skipPrefill: true });

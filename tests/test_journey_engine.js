@@ -3090,6 +3090,8 @@ test('cloud: ViajeCloud exposes isolated viaje_* tables and matches schema.sql c
   });
 
   assert.strictEqual(typeof ViajeCloud.downloadPhotoFullBlob, 'function');
+  assert.strictEqual(typeof ViajeCloud.downloadPhotoThumbBlob, 'function');
+  assert.strictEqual(typeof ViajeCloud.createSignedUrlForPath, 'function');
   assert.strictEqual(typeof ViajeCloud.uploadFilesToInbox, 'function');
   assert.strictEqual(typeof ViajeCloud.listInboxFiles, 'function');
   assert.strictEqual(typeof ViajeCloud.countInboxFiles, 'function');
@@ -3105,6 +3107,198 @@ test('cloud: ViajeCloud exposes isolated viaje_* tables and matches schema.sql c
   assert.ok(/create table if not exists public\.viaje_notes\b/i.test(schemaSql));
   assert.ok(/viaje_trip_photos_inbox_/i.test(schemaSql));
   assert.ok(/\(storage\.foldername\(name\)\)\[1\]\s*=\s*'inbox'/i.test(schemaSql));
+});
+
+test('cloud: loadSharedTripByToken uses batched createSignedUrls and keeps thumb/full paths without eager blob downloads', async () => {
+  const ViajeCloud = require('../js/cloud.js');
+
+  const prevCloudConfig = global.VIAJE_CLOUD_CONFIG;
+  const prevSupabase = global.supabase;
+  const prevViajeEngine = global.ViajeEngine;
+
+  const photoRows = [];
+  for (let i = 0; i < 120; i++) {
+    const num = String(i + 1).padStart(3, '0');
+    const id = `photo-${num}`;
+    const thumbPath = `owner-1/${id}_thumb.webp`;
+    const fullPath = `owner-1/${id}_full.webp`;
+    const day = String(10 + (i % 15)).padStart(2, '0');
+    const hour = String(8 + (i % 12)).padStart(2, '0');
+    const min = String(i % 60).padStart(2, '0');
+    photoRows.push({
+      id,
+      trip_id: 'trip-shared-120',
+      thumb_path: thumbPath,
+      full_path: fullPath,
+      updated_at: '2026-12-28T10:00:00Z',
+      deleted_at: null,
+      data: {
+        id,
+        fileName: `IMG_${num}.JPG`,
+        takenAt: `2026-12-${day}T${hour}:${min}:00`,
+        lat: 48.8566,
+        lng: 2.3522,
+        placeName: 'París'
+      }
+    });
+  }
+
+  function buildMockSupabase({ failBatch, downloadHandler }) {
+    const batchCalls = [];
+    const singleCalls = [];
+    const sb = {
+      from(table) {
+        if (table === 'viaje_trips') {
+          return {
+            select() { return this; },
+            eq() { return this; },
+            async maybeSingle() {
+              return {
+                data: {
+                  id: 'trip-shared-120',
+                  title: 'Europa 120',
+                  subtitle: 'Compartido',
+                  is_public: true,
+                  share_token: 'tok_share_120',
+                  stop_overrides: {},
+                  settings: { id: 'trip-shared-120', title: 'Europa 120' },
+                  updated_at: '2026-12-28T10:00:00Z'
+                },
+                error: null
+              };
+            }
+          };
+        }
+        if (table === 'viaje_photos') {
+          return {
+            select() { return this; },
+            eq() { return this; },
+            async is() {
+              return { data: photoRows, error: null };
+            }
+          };
+        }
+        if (table === 'viaje_notes') {
+          return {
+            select() { return this; },
+            eq() { return this; },
+            async is() {
+              return { data: [], error: null };
+            }
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+      storage: {
+        from(bucket) {
+          assert.strictEqual(bucket, 'trip-photos');
+          return {
+            async download(path) {
+              if (typeof downloadHandler === 'function') {
+                return downloadHandler(path);
+              }
+              throw new Error(`Eager storage.download() must not be called in loadSharedTripByToken (${path})`);
+            },
+            async createSignedUrls(paths, expiresIn) {
+              batchCalls.push({ size: paths.length, expiresIn, paths: paths.slice() });
+              if (failBatch) {
+                throw new Error('Transient signed URL batch failure');
+              }
+              return {
+                data: paths.map((p) => ({
+                  path: p,
+                  signedUrl: `https://cdn.example.com/signed/${p}?ttl=${expiresIn}`,
+                  error: null
+                })),
+                error: null
+              };
+            },
+            async createSignedUrl(path, expiresIn) {
+              singleCalls.push({ path, expiresIn });
+              return {
+                data: { signedUrl: `https://cdn.example.com/single/${path}?ttl=${expiresIn}` },
+                error: null
+              };
+            }
+          };
+        }
+      }
+    };
+    return { sb, batchCalls, singleCalls };
+  }
+
+  try {
+    global.ViajeEngine = ViajeEngine;
+    global.VIAJE_CLOUD_CONFIG = {
+      url: 'https://mock-project.supabase.co',
+      anonKey: 'mock-anon-key-1234567890',
+      bucket: 'trip-photos'
+    };
+
+    // 1. Batched createSignedUrls (100 + 20) with 0 eager download() calls
+    const okMock = buildMockSupabase({ failBatch: false });
+    global.supabase = { createClient: () => okMock.sb };
+    ViajeCloud.clearConfig();
+
+    const shared = await ViajeCloud.loadSharedTripByToken('tok_share_120');
+    assert.strictEqual(shared.readOnly, true);
+    assert.strictEqual(shared.photos.length, 120);
+    assert.strictEqual(okMock.batchCalls.length, 2);
+    assert.deepStrictEqual(okMock.batchCalls.map((c) => c.size), [100, 20]);
+    assert.ok(okMock.batchCalls.every((c) => c.expiresIn === 21600));
+
+    for (const p of shared.photos) {
+      assert.ok(p.thumbPath && p.thumbPath.endsWith('_thumb.webp'));
+      assert.ok(p.fullPath && p.fullPath.endsWith('_full.webp'));
+      assert.strictEqual(p.thumbUrl, `https://cdn.example.com/signed/${p.thumbPath}?ttl=21600`);
+    }
+
+    // Helper checks: createSignedUrlForPath & downloadPhotoThumbBlob
+    const singleSigned = await ViajeCloud.createSignedUrlForPath('owner-1/photo-001_full.webp');
+    assert.strictEqual(singleSigned, 'https://cdn.example.com/single/owner-1/photo-001_full.webp?ttl=21600');
+    assert.strictEqual(okMock.singleCalls.length, 1);
+    assert.strictEqual(okMock.singleCalls[0].expiresIn, 21600);
+
+    // 2. Non-blocking fallback when createSignedUrls fails
+    const failMock = buildMockSupabase({ failBatch: true });
+    global.supabase = { createClient: () => failMock.sb };
+    ViajeCloud.clearConfig();
+
+    const fallbackShared = await ViajeCloud.loadSharedTripByToken('tok_share_120');
+    assert.strictEqual(fallbackShared.readOnly, true);
+    assert.strictEqual(fallbackShared.photos.length, 120);
+    assert.strictEqual(failMock.batchCalls.length, 2);
+    for (const p of fallbackShared.photos) {
+      assert.strictEqual(p.thumbUrl, null);
+      assert.ok(p.thumbPath && p.thumbPath.endsWith('_thumb.webp'));
+      assert.ok(p.fullPath && p.fullPath.endsWith('_full.webp'));
+    }
+
+    // 3. downloadPhotoThumbBlob downloads thumbPath lazily when invoked explicitly
+    const fakeThumbBlob = { size: 42, type: 'image/webp' };
+    const thumbDownloadCalls = [];
+    const dlMock = buildMockSupabase({
+      failBatch: true,
+      downloadHandler: async (path) => {
+        thumbDownloadCalls.push(path);
+        return { data: fakeThumbBlob, error: null };
+      }
+    });
+    global.supabase = { createClient: () => dlMock.sb };
+    ViajeCloud.clearConfig();
+
+    const lazyBlob = await ViajeCloud.downloadPhotoThumbBlob({ thumbPath: 'owner-1/photo-001_thumb.webp' });
+    assert.strictEqual(lazyBlob, fakeThumbBlob);
+    assert.deepStrictEqual(thumbDownloadCalls, ['owner-1/photo-001_thumb.webp']);
+  } finally {
+    ViajeCloud.clearConfig();
+    if (prevCloudConfig === undefined) delete global.VIAJE_CLOUD_CONFIG;
+    else global.VIAJE_CLOUD_CONFIG = prevCloudConfig;
+    if (prevSupabase === undefined) delete global.supabase;
+    else global.supabase = prevSupabase;
+    if (prevViajeEngine === undefined) delete global.ViajeEngine;
+    else global.ViajeEngine = prevViajeEngine;
+  }
 });
 
 test('storage: importBackupBundle mode=\'merge\' keeps existing photos/manualLock, merges ranges and skips duplicates', async () => {
