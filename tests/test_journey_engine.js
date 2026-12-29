@@ -3673,6 +3673,480 @@ test('cloud-worker: iCloud shared album token parser, host allowlist, HTTP 330 r
   assert.strictEqual(updatedTripPayload.settings.icloudLastSyncSummary.processed, 1);
 });
 
+test('cloud-worker: parseICloudAlbumLink, isAllowedCloudKitHost, parseCloudKitRecords, fetchICloudModernAlbum & E2E modern sync', async () => {
+  const CloudWorker = require('../scripts/cloud-worker.js');
+  const b64 = (s) => Buffer.from(s, 'utf8').toString('base64');
+
+  // 1. parseICloudAlbumLink
+  assert.deepStrictEqual(
+    CloudWorker.parseICloudAlbumLink('https://photos.icloud.com/shared/album/0a0k-etPOSW321lKg14TF1PLg'),
+    {
+      kind: 'modern',
+      albumId: '0a0k-etPOSW321lKg14TF1PLg',
+      china: false,
+      url: 'https://photos.icloud.com/shared/album/0a0k-etPOSW321lKg14TF1PLg'
+    }
+  );
+  assert.deepStrictEqual(
+    CloudWorker.parseICloudAlbumLink('https://photos.icloud.com/shared/gallery/0a0k-etPOSW321lKg14TF1PLg?foo=1'),
+    {
+      kind: 'modern',
+      albumId: '0a0k-etPOSW321lKg14TF1PLg',
+      china: false,
+      url: 'https://photos.icloud.com/shared/album/0a0k-etPOSW321lKg14TF1PLg'
+    }
+  );
+  assert.deepStrictEqual(
+    CloudWorker.parseICloudAlbumLink('https://photos.icloud.com.cn/shared/album/0a0k-etPOSW321lKg14TF1PLg'),
+    {
+      kind: 'modern',
+      albumId: '0a0k-etPOSW321lKg14TF1PLg',
+      china: true,
+      url: 'https://photos.icloud.com.cn/shared/album/0a0k-etPOSW321lKg14TF1PLg'
+    }
+  );
+  assert.deepStrictEqual(
+    CloudWorker.parseICloudAlbumLink('https://www.icloud.com/sharedalbum/#B0zG4Tcsm123'),
+    {
+      kind: 'legacy',
+      albumId: 'B0zG4Tcsm123',
+      china: false,
+      url: 'https://www.icloud.com/sharedalbum/#B0zG4Tcsm123'
+    }
+  );
+  assert.deepStrictEqual(
+    CloudWorker.parseICloudAlbumLink('https://icloud.com.cn/sharedalbum/zh-cn/#B0zG4Tcsm123'),
+    {
+      kind: 'legacy',
+      albumId: 'B0zG4Tcsm123',
+      china: true,
+      url: 'https://www.icloud.com.cn/sharedalbum/#B0zG4Tcsm123'
+    }
+  );
+  assert.strictEqual(CloudWorker.parseICloudAlbumLink('https://evil.com/shared/album/12345678'), null);
+  assert.strictEqual(CloudWorker.parseICloudAlbumLink('https://share.icloud.com/photos/12345678'), null);
+  assert.strictEqual(CloudWorker.parseICloudAlbumLink('https://photos.icloud.com/shared/album/ab'), null);
+
+  // 2. isAllowedCloudKitHost & updated sharedstreams/asset allowlists
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('ckdatabasews.icloud.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('p51-ckdatabasews.icloud.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('p01-ckdatabasews.icloud.com.cn'), true);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('evilckdatabasews.icloud.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('ckdatabasews.icloud.com.evil.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('127.0.0.1'), false);
+  assert.strictEqual(CloudWorker.isAllowedCloudKitHost('localhost'), false);
+
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('p01-sharedstreams.icloud.com.cn'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('evilsharedstreams.icloud.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('cvws.icloud-content.com.cn'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('icloud.com.evil.com'), false);
+
+  // 3. parseCloudKitRecords
+  const assetEpoch = Date.UTC(2026, 11, 19, 15, 30, 0);
+  const origEpoch = Date.UTC(2026, 11, 20, 10, 0, 0);
+  const parsedRecords = CloudWorker.parseCloudKitRecords([
+    // Deleted master -> ignored
+    {
+      recordName: 'master-deleted',
+      recordType: 'CPLMaster',
+      deleted: true,
+      fields: {
+        itemType: { value: 'public.jpeg' },
+        resOriginalRes: { value: { downloadURL: 'https://cvws.icloud-content.com/deleted.jpg', size: 1000 } }
+      }
+    },
+    // Photo master with HEIC Original + large JPEG + Live Photo vid + thumb/poster/square
+    {
+      recordName: 'master-photo-1',
+      recordType: 'CPLMaster',
+      fields: {
+        itemType: { value: 'public.heic' },
+        filenameEnc: { value: b64('IMG_4021.HEIC') },
+        originalCreationDate: { value: origEpoch },
+        resOriginalRes: { value: { downloadURL: 'https://cvws.icloud-content.com/orig.heic', size: 3200000 } },
+        resOriginalWidth: { value: 4032 },
+        resOriginalHeight: { value: 3024 },
+        resOriginalFileType: { value: 'public.heic' },
+        resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/full.jpg', size: 1400000 } },
+        resJPEGFullWidth: { value: 2048 },
+        resJPEGFullHeight: { value: 1536 },
+        resJPEGFullFileType: { value: 'public.jpeg' },
+        resJPEGThumbRes: { value: { downloadURL: 'https://cvws.icloud-content.com/thumb.jpg', size: 25000 } },
+        resPosterFrameRes: { value: { downloadURL: 'https://cvws.icloud-content.com/poster.jpg', size: 40000 } },
+        resSquareRes: { value: { downloadURL: 'https://cvws.icloud-content.com/square.jpg', size: 20000 } },
+        resVidSmallRes: { value: { downloadURL: 'https://cvws.icloud-content.com/live.mov', size: 900000 } }
+      }
+    },
+    // Linked CPLAsset (appears after master) with captionEnc, assetDate & duplicate URL
+    {
+      recordName: 'asset-photo-1',
+      recordType: 'CPLAsset',
+      fields: {
+        masterRef: { value: { recordName: 'master-photo-1' } },
+        assetDate: { value: assetEpoch },
+        captionEnc: { value: b64('Catedral de Toledo') },
+        resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/full.jpg', size: 1400000 } }
+      }
+    },
+    // Photo with Signature caption filtered + valid extendedDescEnc + fallback filename
+    {
+      recordName: 'master-photo-2-abcdef',
+      recordType: 'CPLMaster',
+      fields: {
+        itemType: { value: 'public.jpeg' },
+        importDate: { value: origEpoch },
+        resOriginalRes: { value: { downloadURL: 'https://cvws.icloud-content.com/p2.jpg', size: 850000 } },
+        resOriginalWidth: { value: 1600 },
+        resOriginalHeight: { value: 1200 },
+        resOriginalFileType: { value: 'public.jpeg' }
+      }
+    },
+    {
+      recordName: 'asset-photo-2',
+      recordType: 'CPLAsset',
+      fields: {
+        masterRef: { value: { recordName: 'master-photo-2-abcdef' } },
+        captionEnc: { value: b64('Signature: 9a8b7c6d5e4f') },
+        extendedDescEnc: { value: b64('Plaza Mayor') }
+      }
+    },
+    // Video record -> isVideo: true (keeps video derivative)
+    {
+      recordName: 'master-video-1',
+      recordType: 'CPLMaster',
+      fields: {
+        itemType: { value: 'com.apple.quicktime-movie' },
+        filenameEnc: { value: b64('CLIP_01.MOV') },
+        resVidMedRes: { value: { downloadURL: 'https://cvws.icloud-content.com/clip.mov', size: 6500000 } },
+        resPosterFrameRes: { value: { downloadURL: 'https://cvws.icloud-content.com/vposter.jpg', size: 50000 } }
+      }
+    }
+  ]);
+
+  assert.strictEqual(parsedRecords.length, 3);
+  assert.strictEqual(parsedRecords[0].guid, 'master-photo-1');
+  assert.strictEqual(parsedRecords[0].isVideo, false);
+  assert.strictEqual(parsedRecords[0].fileName, 'IMG_4021.HEIC');
+  assert.strictEqual(parsedRecords[0].caption, 'Catedral de Toledo');
+  assert.strictEqual(parsedRecords[0].capturedAt, new Date(assetEpoch).toISOString());
+  // Ignores thumb, poster, square, vid, and deduplicates full.jpg; prefers large JPEG >= 1600px first
+  assert.strictEqual(parsedRecords[0].derivatives.length, 2);
+  assert.strictEqual(parsedRecords[0].derivatives[0].key, 'resJPEGFullRes');
+  assert.strictEqual(parsedRecords[0].derivatives[0].downloadURL, 'https://cvws.icloud-content.com/full.jpg');
+
+  assert.strictEqual(parsedRecords[1].guid, 'master-photo-2-abcdef');
+  assert.strictEqual(parsedRecords[1].fileName, 'icloud_master-photo.jpg');
+  assert.strictEqual(parsedRecords[1].caption, 'Plaza Mayor');
+  assert.strictEqual(parsedRecords[1].capturedAt, new Date(origEpoch).toISOString());
+
+  assert.strictEqual(parsedRecords[2].guid, 'master-video-1');
+  assert.strictEqual(parsedRecords[2].isVideo, true);
+  assert.strictEqual(parsedRecords[2].fileName, 'CLIP_01.MOV');
+  assert.strictEqual(parsedRecords[2].derivatives.length, 1);
+
+  // 4. fetchICloudModernAlbum with mocked fetchFn (resolve + 2 paginated query calls + malicious partition rejection)
+  const modernCalls = [];
+  const mockModernFetch = async (url, init) => {
+    modernCalls.push({ url, method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+    if (url.includes('/public/records/resolve')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            {
+              zoneID: { zoneName: 'SharedZone-1', ownerRecordName: '_owner1' },
+              share: { fields: { 'cloudkit.title': { value: 'Europa 2026 Moderno' } } },
+              anonymousPublicAccess: {
+                token: 'tok-public-123',
+                databasePartition: 'https://p51-ckdatabasews.icloud.com/'
+              }
+            }
+          ]
+        })
+      };
+    }
+    if (url.startsWith('https://p51-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/shared/records/query')) {
+      const body = JSON.parse(init.body);
+      if (!body.continuationMarker) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            continuationMarker: 'marker-page-2',
+            records: [
+              {
+                recordName: 'm-page-1',
+                recordType: 'CPLMaster',
+                fields: {
+                  itemType: { value: 'public.jpeg' },
+                  filenameEnc: { value: b64('P1.JPG') },
+                  resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/p1.jpg', size: 120000 } }
+                }
+              }
+            ]
+          })
+        };
+      }
+      if (body.continuationMarker === 'marker-page-2') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            records: [
+              {
+                recordName: 'm-page-2',
+                recordType: 'CPLMaster',
+                fields: {
+                  itemType: { value: 'public.jpeg' },
+                  filenameEnc: { value: b64('P2.JPG') },
+                  resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/p2.jpg', size: 140000 } }
+                }
+              }
+            ]
+          })
+        };
+      }
+    }
+    throw new Error(`Unexpected modern fetch URL: ${url}`);
+  };
+
+  const modernRes = await CloudWorker.fetchICloudModernAlbum('0a0k-etPOSW321lKg14TF1PLg', { fetchFn: mockModernFetch });
+  assert.strictEqual(modernCalls.length, 3);
+  assert.ok(modernCalls[0].url.startsWith('https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/public/records/resolve?'));
+  assert.ok(modernCalls[1].url.includes('publicAccessAuthToken=tok-public-123'));
+  assert.strictEqual(modernCalls[2].body.continuationMarker, 'marker-page-2');
+  assert.strictEqual(modernRes.albumName, 'Europa 2026 Moderno');
+  assert.strictEqual(modernRes.items.length, 2);
+  assert.strictEqual(modernRes.items[0].fileName, 'P1.JPG');
+  assert.strictEqual(modernRes.items[1].fileName, 'P2.JPG');
+
+  // Rejects malicious databasePartition host
+  await assert.rejects(
+    () =>
+      CloudWorker.fetchICloudModernAlbum('0a0k-etPOSW321lKg14TF1PLg', {
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            results: [
+              {
+                zoneID: { zoneName: 'Z1' },
+                anonymousPublicAccess: {
+                  token: 'tok-1',
+                  databasePartition: 'https://evilckdatabasews.icloud.com'
+                }
+              }
+            ]
+          })
+        })
+      }),
+    /no permitido/i
+  );
+
+  // Clear error when album requires Apple login
+  await assert.rejects(
+    () =>
+      CloudWorker.fetchICloudModernAlbum('0a0k-etPOSW321lKg14TF1PLg', {
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            results: [{ serverErrorCode: 'AUTHENTICATION_REQUIRED', requireAppleLogin: true }]
+          })
+        })
+      }),
+    /Sitio web público/
+  );
+
+  // 5. E2E processICloudSharedAlbumForTrip with modern URL
+  const jpegBytesModern = buildSyntheticJpeg(256, 0x33);
+  const uploadedModernPaths = [];
+  const upsertedModernPhotos = [];
+  let updatedModernTrip = null;
+
+  const mockModernSupabase = {
+    storage: {
+      from: () => ({
+        upload: async (p) => {
+          uploadedModernPaths.push(p);
+          return { error: null };
+        }
+      })
+    },
+    from: (table) => {
+      if (table === 'viaje_photos') {
+        return {
+          upsert: async (row) => {
+            upsertedModernPhotos.push(row);
+            return { error: null };
+          }
+        };
+      }
+      if (table === 'viaje_trips') {
+        return {
+          update: (payload) => ({
+            eq: async () => {
+              updatedModernTrip = payload;
+              return { error: null };
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected table: ${table}`);
+    }
+  };
+
+  const mockModernSharp = (buf) => {
+    const chain = {
+      metadata: async () => ({ width: 2048, height: 1536, orientation: 1 }),
+      rotate: () => chain,
+      resize: () => chain,
+      webp: () => chain,
+      ensureAlpha: () => chain,
+      raw: () => chain,
+      toBuffer: async (opts) => {
+        if (opts && opts.resolveWithObject) {
+          return { data: Buffer.from(buf), info: { width: 360, height: 270 } };
+        }
+        return Buffer.alloc(48 * 48 * 4, 128);
+      }
+    };
+    return chain;
+  };
+
+  const capturedAtMs = Date.UTC(2026, 11, 21, 17, 15, 0);
+  const mockModernE2EFetch = async (url) => {
+    if (url.includes('/public/records/resolve')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            {
+              zoneID: { zoneName: 'Z-Modern' },
+              rootRecord: { fields: { albumNameEnc: { value: b64('Toledo Moderno') } } },
+              anonymousPublicAccess: {
+                token: 'tok-mod-e2e',
+                databasePartition: 'https://p51-ckdatabasews.icloud.com'
+              }
+            }
+          ]
+        })
+      };
+    }
+    if (url.includes('/shared/records/query')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          records: [
+            {
+              recordName: 'mod-guid-existing',
+              recordType: 'CPLMaster',
+              fields: {
+                itemType: { value: 'public.jpeg' },
+                resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/existing.jpg', size: 1000 } }
+              }
+            },
+            {
+              recordName: 'mod-guid-video',
+              recordType: 'CPLMaster',
+              fields: {
+                itemType: { value: 'video/mp4' },
+                resVidMedRes: { value: { downloadURL: 'https://cvws.icloud-content.com/vid.mp4', size: 5000000 } }
+              }
+            },
+            {
+              recordName: 'mod-guid-new-1',
+              recordType: 'CPLMaster',
+              fields: {
+                itemType: { value: 'public.heic' },
+                filenameEnc: { value: b64('IMG_9001.HEIC') },
+                resOriginalRes: { value: { downloadURL: 'https://cvws.icloud-content.com/orig9001.heic', size: 3000000 } },
+                resOriginalWidth: { value: 4032 },
+                resOriginalHeight: { value: 3024 },
+                resOriginalFileType: { value: 'public.heic' },
+                resJPEGFullRes: { value: { downloadURL: 'https://cvws.icloud-content.com/full9001.jpg', size: 1100000 } },
+                resJPEGFullWidth: { value: 2048 },
+                resJPEGFullHeight: { value: 1536 },
+                resJPEGFullFileType: { value: 'public.jpeg' }
+              }
+            },
+            {
+              recordName: 'mod-asset-new-1',
+              recordType: 'CPLAsset',
+              fields: {
+                masterRef: { value: { recordName: 'mod-guid-new-1' } },
+                assetDate: { value: capturedAtMs },
+                captionEnc: { value: b64('Alcázar de Toledo') }
+              }
+            }
+          ]
+        })
+      };
+    }
+    if (url === 'https://cvws.icloud-content.com/full9001.jpg') {
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => jpegBytesModern.buffer.slice(jpegBytesModern.byteOffset, jpegBytesModern.byteOffset + jpegBytesModern.byteLength)
+      };
+    }
+    throw new Error(`Unexpected modern E2E URL: ${url}`);
+  };
+
+  const modernSyncRes = await CloudWorker.processICloudSharedAlbumForTrip({
+    supabase: mockModernSupabase,
+    bucket: 'trip-photos',
+    tripRow: {
+      id: 'trip-modern-1',
+      owner_id: 'owner-modern',
+      settings: {
+        icloudSharedAlbumUrl: 'https://photos.icloud.com/shared/album/0a0k-etPOSW321lKg14TF1PLg',
+        itineraryRanges: [
+          {
+            id: 'r-tol',
+            placeName: 'Toledo',
+            country: 'España',
+            countryCode: 'ES',
+            lat: 39.8628,
+            lng: -4.0273,
+            startAt: '2026-12-21T00:00:00',
+            endAt: '2026-12-22T23:59:59'
+          }
+        ]
+      }
+    },
+    existingRows: [
+      { id: 'old-mod', deleted_at: null, data: { icloudPhotoGuid: 'mod-guid-existing' } }
+    ],
+    sharp: mockModernSharp,
+    fetchFn: mockModernE2EFetch
+  });
+
+  assert.strictEqual(modernSyncRes.processed, 1);
+  assert.strictEqual(modernSyncRes.skippedExisting, 1);
+  assert.strictEqual(modernSyncRes.skippedVideos, 1);
+  assert.strictEqual(modernSyncRes.failed, 0);
+  assert.strictEqual(modernSyncRes.streamName, 'Toledo Moderno');
+  assert.strictEqual(uploadedModernPaths.length, 2);
+  assert.strictEqual(upsertedModernPhotos.length, 1);
+
+  const importedModern = upsertedModernPhotos[0].data;
+  assert.strictEqual(importedModern.icloudPhotoGuid, 'mod-guid-new-1');
+  assert.strictEqual(importedModern.source, 'icloud_shared_album');
+  assert.strictEqual(importedModern.fileName, 'IMG_9001.HEIC');
+  assert.strictEqual(importedModern.caption, 'Alcázar de Toledo');
+  assert.strictEqual(importedModern.dateSource, 'icloud_metadata');
+  assert.strictEqual(importedModern.city, 'Toledo');
+  assert.strictEqual(importedModern.icloudAlbumToken, undefined);
+  assert.strictEqual(importedModern.icloudSharedAlbumUrl, undefined);
+  assert.ok(!JSON.stringify(importedModern).includes('0a0k-etPOSW321lKg14TF1PLg'));
+  assert.ok(updatedModernTrip && updatedModernTrip.settings.icloudLastSyncAt);
+  assert.strictEqual(updatedModernTrip.settings.icloudLastSyncSummary.processed, 1);
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

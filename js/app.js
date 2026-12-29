@@ -4763,32 +4763,55 @@
     const text = String(raw || '').trim();
     if (!text) return null;
 
-    let token = '';
-    if (/^#[A-Za-z0-9_-]{8,}$/.test(text)) {
-      token = text.slice(1);
-    } else if (/^[A-Za-z0-9]{8,}$/.test(text)) {
-      token = text;
-    } else {
-      try {
-        const candidate = /^https?:\/\//i.test(text) ? text : `https://${text}`;
-        const parsed = new URL(candidate);
-        const host = parsed.hostname.toLowerCase();
-        if (
-          (host === 'icloud.com' || host === 'www.icloud.com') &&
-          /^\/sharedalbum(?:\/|$)/i.test(parsed.pathname)
-        ) {
-          const hashToken = String(parsed.hash || '').replace(/^#/, '').replace(/\/+$/, '').trim();
-          if (/^[A-Za-z0-9_-]{8,}$/.test(hashToken)) {
-            token = hashToken;
-          }
-        }
-      } catch (_err) {
-        return null;
+    if (text.startsWith('#')) {
+      const hashToken = text.slice(1).split(';')[0].replace(/\/+$/, '').trim();
+      if (/^[A-Za-z0-9_-]{8,64}$/.test(hashToken)) {
+        return `https://www.icloud.com/sharedalbum/#${hashToken}`;
       }
+      return null;
     }
 
-    if (!token) return null;
-    return `https://www.icloud.com/sharedalbum/#${token}`;
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(text)) {
+      return `https://www.icloud.com/sharedalbum/#${text}`;
+    }
+
+    try {
+      const candidate = /^https?:\/\//i.test(text) ? text : `https://${text}`;
+      const parsed = new URL(candidate);
+      const host = parsed.hostname.toLowerCase();
+
+      if (host === 'photos.icloud.com' || host === 'photos.icloud.com.cn') {
+        const china = host.endsWith('.cn');
+        const pathMatch = parsed.pathname.match(/^\/shared\/(?:album|gallery)\/([A-Za-z0-9_-]{5,64})\/?$/i);
+        if (pathMatch) {
+          return `https://photos.icloud.${china ? 'com.cn' : 'com'}/shared/album/${pathMatch[1]}`;
+        }
+        return null;
+      }
+
+      if (
+        host === 'icloud.com' ||
+        host === 'www.icloud.com' ||
+        host === 'icloud.com.cn' ||
+        host === 'www.icloud.com.cn'
+      ) {
+        if (/^\/sharedalbum(?:\/[A-Za-z-]+)?\/?$/i.test(parsed.pathname)) {
+          const china = host.endsWith('.cn');
+          const hashToken = String(parsed.hash || '')
+            .replace(/^#/, '')
+            .split(';')[0]
+            .replace(/\/+$/, '')
+            .trim();
+          if (/^[A-Za-z0-9_-]{5,64}$/.test(hashToken)) {
+            return `https://www.icloud.${china ? 'com.cn' : 'com'}/sharedalbum/#${hashToken}`;
+          }
+        }
+      }
+    } catch (_err) {
+      return null;
+    }
+
+    return null;
   }
 
   function formatICloudSyncSummary(summary) {
@@ -5565,7 +5588,7 @@
       const rawVal = inputEl ? inputEl.value : '';
       const normalizedUrl = isValidICloudSharedAlbumUrl(rawVal);
       if (!normalizedUrl) {
-        showToast('Pega un enlace válido de Álbum compartido de iCloud (https://www.icloud.com/sharedalbum/#...)', 4500);
+        showToast('Pega un enlace válido de Álbum compartido de iCloud (photos.icloud.com/shared/album/... o icloud.com/sharedalbum/#...)', 4500);
         inputEl?.focus();
         return;
       }

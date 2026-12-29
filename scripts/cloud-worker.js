@@ -1034,18 +1034,32 @@ function extractTripConfig(tripRow) {
 }
 
 // ---------------------------------------------------------------------------
-// iCloud Shared Album Sync Helpers (sharedstreams / webstream / webasseturls)
+// iCloud Shared Album Sync Helpers (CloudKit Web Services & sharedstreams)
 // ---------------------------------------------------------------------------
 
+const MODERN_HOSTS = new Set(['photos.icloud.com', 'photos.icloud.com.cn']);
+const LEGACY_HOSTS = new Set(['www.icloud.com', 'icloud.com', 'www.icloud.com.cn', 'icloud.com.cn']);
+const MODERN_PATH_RE = /^\/shared\/(?:album|gallery)\/([A-Za-z0-9_-]{5,64})\/?$/;
+const LEGACY_PATH_RE = /^\/sharedalbum(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/?$/i;
+const TOKEN_RE = /^[A-Za-z0-9_-]{5,64}$/;
 const ICLOUD_TOKEN_RE = /^[A-Za-z0-9_-]{8,40}$/;
 
-function extractICloudAlbumToken(input) {
+const CLOUDKIT_HOST_RE = /^(?:p[0-9]+-|[a-z0-9-]+\.)?ckdatabasews\.icloud\.com(?:\.cn)?$/i;
+const SHAREDSTREAMS_HOST_RE = /^(?:p[0-9]+-|[a-z0-9-]+\.)?sharedstreams\.icloud\.com(?:\.cn)?$/i;
+const APPLE_ASSET_HOST_RE = /^(?:[a-z0-9-]+\.)+(?:icloud-content\.com|icloud\.com|apple-cloudkit\.com|cdn-apple\.com)(?:\.cn)?$/i;
+
+function parseICloudAlbumLink(input) {
   if (typeof input !== 'string') return null;
   const raw = input.trim();
   if (!raw) return null;
 
-  if (ICLOUD_TOKEN_RE.test(raw)) {
-    return raw;
+  if (TOKEN_RE.test(raw)) {
+    return {
+      kind: 'legacy',
+      albumId: raw,
+      china: false,
+      url: `https://www.icloud.com/sharedalbum/#${raw}`
+    };
   }
 
   if (raw.startsWith('#')) {
@@ -1056,11 +1070,17 @@ function extractICloudAlbumToken(input) {
       return null;
     }
     const token = parts[0].trim();
-    return ICLOUD_TOKEN_RE.test(token) ? token : null;
+    if (!TOKEN_RE.test(token)) return null;
+    return {
+      kind: 'legacy',
+      albumId: token,
+      china: false,
+      url: `https://www.icloud.com/sharedalbum/#${token}`
+    };
   }
 
   let candidateUrl = raw;
-  if (/^(?:www\.)?icloud\.com\//i.test(candidateUrl)) {
+  if (/^(?:(?:www\.)?icloud\.com(?:\.cn)?|photos\.icloud\.com(?:\.cn)?)\//i.test(candidateUrl)) {
     candidateUrl = `https://${candidateUrl}`;
   }
 
@@ -1076,30 +1096,69 @@ function extractICloudAlbumToken(input) {
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (host !== 'icloud.com' && host !== 'www.icloud.com') {
-    return null;
+  const china = host.endsWith('.com.cn');
+
+  if (MODERN_HOSTS.has(host)) {
+    const m = (parsed.pathname || '').match(MODERN_PATH_RE);
+    if (!m) return null;
+    const albumId = m[1];
+    return {
+      kind: 'modern',
+      albumId,
+      china,
+      url: `https://photos.icloud.${china ? 'com.cn' : 'com'}/shared/album/${albumId}`
+    };
   }
 
-  if (!/^\/sharedalbum(?:\/|$)/i.test(parsed.pathname || '')) {
-    return null;
+  if (LEGACY_HOSTS.has(host)) {
+    if (!LEGACY_PATH_RE.test(parsed.pathname || '')) {
+      return null;
+    }
+    const rawHash = (parsed.hash || '').replace(/^#/, '').trim();
+    if (!rawHash) return null;
+    const parts = rawHash.split(';');
+    if (parts.length > 2) return null;
+    if (parts.length === 2 && !/^[A-Za-z0-9_-]{1,80}$/.test(parts[1].trim())) {
+      return null;
+    }
+    const albumId = parts[0].trim();
+    if (!TOKEN_RE.test(albumId)) return null;
+    return {
+      kind: 'legacy',
+      albumId,
+      china,
+      url: `https://www.icloud.${china ? 'com.cn' : 'com'}/sharedalbum/#${albumId}`
+    };
   }
 
-  const rawHash = (parsed.hash || '').replace(/^#/, '').trim();
-  if (!rawHash) return null;
-  const parts = rawHash.split(';');
-  if (parts.length > 2) return null;
-  if (parts.length === 2 && !/^[A-Za-z0-9_-]{1,80}$/.test(parts[1].trim())) {
+  return null;
+}
+
+function extractICloudAlbumToken(input) {
+  const parsed = parseICloudAlbumLink(input);
+  if (!parsed || !parsed.albumId) return null;
+  if (parsed.kind === 'legacy' && !ICLOUD_TOKEN_RE.test(parsed.albumId)) {
     return null;
   }
-  const token = parts[0].trim();
-  return ICLOUD_TOKEN_RE.test(token) ? token : null;
+  return parsed.albumId;
+}
+
+function isAllowedCloudKitHost(hostname) {
+  if (typeof hostname !== 'string') return false;
+  const clean = hostname.trim();
+  if (!clean || clean.startsWith('.') || clean.startsWith('-') || clean.includes('..')) {
+    return false;
+  }
+  return CLOUDKIT_HOST_RE.test(clean);
 }
 
 function isAllowedAppleHost(hostname) {
   if (typeof hostname !== 'string') return false;
   const clean = hostname.trim();
-  if (!clean) return false;
-  return /^[a-z0-9-]+\.icloud\.com$/i.test(clean);
+  if (!clean || clean.startsWith('.') || clean.startsWith('-') || clean.includes('..')) {
+    return false;
+  }
+  return SHAREDSTREAMS_HOST_RE.test(clean);
 }
 
 function isAllowedAppleAssetHost(hostname) {
@@ -1108,7 +1167,7 @@ function isAllowedAppleAssetHost(hostname) {
   if (!clean || clean.startsWith('.') || clean.startsWith('-') || clean.includes('..')) {
     return false;
   }
-  return /^[a-z0-9.-]+\.(icloud-content\.com|icloud\.com|apple-cloudkit\.com|cdn-apple\.com)$/i.test(clean);
+  return APPLE_ASSET_HOST_RE.test(clean);
 }
 
 function isVideoDerivativeEntry(key, deriv) {
@@ -1336,6 +1395,425 @@ async function fetchICloudAssetUrls(host, token, photoGuids, fetchFn) {
   return urlMap;
 }
 
+function decodeCloudKitBase64Utf8(b64) {
+  if (typeof b64 !== 'string') return '';
+  const trimmed = b64.trim();
+  if (!trimmed || !/^[A-Za-z0-9+/=\s_-]+$/.test(trimmed)) return '';
+  try {
+    const norm = trimmed.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const buf = Buffer.from(norm, 'base64');
+    if (!buf || buf.length === 0) return '';
+    return buf.toString('utf8');
+  } catch (_err) {
+    return '';
+  }
+}
+
+function decodeCloudKitFileName(rawEnc, guid) {
+  const cleanGuid = String(guid || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || 'photo';
+  const fallback = `icloud_${cleanGuid}.jpg`;
+  const decoded = decodeCloudKitBase64Utf8(rawEnc);
+  if (!decoded || decoded.includes('\0') || decoded.includes('\uFFFD')) {
+    return fallback;
+  }
+  const stripped = decoded.replace(/[\x00-\x1F\x7F]/g, '').trim();
+  if (!stripped) return fallback;
+  const base = stripped.split(/[\\/]/).pop().trim();
+  return base || fallback;
+}
+
+function decodeCloudKitTextField(rawEnc) {
+  if (typeof rawEnc !== 'string') return '';
+  const trimmed = rawEnc.trim();
+  if (!trimmed || !/^[A-Za-z0-9+/=\s_-]+$/.test(trimmed)) return '';
+  let buf;
+  try {
+    const norm = trimmed.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    buf = Buffer.from(norm, 'base64');
+  } catch (_err) {
+    return '';
+  }
+  if (!buf || buf.length === 0) return '';
+  if (buf.includes(0)) return '';
+  const text = buf.toString('utf8').trim();
+  if (!text) return '';
+  if (text.includes('\uFFFD') || /^bplist\d*/i.test(text)) return '';
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(text)) return '';
+  if (/^Signature\s*:/i.test(text) || /\bSignature\s*:/i.test(text)) return '';
+  const words = text.split(/\s+/);
+  for (let i = 0; i < words.length; i++) {
+    if (words[i].length > 64) return '';
+  }
+  return text;
+}
+
+function toIsoDateOrNull(val) {
+  if (val == null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return null;
+    if (/^\d{10,16}$/.test(s)) {
+      const d = new Date(Number(s));
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
+    const d = new Date(s);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  }
+  return null;
+}
+
+function readCloudKitField(fields, key) {
+  if (!fields || typeof fields !== 'object') return undefined;
+  const entry = fields[key];
+  if (!entry || typeof entry !== 'object') return undefined;
+  return entry.value;
+}
+
+function isJpegCloudKitDerivative(deriv) {
+  if (!deriv || typeof deriv !== 'object') return false;
+  const ft = String(deriv.fileType || '').toLowerCase();
+  const k = String(deriv.key || '').toLowerCase();
+  if (ft) {
+    return ft.includes('jpeg') || ft.includes('jpg');
+  }
+  return k.includes('jpeg') || k.includes('jpg');
+}
+
+function parseCloudKitRecords(records) {
+  if (!Array.isArray(records) || records.length === 0) return [];
+
+  const mastersByName = new Map();
+  const masterOrder = [];
+  const assetsByMaster = new Map();
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || typeof rec !== 'object' || rec.deleted) continue;
+    const recType = String(rec.recordType || '').trim();
+    const fields = rec.fields && typeof rec.fields === 'object' ? rec.fields : {};
+
+    if (recType === 'CPLMaster') {
+      const recName = typeof rec.recordName === 'string' ? rec.recordName.trim() : '';
+      if (!recName) continue;
+      if (!mastersByName.has(recName)) {
+        masterOrder.push(recName);
+      }
+      mastersByName.set(recName, rec);
+    } else if (recType === 'CPLAsset') {
+      const masterRef = readCloudKitField(fields, 'masterRef');
+      const refName = masterRef && typeof masterRef.recordName === 'string' ? masterRef.recordName.trim() : '';
+      if (!refName) continue;
+      if (!assetsByMaster.has(refName)) {
+        assetsByMaster.set(refName, []);
+      }
+      assetsByMaster.get(refName).push(rec);
+    }
+  }
+
+  const results = [];
+
+  for (let i = 0; i < masterOrder.length; i++) {
+    const guid = masterOrder[i];
+    const master = mastersByName.get(guid);
+    const masterFields = master && master.fields && typeof master.fields === 'object' ? master.fields : {};
+    const linkedAssets = assetsByMaster.get(guid) || [];
+    const primaryAsset = linkedAssets[0] || null;
+    const primaryAssetFields = primaryAsset && primaryAsset.fields && typeof primaryAsset.fields === 'object'
+      ? primaryAsset.fields
+      : {};
+
+    const itemType = String(
+      readCloudKitField(masterFields, 'itemType') ??
+      readCloudKitField(primaryAssetFields, 'itemType') ??
+      ''
+    ).toLowerCase();
+    const isVideo = /(?:video|movie|quicktime|mpeg|mp4)/i.test(itemType);
+
+    const derivatives = [];
+    const seenUrls = new Set();
+
+    const collectFromFields = (fields, fallbackFields) => {
+      if (!fields || typeof fields !== 'object') return;
+      const keys = Object.keys(fields);
+      for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+        const key = keys[kIdx];
+        const m = key.match(/^res(.+)Res$/);
+        if (!m) continue;
+        const resName = m[1];
+        const lowerKey = key.toLowerCase();
+        if (lowerKey.includes('thumb') || lowerKey.includes('poster') || lowerKey.includes('square')) {
+          continue;
+        }
+        if (!isVideo && lowerKey.includes('vid')) {
+          continue;
+        }
+
+        const rawField = fields[key];
+        const assetVal = rawField && typeof rawField === 'object'
+          ? (rawField.value && typeof rawField.value === 'object' ? rawField.value : rawField)
+          : null;
+        const downloadURL = assetVal && typeof assetVal.downloadURL === 'string'
+          ? assetVal.downloadURL.trim()
+          : '';
+        if (!downloadURL || seenUrls.has(downloadURL)) continue;
+        seenUrls.add(downloadURL);
+
+        const widthVal = readCloudKitField(fields, `res${resName}Width`) ?? readCloudKitField(fallbackFields, `res${resName}Width`);
+        const heightVal = readCloudKitField(fields, `res${resName}Height`) ?? readCloudKitField(fallbackFields, `res${resName}Height`);
+        const sizeVal = assetVal.size ?? readCloudKitField(fields, `res${resName}FileSize`) ?? readCloudKitField(fallbackFields, `res${resName}FileSize`);
+        const fileTypeVal = readCloudKitField(fields, `res${resName}FileType`) ?? readCloudKitField(fallbackFields, `res${resName}FileType`);
+
+        const width = Number.isFinite(Number(widthVal)) && Number(widthVal) >= 0 ? Number(widthVal) : 0;
+        const height = Number.isFinite(Number(heightVal)) && Number(heightVal) >= 0 ? Number(heightVal) : 0;
+        const fileSize = Number.isFinite(Number(sizeVal)) && Number(sizeVal) >= 0 ? Number(sizeVal) : 0;
+        const fileType = typeof fileTypeVal === 'string' ? fileTypeVal.trim() : '';
+
+        derivatives.push({
+          key,
+          name: resName,
+          downloadURL,
+          width,
+          height,
+          fileSize,
+          fileType
+        });
+      }
+    };
+
+    for (let aIdx = 0; aIdx < linkedAssets.length; aIdx++) {
+      const aFields = linkedAssets[aIdx] && linkedAssets[aIdx].fields;
+      collectFromFields(aFields, masterFields);
+    }
+    collectFromFields(masterFields, primaryAssetFields);
+
+    const hasLargeJpeg = !isVideo && derivatives.some(
+      (d) => isJpegCloudKitDerivative(d) && Math.max(d.width || 0, d.height || 0) >= 1600
+    );
+
+    derivatives.sort((a, b) => {
+      if (!isVideo && hasLargeJpeg) {
+        const aLargeJpeg = isJpegCloudKitDerivative(a) && Math.max(a.width || 0, a.height || 0) >= 1600;
+        const bLargeJpeg = isJpegCloudKitDerivative(b) && Math.max(b.width || 0, b.height || 0) >= 1600;
+        if (aLargeJpeg !== bLargeJpeg) return aLargeJpeg ? -1 : 1;
+      }
+      const areaA = (a.width || 0) * (a.height || 0);
+      const areaB = (b.width || 0) * (b.height || 0);
+      if (areaA !== areaB) return areaB - areaA;
+      if (areaA > 0 && !isVideo) {
+        const aJ = isJpegCloudKitDerivative(a);
+        const bJ = isJpegCloudKitDerivative(b);
+        if (aJ !== bJ) return aJ ? -1 : 1;
+      }
+      if (a.fileSize !== b.fileSize) return b.fileSize - a.fileSize;
+      if (!isVideo) {
+        const aJ = isJpegCloudKitDerivative(a);
+        const bJ = isJpegCloudKitDerivative(b);
+        if (aJ !== bJ) return aJ ? -1 : 1;
+      }
+      return 0;
+    });
+
+    const filenameEnc =
+      readCloudKitField(masterFields, 'filenameEnc') ??
+      readCloudKitField(primaryAssetFields, 'filenameEnc');
+    const fileName = decodeCloudKitFileName(filenameEnc, guid);
+
+    const captionCandidates = [
+      readCloudKitField(primaryAssetFields, 'captionEnc'),
+      readCloudKitField(masterFields, 'captionEnc'),
+      readCloudKitField(primaryAssetFields, 'extendedDescEnc'),
+      readCloudKitField(masterFields, 'extendedDescEnc')
+    ];
+    let caption = '';
+    for (let cIdx = 0; cIdx < captionCandidates.length; cIdx++) {
+      const dec = decodeCloudKitTextField(captionCandidates[cIdx]);
+      if (dec) {
+        caption = dec;
+        break;
+      }
+    }
+
+    const rawCapturedAt =
+      readCloudKitField(primaryAssetFields, 'assetDate') ??
+      readCloudKitField(masterFields, 'assetDate') ??
+      readCloudKitField(masterFields, 'originalCreationDate') ??
+      readCloudKitField(primaryAssetFields, 'originalCreationDate') ??
+      readCloudKitField(masterFields, 'importDate') ??
+      readCloudKitField(primaryAssetFields, 'importDate');
+    const capturedAt = toIsoDateOrNull(rawCapturedAt);
+
+    results.push({
+      guid,
+      isVideo,
+      fileName,
+      caption,
+      capturedAt,
+      derivatives
+    });
+  }
+
+  return results;
+}
+
+async function fetchICloudModernAlbum(albumId, { china = false, fetchFn, maxPages = 500 } = {}) {
+  const cleanAlbumId = typeof albumId === 'string' ? albumId.trim() : '';
+  if (!TOKEN_RE.test(cleanAlbumId)) {
+    throw new Error('ID de álbum compartido moderno de iCloud inválido.');
+  }
+
+  const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    throw new Error('fetch no disponible para consultar álbum compartido moderno de iCloud.');
+  }
+
+  const base = china ? 'https://ckdatabasews.icloud.com.cn' : 'https://ckdatabasews.icloud.com';
+  const common = `remapEnums=true&getCurrentSyncToken=true&sharing_url_key=${encodeURIComponent(cleanAlbumId)}`;
+  const headers = {
+    'Content-Type': 'text/plain;charset=UTF-8',
+    Accept: 'application/json',
+    'User-Agent': 'Mozilla/5.0'
+  };
+
+  const resolveEndpoint = `${base}/database/1/com.apple.photos.cloud/production/public/records/resolve?${common}`;
+  const resolveRes = await doFetch(resolveEndpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      shortGUIDs: [{ value: cleanAlbumId }],
+      shouldFetchRootRecord: true
+    })
+  });
+
+  if (!resolveRes || !resolveRes.ok) {
+    const status = resolveRes ? resolveRes.status : 'NO_RESPONSE';
+    throw new Error(`Error al resolver álbum CloudKit: HTTP ${status} (álbum ${maskICloudToken(cleanAlbumId)}).`);
+  }
+
+  const resolved = await parseJsonSafe(resolveRes);
+  const result = resolved && Array.isArray(resolved.results) ? resolved.results[0] : null;
+  if (!result || typeof result !== 'object') {
+    throw new Error('No se encontró el álbum compartido en iCloud.');
+  }
+
+  if (result.requireAppleLogin) {
+    throw new Error('Este álbum no tiene activado «Sitio web público» en Fotos.');
+  }
+
+  if (result.serverErrorCode) {
+    const errCode = String(result.serverErrorCode).toUpperCase();
+    if (errCode === 'NOT_FOUND' || errCode === 'ZONE_NOT_FOUND') {
+      throw new Error('No se encontró el álbum compartido en iCloud.');
+    }
+    throw new Error(`Error de iCloud CloudKit: ${result.serverErrorCode}`);
+  }
+
+  const anon = result.anonymousPublicAccess && typeof result.anonymousPublicAccess === 'object'
+    ? result.anonymousPublicAccess
+    : {};
+  const token = typeof anon.token === 'string' ? anon.token.trim() : '';
+  const rawPartition = typeof anon.databasePartition === 'string' ? anon.databasePartition.trim() : '';
+  const partition = rawPartition.replace(/\/+$/, '');
+  const zoneID = result.zoneID;
+
+  if (!token || !partition || !zoneID) {
+    throw new Error(`Respuesta incompleta de iCloud CloudKit resolve (álbum ${maskICloudToken(cleanAlbumId)}).`);
+  }
+
+  let parsedPartition;
+  try {
+    parsedPartition = new URL(partition);
+  } catch (_err) {
+    throw new Error(`URL de partición CloudKit inválida (álbum ${maskICloudToken(cleanAlbumId)}).`);
+  }
+
+  if (parsedPartition.protocol !== 'https:' || !isAllowedCloudKitHost(parsedPartition.hostname)) {
+    throw new Error(`Host de partición CloudKit no permitido: ${parsedPartition.hostname}`);
+  }
+
+  const rawShareTitle =
+    result.share &&
+    result.share.fields &&
+    result.share.fields['cloudkit.title'] &&
+    result.share.fields['cloudkit.title'].value;
+  const rawAlbumNameEnc =
+    result.rootRecord &&
+    result.rootRecord.fields &&
+    result.rootRecord.fields.albumNameEnc &&
+    result.rootRecord.fields.albumNameEnc.value;
+
+  let albumName = '';
+  if (typeof rawShareTitle === 'string' && rawShareTitle.trim()) {
+    albumName = rawShareTitle.trim();
+  } else if (typeof rawAlbumNameEnc === 'string' && rawAlbumNameEnc.trim()) {
+    albumName = decodeCloudKitTextField(rawAlbumNameEnc) || '';
+  }
+
+  const pageLimit = Number.isFinite(Number(maxPages)) && Number(maxPages) > 0 ? Math.floor(Number(maxPages)) : 500;
+  const allRecords = [];
+  const seenMarkers = new Set();
+  let continuationMarker = null;
+
+  for (let page = 0; page < pageLimit; page++) {
+    const queryEndpoint = `${partition}/database/1/com.apple.photos.cloud/production/shared/records/query?${common}&publicAccessAuthToken=${encodeURIComponent(token)}`;
+    const queryRes = await doFetch(queryEndpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        query: {
+          recordType: 'CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted',
+          filterBy: [
+            {
+              fieldName: 'direction',
+              comparator: 'EQUALS',
+              fieldValue: { value: 'DESCENDING', type: 'STRING' }
+            }
+          ]
+        },
+        zoneID,
+        resultsLimit: 100,
+        ...(continuationMarker ? { continuationMarker } : {})
+      })
+    });
+
+    if (!queryRes || !queryRes.ok) {
+      const status = queryRes ? queryRes.status : 'NO_RESPONSE';
+      throw new Error(`Error al consultar registros CloudKit: HTTP ${status} (álbum ${maskICloudToken(cleanAlbumId)}).`);
+    }
+
+    const queryJson = await parseJsonSafe(queryRes);
+    if (!queryJson || typeof queryJson !== 'object') {
+      throw new Error(`Respuesta JSON inválida de iCloud CloudKit query (álbum ${maskICloudToken(cleanAlbumId)}).`);
+    }
+
+    if (Array.isArray(queryJson.records)) {
+      allRecords.push(...queryJson.records);
+    }
+
+    const nextMarker =
+      typeof queryJson.continuationMarker === 'string' && queryJson.continuationMarker.trim()
+        ? queryJson.continuationMarker.trim()
+        : null;
+
+    if (!nextMarker || seenMarkers.has(nextMarker)) {
+      break;
+    }
+    seenMarkers.add(nextMarker);
+    continuationMarker = nextMarker;
+  }
+
+  return {
+    albumName,
+    items: parseCloudKitRecords(allRecords)
+  };
+}
+
 async function resolveOrCreateTripForOwner(supabase, ownerId, requestedTripId) {
   const { data: trips, error } = await supabase
     .from('viaje_trips')
@@ -1431,8 +1909,8 @@ async function processICloudSharedAlbumForTrip({
   geocoder
 }) {
   const url = extractICloudUrlFromTrip(tripRow);
-  const token = extractICloudAlbumToken(url);
-  if (!token) {
+  const parsedLink = parseICloudAlbumLink(url);
+  if (!parsedLink || (parsedLink.kind === 'legacy' && !ICLOUD_TOKEN_RE.test(parsedLink.albumId))) {
     return {
       processed: 0,
       skippedExisting: 0,
@@ -1471,39 +1949,6 @@ async function processICloudSharedAlbumForTrip({
     }
   }
 
-  let stream;
-  try {
-    stream = await fetchICloudSharedAlbumStream(token, fetchFn);
-  } catch (err) {
-    return {
-      processed: 0,
-      skippedExisting: 0,
-      skippedVideos: 0,
-      failed: 0,
-      error: err && err.message ? err.message : String(err)
-    };
-  }
-
-  let skippedVideos = 0;
-  let skippedExisting = 0;
-  const newPhotos = [];
-
-  for (let i = 0; i < stream.photos.length; i++) {
-    const p = stream.photos[i];
-    if (!p || typeof p !== 'object') continue;
-    if (String(p.mediaAssetType || '').toLowerCase() === 'video') {
-      skippedVideos += 1;
-      continue;
-    }
-    const guid = p.photoGuid ? String(p.photoGuid).trim() : '';
-    if (!guid) continue;
-    if (existingGuids.has(guid)) {
-      skippedExisting += 1;
-      continue;
-    }
-    newPhotos.push(p);
-  }
-
   const saveTripSyncSummary = async (summaryObj) => {
     if (!supabase || typeof supabase.from !== 'function') return;
     try {
@@ -1525,35 +1970,157 @@ async function processICloudSharedAlbumForTrip({
     }
   };
 
-  if (newPhotos.length === 0) {
-    const out = {
-      processed: 0,
-      skippedExisting,
-      skippedVideos,
-      failed: 0,
-      streamName: stream.streamName || ''
-    };
-    await saveTripSyncSummary(out);
-    return out;
-  }
-
   const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
-  let assetUrlMap;
-  try {
-    assetUrlMap = await fetchICloudAssetUrls(
-      stream.host,
-      token,
-      newPhotos.map((p) => p.photoGuid),
-      doFetch
-    );
-  } catch (err) {
-    return {
-      processed: 0,
-      skippedExisting,
-      skippedVideos,
-      failed: newPhotos.length,
-      error: err && err.message ? err.message : String(err)
-    };
+
+  let skippedVideos = 0;
+  let skippedExisting = 0;
+  let streamName = '';
+  const pendingItems = [];
+
+  if (parsedLink.kind === 'modern') {
+    let modernAlbum;
+    try {
+      modernAlbum = await fetchICloudModernAlbum(parsedLink.albumId, {
+        china: parsedLink.china,
+        fetchFn: doFetch
+      });
+    } catch (err) {
+      return {
+        processed: 0,
+        skippedExisting: 0,
+        skippedVideos: 0,
+        failed: 0,
+        error: err && err.message ? err.message : String(err)
+      };
+    }
+
+    streamName = modernAlbum.albumName || '';
+    const items = Array.isArray(modernAlbum.items) ? modernAlbum.items : [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || typeof item !== 'object') continue;
+      if (item.isVideo) {
+        skippedVideos += 1;
+        continue;
+      }
+      const guid = item.guid ? String(item.guid).trim() : '';
+      if (!guid) continue;
+      if (existingGuids.has(guid)) {
+        skippedExisting += 1;
+        continue;
+      }
+      pendingItems.push({
+        guid,
+        rawFileName: item.fileName || null,
+        fallbackDate: item.capturedAt || null,
+        caption: typeof item.caption === 'string' ? item.caption : '',
+        getDownloadUrl: () => {
+          const bestDeriv = Array.isArray(item.derivatives) ? item.derivatives[0] : null;
+          if (!bestDeriv || !bestDeriv.downloadURL) {
+            throw new Error(`Sin derivado de imagen válido para photoGuid ${guid}`);
+          }
+          return bestDeriv.downloadURL;
+        }
+      });
+    }
+
+    if (pendingItems.length === 0) {
+      const out = {
+        processed: 0,
+        skippedExisting,
+        skippedVideos,
+        failed: 0,
+        streamName
+      };
+      await saveTripSyncSummary(out);
+      return out;
+    }
+  } else {
+    const token = parsedLink.albumId;
+    let stream;
+    try {
+      stream = await fetchICloudSharedAlbumStream(token, doFetch);
+    } catch (err) {
+      return {
+        processed: 0,
+        skippedExisting: 0,
+        skippedVideos: 0,
+        failed: 0,
+        error: err && err.message ? err.message : String(err)
+      };
+    }
+
+    streamName = stream.streamName || '';
+    const newPhotos = [];
+
+    for (let i = 0; i < stream.photos.length; i++) {
+      const p = stream.photos[i];
+      if (!p || typeof p !== 'object') continue;
+      if (String(p.mediaAssetType || '').toLowerCase() === 'video') {
+        skippedVideos += 1;
+        continue;
+      }
+      const guid = p.photoGuid ? String(p.photoGuid).trim() : '';
+      if (!guid) continue;
+      if (existingGuids.has(guid)) {
+        skippedExisting += 1;
+        continue;
+      }
+      newPhotos.push(p);
+    }
+
+    if (newPhotos.length === 0) {
+      const out = {
+        processed: 0,
+        skippedExisting,
+        skippedVideos,
+        failed: 0,
+        streamName
+      };
+      await saveTripSyncSummary(out);
+      return out;
+    }
+
+    let assetUrlMap;
+    try {
+      assetUrlMap = await fetchICloudAssetUrls(
+        stream.host,
+        token,
+        newPhotos.map((p) => p.photoGuid),
+        doFetch
+      );
+    } catch (err) {
+      return {
+        processed: 0,
+        skippedExisting,
+        skippedVideos,
+        failed: newPhotos.length,
+        error: err && err.message ? err.message : String(err)
+      };
+    }
+
+    for (let i = 0; i < newPhotos.length; i++) {
+      const p = newPhotos[i];
+      const guid = String(p.photoGuid).trim();
+      pendingItems.push({
+        guid,
+        rawFileName: p.fileName || p.originalFileName || null,
+        fallbackDate: p.dateCreated || p.batchDateCreated || null,
+        caption: typeof p.caption === 'string' ? p.caption : '',
+        getDownloadUrl: () => {
+          const bestDeriv = pickBestPhotoDerivative(p.derivatives);
+          if (!bestDeriv) {
+            throw new Error(`Sin derivado de imagen válido para photoGuid ${guid}`);
+          }
+          const assetUrl = assetUrlMap.get(bestDeriv.checksum);
+          if (!assetUrl) {
+            throw new Error(`Sin URL de descarga válida para checksum ${bestDeriv.checksum}`);
+          }
+          return assetUrl;
+        }
+      });
+    }
   }
 
   const { itineraryRanges, cameraClockOffsets } = extractTripConfig(tripRow);
@@ -1563,20 +2130,12 @@ async function processICloudSharedAlbumForTrip({
   let processed = 0;
   let failed = 0;
 
-  for (let i = 0; i < newPhotos.length; i++) {
-    const p = newPhotos[i];
-    const guid = String(p.photoGuid).trim();
+  for (let i = 0; i < pendingItems.length; i++) {
+    const item = pendingItems[i];
+    const guid = item.guid;
 
     try {
-      const bestDeriv = pickBestPhotoDerivative(p.derivatives);
-      if (!bestDeriv) {
-        throw new Error(`Sin derivado de imagen válido para photoGuid ${guid}`);
-      }
-
-      const assetUrl = assetUrlMap.get(bestDeriv.checksum);
-      if (!assetUrl) {
-        throw new Error(`Sin URL de descarga válida para checksum ${bestDeriv.checksum}`);
-      }
+      const assetUrl = item.getDownloadUrl();
 
       let parsedAssetUrl;
       try {
@@ -1600,13 +2159,12 @@ async function processICloudSharedAlbumForTrip({
       const detectedFmt = ViajeRaw.detectFormatFromBytes(bytes, 'icloud_photo.jpg');
       const ext = (detectedFmt && detectedFmt.ext) || 'jpg';
       const rawName =
-        p.fileName ||
-        p.originalFileName ||
+        item.rawFileName ||
         `icloud_${guid.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20)}.${ext}`;
       const cleanName = normalizeInboxFileName(rawName, ownerId) || `icloud_${guid.slice(0, 12)}.${ext}`;
 
       const metaInfo = await extractPhotoMetadata(bytes, cleanName, exifr);
-      const fallbackDate = p.dateCreated || p.batchDateCreated || null;
+      const fallbackDate = item.fallbackDate || null;
 
       const prePhoto = buildPhotoObjectFromMeta({
         fileName: cleanName,
@@ -1659,7 +2217,7 @@ async function processICloudSharedAlbumForTrip({
         visualSignature: rendered.visualSignature,
         fallbackTakenAt: fallbackDate,
         fallbackDateSource: 'icloud_metadata',
-        caption: typeof p.caption === 'string' ? p.caption : '',
+        caption: item.caption,
         icloudPhotoGuid: guid,
         source: 'icloud_shared_album',
         thumbPath,
@@ -1711,7 +2269,7 @@ async function processICloudSharedAlbumForTrip({
     skippedExisting,
     skippedVideos,
     failed,
-    streamName: stream.streamName || ''
+    streamName
   };
 
   if (failed === 0) {
@@ -2204,10 +2762,14 @@ module.exports = {
   buildPhotoObjectFromMeta,
   normalizeInboxFileName,
   stripInboxPrefix,
+  parseICloudAlbumLink,
   extractICloudAlbumToken,
+  isAllowedCloudKitHost,
   isAllowedAppleHost,
   isAllowedAppleAssetHost,
   pickBestPhotoDerivative,
+  parseCloudKitRecords,
+  fetchICloudModernAlbum,
   fetchICloudSharedAlbumStream,
   fetchICloudAssetUrls,
   extractICloudUrlFromTrip,
