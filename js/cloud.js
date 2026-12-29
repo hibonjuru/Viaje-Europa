@@ -445,6 +445,8 @@
     ) {
       return signedUrlByPath;
     }
+    var cfg = getConfig();
+    var storageBase = cfg && cfg.url ? String(cfg.url).replace(/\/+$/, '') + '/storage/v1' : '';
     var ttl = Number(expiresIn) > 0 ? Number(expiresIn) : 21600;
     var BATCH_SIZE = 100;
     for (var offset = 0; offset < uniquePaths.length; offset += BATCH_SIZE) {
@@ -456,6 +458,9 @@
             var item = signedRes.data[si];
             if (!item || item.error) continue;
             var signedUrl = item.signedUrl || item.signedURL || null;
+            if (signedUrl && typeof signedUrl === 'string' && signedUrl.charAt(0) === '/' && storageBase) {
+              signedUrl = storageBase + signedUrl;
+            }
             var itemPath = item.path || chunk[si] || null;
             if (signedUrl && itemPath) {
               signedUrlByPath.set(itemPath, signedUrl);
@@ -879,6 +884,18 @@
     var cfg = getConfig();
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
     return downloadBlobSafe(sb, bucket, path);
+  }
+
+  /**
+   * Downloads any authorized object path (e.g. unlocks/<tripId>/...) using the active session.
+   */
+  async function downloadStoragePathBlob(path) {
+    var cleanPath = String(path || '').trim();
+    if (!cleanPath) return null;
+    var sb = requireClient();
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    return downloadBlobSafe(sb, bucket, cleanPath);
   }
 
   /**
@@ -1480,8 +1497,8 @@
     if (!cleanShareToken || !cleanTripId || !cleanLockId) {
       throw userError('Faltan datos de la parada o del enlace compartido.');
     }
-    if (!photoBlob) {
-      throw userError('Adjunta una foto para enviar la solicitud de desbloqueo.');
+    if (!photoBlob || (typeof photoBlob.size === 'number' && photoBlob.size <= 0)) {
+      throw userError('Adjunta una foto válida para enviar la solicitud de desbloqueo.');
     }
 
     var sb = requireClient();
@@ -1490,12 +1507,18 @@
 
     var reqId = 'req_' + Date.now().toString(36) + '_' + generateShareToken().slice(0, 10);
     var mime = photoBlob && photoBlob.type ? String(photoBlob.type).toLowerCase() : '';
-    var ext = mime.indexOf('webp') !== -1 ? 'webp' : 'jpg';
+    var rawName = photoBlob && photoBlob.name ? String(photoBlob.name).toLowerCase() : '';
+    var ext = 'jpg';
+    if (mime.indexOf('webp') !== -1 || /\.webp$/.test(rawName)) ext = 'webp';
+    else if (mime.indexOf('png') !== -1 || /\.png$/.test(rawName)) ext = 'png';
+    else if (mime.indexOf('heic') !== -1 || /\.heic$/.test(rawName)) ext = 'heic';
+    else if (mime.indexOf('heif') !== -1 || /\.heif$/.test(rawName)) ext = 'heif';
+    var defaultMime = ext === 'webp' ? 'image/webp' : (ext === 'png' ? 'image/png' : (ext === 'heic' ? 'image/heic' : (ext === 'heif' ? 'image/heif' : 'image/jpeg')));
     var photoPath = 'unlocks/' + cleanTripId + '/' + reqId + '.' + ext;
 
     var uploadRes = await sb.storage.from(bucket).upload(photoPath, photoBlob, {
       upsert: false,
-      contentType: (photoBlob && photoBlob.type) || (ext === 'webp' ? 'image/webp' : 'image/jpeg')
+      contentType: mime || defaultMime
     });
     if (uploadRes && uploadRes.error) throw uploadRes.error;
 
@@ -1637,6 +1660,7 @@
     syncBidirectional: syncBidirectional,
     downloadPhotoFullBlob: downloadPhotoFullBlob,
     downloadPhotoThumbBlob: downloadPhotoThumbBlob,
+    downloadStoragePathBlob: downloadStoragePathBlob,
     createSignedUrlForPath: createSignedUrlForPath,
     uploadFilesToInbox: uploadFilesToInbox,
     listInboxFiles: listInboxFiles,
