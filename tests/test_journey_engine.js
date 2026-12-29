@@ -4704,6 +4704,32 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
   assert.ok(/last_request_reviewed_at/i.test(schemaSql));
 });
 
+test('splash-and-auto-unlock-alerts: index.html & js/app.js contract', () => {
+  const fs = require('fs');
+  const path = require('path');
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('id="app-splash"'), 'index.html must include #app-splash');
+  assert.ok(indexHtml.includes('id="unlock-alert-banner"'), 'index.html must include #unlock-alert-banner');
+  assert.ok(indexHtml.includes('app-booting'), 'index.html must include app-booting');
+  assert.ok(indexHtml.includes('is-readonly-boot'), 'index.html must include is-readonly-boot');
+  assert.ok(indexHtml.includes('?v=27'), 'index.html must include ?v=27 cache buster');
+
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'js', 'app.js'), 'utf8');
+  assert.ok(appJs.includes('function hideAppSplash('), 'js/app.js must define hideAppSplash');
+  assert.ok(appJs.includes('function notifyInitialRejectedLocks('), 'js/app.js must define notifyInitialRejectedLocks');
+  assert.ok(appJs.includes('function showUnlockAlertBanner('), 'js/app.js must define showUnlockAlertBanner');
+  assert.ok(appJs.includes("'pageshow'"), 'js/app.js must listen to pageshow for bfcache');
+  assert.ok(
+    /function syncSharedLockPolling\(\)[\s\S]*?5000\);/.test(appJs),
+    'js/app.js must poll shared trip every 5000 ms'
+  );
+  assert.ok(
+    /else if\s*\(\s*refreshedLock\s*&&\s*refreshedLock\.hasPendingRequest\s*\)\s*\{\s*showToast\('Aún esperando confirmación'\);/.test(appJs),
+    'js/app.js must only toast Aún esperando confirmación when refreshedLock.hasPendingRequest is true'
+  );
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

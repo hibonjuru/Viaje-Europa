@@ -154,6 +154,162 @@ html, body {
 }
 
 /* =========================================================================
+   BRANDED FULL-SCREEN LOADING SPLASH & BOOT GUARD
+   ========================================================================= */
+html.app-booting #app-stage,
+html.app-booting .mobile-tabbar,
+html.app-booting .mobile-region-row,
+html.app-booting #journal-sheet,
+html.app-booting #route-rail,
+html.app-booting .desktop-dock,
+html.app-booting .top-bar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+html.is-readonly-boot #btn-open-upload,
+html.is-readonly-boot #btn-open-checkpoint,
+html.is-readonly-boot [data-editable-only] {
+  display: none !important;
+}
+
+.app-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background-color: var(--bg-canvas, #e9e4da);
+  background-image: radial-gradient(circle at 50% 46%, var(--bg-sky-inner, #dce5ee) 0%, var(--bg-sky-outer, #c5d2e0) 80%);
+  color: var(--ink-primary, #162234);
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.42s var(--ease-out-expo), visibility 0.42s ease;
+}
+
+.app-splash.is-hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.app-splash-card {
+  width: min(320px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.app-splash-emblem {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  display: grid;
+  place-items: center;
+  color: var(--accent, #b8683a);
+  margin-bottom: 18px;
+}
+
+.app-splash-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  animation: appSplashSpin 22s linear infinite;
+}
+
+.app-splash-core {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft, rgba(184, 104, 58, 0.14));
+  border: 1px solid var(--border-strong, rgba(22, 34, 52, 0.24));
+  color: var(--accent, #b8683a);
+  box-shadow: var(--shadow-float, 0 14px 40px rgba(17, 29, 46, 0.16)), var(--specular, inset 0 1px 0 rgba(255, 255, 255, 0.7));
+}
+
+.app-splash-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--accent, #b8683a);
+  margin-bottom: 6px;
+}
+
+.app-splash-title {
+  font-family: var(--font-serif);
+  font-size: clamp(28px, 6vw, 34px);
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  line-height: 1.05;
+  margin: 0;
+  color: var(--ink-primary, #162234);
+}
+
+.app-splash-sub {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--ink-secondary, #4a5769);
+  margin: 8px 0 20px;
+  min-height: 19px;
+}
+
+.app-splash-bar {
+  position: relative;
+  width: 168px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-hairline, rgba(22, 34, 52, 0.12));
+  overflow: hidden;
+}
+
+.app-splash-bar-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 44%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent 0%, var(--accent, #b8683a) 50%, transparent 100%);
+  animation: appSplashShimmer 1.45s var(--ease-out-expo) infinite;
+}
+
+@keyframes appSplashSpin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+@keyframes appSplashShimmer {
+  0%   { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-splash {
+    transition: none;
+  }
+  .app-splash-ring,
+  .app-splash-bar-fill {
+    animation: none;
+  }
+  .app-splash-bar-fill {
+    width: 100%;
+    opacity: 0.45;
+    transform: none;
+    background: var(--accent, #b8683a);
+  }
+}
+
+/* =========================================================================
    FULL-BLEED 3D EARTH STAGE + SUBTLE PAPER/FILM GRAIN
    ========================================================================= */
 .stage {
@@ -3814,14 +3970,159 @@ select.input-clean option {
 }
 
 /* =========================================================================
-   TOAST NOTIFICATION
+   TOP UNLOCK ALERT BANNER & TOAST NOTIFICATION
    ========================================================================= */
-.toast-banner {
+.unlock-alert-banner {
   position: fixed;
-  top: calc(70px + var(--safe-top));
+  top: calc(10px + var(--safe-top));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 80;
+  width: min(calc(100vw - 24px), 440px);
+  max-width: calc(100vw - 24px);
+  z-index: 130;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  border-color: var(--border-strong);
+  touch-action: manipulation;
+  animation: unlockAlertSlideDown 0.34s var(--ease-out-expo);
+}
+@keyframes unlockAlertSlideDown {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -14px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .unlock-alert-banner {
+    animation: none;
+  }
+}
+.unlock-alert-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+}
+.unlock-alert-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.unlock-alert-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+.unlock-alert-text {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.unlock-alert-action {
+  flex-shrink: 0;
+  touch-action: manipulation;
+}
+.unlock-alert-close {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.unlock-alert-close:hover {
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+}
+.unlock-alert-close:active {
+  transform: scale(0.92);
+}
+
+.unlock-alert-banner.is-danger {
+  border-color: var(--danger);
+  background: linear-gradient(0deg, var(--danger-soft), var(--danger-soft)), var(--surface);
+}
+.unlock-alert-banner.is-danger .unlock-alert-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+}
+.unlock-alert-banner.is-danger .unlock-alert-title {
+  color: var(--danger);
+}
+.unlock-alert-banner.is-danger .unlock-alert-action {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
+}
+
+.unlock-alert-banner.is-success {
+  border-color: var(--ok);
+  background: linear-gradient(0deg, var(--ok-soft), var(--ok-soft)), var(--surface);
+}
+.unlock-alert-banner.is-success .unlock-alert-icon {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+}
+.unlock-alert-banner.is-success .unlock-alert-title {
+  color: var(--ok);
+}
+.unlock-alert-banner.is-success .unlock-alert-action {
+  background: var(--ok);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+.unlock-alert-banner.is-info {
+  border-color: var(--accent);
+  background: linear-gradient(0deg, var(--accent-soft), var(--accent-soft)), var(--surface);
+}
+.unlock-alert-banner.is-info .unlock-alert-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.unlock-alert-banner.is-info .unlock-alert-title {
+  color: var(--accent);
+}
+.unlock-alert-banner.is-info .unlock-alert-action {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+.toast-banner {
+  position: fixed;
+  top: calc(16px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 120;
   padding: 10px 16px;
   border-radius: 999px;
   font-size: 13px;
@@ -3875,8 +4176,17 @@ select.input-clean option {
     left: 12px;
     z-index: 18;
   }
+  .unlock-alert-banner {
+    padding: 9px 10px;
+    gap: 8px;
+  }
+  .unlock-alert-action {
+    min-height: 30px;
+    padding: 0 10px;
+  }
   .toast-banner {
-    top: calc(108px + var(--safe-top));
+    top: calc(10px + var(--safe-top));
+    z-index: 120;
   }
   .chip-sm {
     appearance: none;
