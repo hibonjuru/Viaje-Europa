@@ -2029,6 +2029,111 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   min-width: 0;
 }
 
+/* Cloud Inbox Card (#cloud-inbox-card) */
+.cloud-inbox-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.cloud-inbox-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.cloud-inbox-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.cloud-inbox-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.cloud-inbox-copy {
+  min-width: 0;
+  flex: 1;
+}
+.cloud-inbox-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.3;
+  overflow-wrap: break-word;
+}
+.cloud-inbox-desc {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+  overflow-wrap: break-word;
+}
+.cloud-inbox-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cloud-inbox-ready {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.cloud-inbox-primary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.cloud-inbox-upload-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  max-width: 100%;
+}
+.cloud-inbox-progress {
+  margin: 0;
+}
+.cloud-inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.cloud-inbox-actions .btn {
+  touch-action: manipulation;
+  flex: 1 1 auto;
+  justify-content: center;
+  min-width: 0;
+}
+
 /* Bandeja de Revisión Cards */
 .review-tray-list {
   display: flex;
@@ -2613,6 +2718,51 @@ select.input-clean option {
 }
 .swatch-strip span { flex: 1; }
 
+.backup-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-hover);
+  min-width: 0;
+}
+.backup-mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.backup-mode-option {
+  flex: 1 1 180px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.backup-mode-option:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+.backup-mode-option input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+  flex-shrink: 0;
+}
+
 .backup-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2620,6 +2770,35 @@ select.input-clean option {
 }
 @media (max-width: 600px) {
   .backup-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.cloud-isolation-note {
+  margin: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-hover);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  line-height: 1.4;
+  min-width: 0;
+}
+.cloud-isolation-note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--ok);
+}
+.cloud-isolation-note code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.cloud-sync-status {
+  color: var(--accent);
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .share-url-row {
@@ -3265,6 +3444,15 @@ select.input-clean option {
   }
   .shortcut-guide-note {
     flex: 0 0 auto;
+  }
+  .cloud-inbox-card {
+    padding: 11px 12px;
+  }
+  .cloud-inbox-actions .btn {
+    flex: 1 1 140px;
+  }
+  .backup-mode-option {
+    flex: 1 1 100%;
   }
   .journal-batch-bar {
     left: 10px;

@@ -3075,6 +3075,270 @@ test('journey-engine: isManualLocationSource, manual/manualLock protection in me
 });
 
 // ============================================================================
+// 5. Cloud Schema Contract, Backup Merge & Cloud Worker
+// ============================================================================
+
+test('cloud: ViajeCloud exposes isolated viaje_* tables and matches schema.sql contract', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const ViajeCloud = require('../js/cloud.js');
+
+  assert.deepStrictEqual(ViajeCloud.TABLES, {
+    TRIPS: 'viaje_trips',
+    PHOTOS: 'viaje_photos',
+    NOTES: 'viaje_notes'
+  });
+
+  assert.strictEqual(typeof ViajeCloud.downloadPhotoFullBlob, 'function');
+  assert.strictEqual(typeof ViajeCloud.uploadFilesToInbox, 'function');
+  assert.strictEqual(typeof ViajeCloud.listInboxFiles, 'function');
+  assert.strictEqual(typeof ViajeCloud.countInboxFiles, 'function');
+  assert.strictEqual(typeof ViajeCloud.getWorkerConfig, 'function');
+  assert.strictEqual(typeof ViajeCloud.saveWorkerConfig, 'function');
+  assert.strictEqual(typeof ViajeCloud.clearWorkerConfig, 'function');
+  assert.strictEqual(typeof ViajeCloud.triggerInboxWorker, 'function');
+
+  const schemaPath = path.join(__dirname, '..', 'supabase', 'schema.sql');
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+  assert.ok(/create table if not exists public\.viaje_trips\b/i.test(schemaSql));
+  assert.ok(/create table if not exists public\.viaje_photos\b/i.test(schemaSql));
+  assert.ok(/create table if not exists public\.viaje_notes\b/i.test(schemaSql));
+  assert.ok(/viaje_trip_photos_inbox_/i.test(schemaSql));
+  assert.ok(/\(storage\.foldername\(name\)\)\[1\]\s*=\s*'inbox'/i.test(schemaSql));
+});
+
+test('storage: importBackupBundle mode=\'merge\' keeps existing photos/manualLock, merges ranges and skips duplicates', async () => {
+  await ViajeStorage.clearAll();
+
+  const existingTrip = {
+    id: 'trip-merge-1',
+    title: 'Viaje Original',
+    itineraryRanges: [
+      {
+        id: 'r-1',
+        placeName: 'Talca',
+        country: 'Chile',
+        countryCode: 'CL',
+        lat: -35.4264,
+        lng: -71.6554,
+        startAt: '2026-12-10T06:00:00',
+        endAt: '2026-12-10T18:00:00'
+      }
+    ],
+    updatedAt: '2026-12-20T10:00:00.000Z'
+  };
+  await ViajeStorage.saveTrip(existingTrip);
+  await ViajeStorage.saveStopOverrides({
+    'talca-1': { customTitle: 'Talca Base' }
+  });
+  await ViajeStorage.saveCameraClockOffsets({
+    'FUJIFILM X-T5': -60 * 86400000
+  });
+
+  const existingPhoto = {
+    id: 'photo-1',
+    tripId: 'trip-merge-1',
+    fileName: 'IMG_0001.JPG',
+    fileSize: 12345,
+    takenAt: '2026-12-22T14:00:00',
+    fingerprint: 'img_0001.jpg::12345::2026-12-22T14:00:00',
+    lat: 50.9375,
+    lng: 6.9603,
+    city: 'Colonia',
+    placeName: 'Colonia',
+    country: 'Alemania',
+    locationSource: 'manual_search',
+    manualLock: true
+  };
+  await ViajeStorage.putPhoto(existingPhoto, null);
+
+  await ViajeStorage.putNote({
+    id: 'note-1',
+    tripId: 'trip-merge-1',
+    body: 'Nota existente',
+    takenAt: '2026-12-10T10:00:00'
+  });
+
+  const incomingBundle = {
+    version: 1,
+    app: 'viaje-europa',
+    trip: {
+      id: 'trip-incoming',
+      title: 'Otro Titulo',
+      itineraryRanges: [
+        {
+          id: 'r-1',
+          placeName: 'Talca Duplicado',
+          lat: -35.4264,
+          lng: -71.6554,
+          startAt: '2026-12-10T06:00:00',
+          endAt: '2026-12-10T18:00:00'
+        },
+        {
+          id: 'r-2',
+          placeName: 'Roma',
+          country: 'Italia',
+          countryCode: 'IT',
+          lat: 41.9028,
+          lng: 12.4964,
+          startAt: '2026-12-15T08:00:00',
+          endAt: '2026-12-18T20:00:00'
+        }
+      ]
+    },
+    stopOverrides: {
+      'roma-1': { nextTransport: 'flight' }
+    },
+    cameraClockOffsets: {
+      'Sony A7IV': 3600000
+    },
+    photos: [
+      // Duplicate by id trying to overwrite manualLock & location
+      {
+        id: 'photo-1',
+        fileName: 'IMG_0001.JPG',
+        fingerprint: 'img_0001.jpg::12345::2026-12-22T14:00:00',
+        placeName: 'Düsseldorf',
+        manualLock: false
+      },
+      // Duplicate by fingerprint with different id
+      {
+        id: 'photo-1-dup-fp',
+        fileName: 'IMG_0001.JPG',
+        fingerprint: 'img_0001.jpg::12345::2026-12-22T14:00:00',
+        placeName: 'París'
+      },
+      // New photo
+      {
+        id: 'photo-2',
+        fileName: 'IMG_0002.JPG',
+        fileSize: 54321,
+        takenAt: '2026-12-16T10:30:00',
+        fingerprint: 'img_0002.jpg::54321::2026-12-16T10:30:00',
+        lat: 41.8902,
+        lng: 12.4922,
+        city: 'Roma',
+        placeName: 'Roma'
+      }
+    ],
+    notes: [
+      { id: 'note-1', body: 'Nota duplicada' },
+      { id: 'note-2', body: 'Nota nueva en Roma', takenAt: '2026-12-16T11:00:00' }
+    ],
+    photoBlobs: {}
+  };
+
+  const merged = await ViajeStorage.importBackupBundle(incomingBundle, { mode: 'merge' });
+  assert.deepStrictEqual(merged._mergeStats, {
+    mode: 'merge',
+    addedPhotos: 1,
+    skippedPhotos: 2,
+    addedNotes: 1,
+    skippedNotes: 1
+  });
+
+  assert.strictEqual(merged.trip.title, 'Viaje Original');
+  assert.deepStrictEqual(
+    merged.trip.itineraryRanges.map((r) => r.id),
+    ['r-1', 'r-2']
+  );
+  assert.strictEqual(merged.stopOverrides['talca-1'].customTitle, 'Talca Base');
+  assert.strictEqual(merged.stopOverrides['roma-1'].nextTransport, 'flight');
+  assert.strictEqual(merged.cameraClockOffsets['FUJIFILM X-T5'], -60 * 86400000);
+  assert.strictEqual(merged.cameraClockOffsets['Sony A7IV'], 3600000);
+
+  assert.strictEqual(merged.photos.length, 2);
+  const keptPhoto1 = merged.photos.find((p) => p.id === 'photo-1');
+  assert.ok(keptPhoto1);
+  assert.strictEqual(keptPhoto1.manualLock, true);
+  assert.strictEqual(keptPhoto1.placeName, 'Colonia');
+  assert.ok(merged.photos.find((p) => p.id === 'photo-2'));
+
+  assert.strictEqual(merged.notes.length, 2);
+  assert.strictEqual(merged.notes.find((n) => n.id === 'note-1').body, 'Nota existente');
+  assert.ok(merged.notes.find((n) => n.id === 'note-2'));
+
+  await ViajeStorage.clearAll();
+});
+
+test('cloud-worker: exports, image filter, inbox strip, and +8h clock guard', () => {
+  const CloudWorker = require('../scripts/cloud-worker.js');
+
+  assert.strictEqual(typeof CloudWorker.parseArgs, 'function');
+  assert.strictEqual(typeof CloudWorker.isSupportedImageFile, 'function');
+  assert.strictEqual(typeof CloudWorker.stripInboxPrefix, 'function');
+  assert.strictEqual(typeof CloudWorker.normalizeInboxFileName, 'function');
+  assert.strictEqual(typeof CloudWorker.buildPhotoObjectFromMeta, 'function');
+
+  // Supported image filter
+  assert.strictEqual(CloudWorker.isSupportedImageFile('IMG_1234.JPG'), true);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('foto.heic'), true);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('DSCF0100.RAF'), true);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('raw/IMG_9352.CR3'), true);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('DSC001.ARW'), true);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('.emptyFolderPlaceholder'), false);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('.DS_Store'), false);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('clip.mp4'), false);
+  assert.strictEqual(CloudWorker.isSupportedImageFile('notas.txt'), false);
+  assert.strictEqual(CloudWorker.isSupportedImageFile(null), false);
+
+  // Inbox prefix strip & filename normalization
+  assert.strictEqual(
+    CloudWorker.stripInboxPrefix('inbox/user-abc/1735490000000_DSCF0100.RAF', 'user-abc'),
+    '1735490000000_DSCF0100.RAF'
+  );
+  assert.strictEqual(
+    CloudWorker.stripInboxPrefix('inbox/user-abc/DSCF0100.RAF'),
+    'user-abc/DSCF0100.RAF'
+  );
+  assert.strictEqual(
+    CloudWorker.normalizeInboxFileName('inbox/user-abc/1735490000000_DSCF0100.RAF', 'user-abc'),
+    'DSCF0100.RAF'
+  );
+
+  // +8h clock guard: real date photo must NOT receive -60d offset; future +60d photo MUST receive -60d offset
+  const refNowMs = Date.parse('2026-12-28T12:00:00Z');
+  const minus60DaysMs = -60 * 86400000;
+  const offsets = { 'FUJIFILM X-T5': minus60DaysMs };
+
+  const realDatePhoto = CloudWorker.buildPhotoObjectFromMeta({
+    fileName: 'inbox/user-abc/1735490000000_DSCF0201.RAF',
+    ownerId: 'user-abc',
+    fileSize: 45000000,
+    nowMs: refNowMs,
+    cameraClockOffsets: offsets,
+    exif: {
+      Make: 'FUJIFILM',
+      Model: 'X-T5',
+      DateTimeOriginal: '2026:12:27 18:00:00'
+    }
+  });
+  assert.strictEqual(realDatePhoto.fileName, 'DSCF0201.RAF');
+  assert.strictEqual(realDatePhoto.rawTakenAt, '2026-12-27T18:00:00');
+  assert.strictEqual(realDatePhoto.takenAt, '2026-12-27T18:00:00');
+  assert.strictEqual(realDatePhoto.timeShiftMs, 0);
+  assert.strictEqual(realDatePhoto.skippedClockOffset, true);
+
+  const futureDatePhoto = CloudWorker.buildPhotoObjectFromMeta({
+    fileName: 'inbox/user-abc/1735490000000_DSCF0202.RAF',
+    ownerId: 'user-abc',
+    fileSize: 46000000,
+    nowMs: refNowMs,
+    cameraClockOffsets: offsets,
+    exif: {
+      Make: 'FUJIFILM',
+      Model: 'X-T5',
+      DateTimeOriginal: '2027:02:26 20:01:00'
+    }
+  });
+  assert.strictEqual(futureDatePhoto.fileName, 'DSCF0202.RAF');
+  assert.strictEqual(futureDatePhoto.rawTakenAt, '2027-02-26T20:01:00');
+  assert.strictEqual(futureDatePhoto.takenAt, '2026-12-28T20:01:00');
+  assert.strictEqual(futureDatePhoto.timeShiftMs, minus60DaysMs);
+  assert.strictEqual(futureDatePhoto.skippedClockOffset, undefined);
+});
+
+// ============================================================================
 // Runner
 // ============================================================================
 

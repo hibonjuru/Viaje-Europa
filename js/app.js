@@ -343,15 +343,20 @@
     return getPhotoThumbUrl(photo);
   }
 
-  async function ensurePhotoFullUrl(photo) {
+  async function ensurePhotoFullUrl(photoOrId) {
+    const photo = (typeof photoOrId === 'string')
+      ? state.photos.find((p) => p && p.id === photoOrId)
+      : photoOrId;
     if (!photo || !photo.id) return '';
     const cached = state.photoUrlCache.get(photo.id);
     if (cached && cached.fullUrl) return cached.fullUrl;
     if (photo.fullUrl) return photo.fullUrl;
     if (photo.fullDataUrl) return photo.fullDataUrl;
+
+    let existing = null;
     try {
-      const rec = await global.ViajeStorage.getPhotoBlobs(photo.id);
-      if (rec && rec.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      existing = await global.ViajeStorage.getPhotoBlobs(photo.id);
+      if (existing && existing.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
         const entry = state.photoUrlCache.get(photo.id) || {
           thumbUrl: null,
           fullUrl: null,
@@ -361,18 +366,58 @@
         if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
           try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
         }
-        entry.fullUrl = URL.createObjectURL(rec.fullBlob);
+        entry.fullUrl = URL.createObjectURL(existing.fullBlob);
         entry.ownedFull = true;
-        if (!entry.thumbUrl && rec.thumbBlob) {
-          entry.thumbUrl = URL.createObjectURL(rec.thumbBlob);
+        if (!entry.thumbUrl && existing.thumbBlob) {
+          entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
           entry.ownedThumb = true;
         }
         state.photoUrlCache.set(photo.id, entry);
         return entry.fullUrl;
       }
     } catch (_err) {
-      /* fallback to thumb */
+      /* continue to cloud lazy-load or thumb fallback */
     }
+
+    try {
+      if (photo && photo.fullPath && global.ViajeCloud && global.ViajeCloud.isConfigured()) {
+        const fullBlob = await global.ViajeCloud.downloadPhotoFullBlob(photo);
+        if (fullBlob && (typeof Blob === 'undefined' || fullBlob instanceof Blob || typeof fullBlob.arrayBuffer === 'function')) {
+          if (!state.lockedReadOnly) {
+            try {
+              await global.ViajeStorage.putPhoto(photo, {
+                thumbBlob: (existing && existing.thumbBlob) || null,
+                fullBlob
+              });
+            } catch (_storeErr) {
+              /* ignore IndexedDB write errors */
+            }
+          }
+          if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            const entry = state.photoUrlCache.get(photo.id) || {
+              thumbUrl: null,
+              fullUrl: null,
+              ownedThumb: false,
+              ownedFull: false
+            };
+            if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
+              try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+            }
+            entry.fullUrl = URL.createObjectURL(fullBlob);
+            entry.ownedFull = true;
+            if (!entry.thumbUrl && existing && existing.thumbBlob) {
+              entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
+              entry.ownedThumb = true;
+            }
+            state.photoUrlCache.set(photo.id, entry);
+            return entry.fullUrl;
+          }
+        }
+      }
+    } catch (_cloudErr) {
+      /* silent fallback to thumb */
+    }
+
     return getPhotoThumbUrl(photo);
   }
 
@@ -1824,6 +1869,9 @@
     const el = $(id);
     if (!el) return;
     el.classList.add('open');
+    if (id === 'upload-modal') {
+      refreshCloudInboxStatus();
+    }
   }
 
   function closeModal(id) {
@@ -4710,6 +4758,108 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function refreshCloudInboxStatus() {
+    const card = $('cloud-inbox-card');
+    if (!card) return;
+    const setupRow = $('cloud-inbox-setup-row');
+    const readyBox = $('cloud-inbox-ready-box');
+    const statusEl = $('cloud-inbox-status');
+
+    const configured = Boolean(global.ViajeCloud && global.ViajeCloud.isConfigured());
+    let session = null;
+    if (configured) {
+      try {
+        session = await global.ViajeCloud.getSession();
+      } catch (_err) {
+        session = null;
+      }
+    }
+    const signedIn = Boolean(configured && session && session.userId);
+
+    if (setupRow) setupRow.hidden = signedIn;
+    if (readyBox) readyBox.hidden = !signedIn;
+    if (statusEl) statusEl.hidden = !signedIn;
+
+    if (!signedIn) return;
+
+    if (statusEl && !statusEl.dataset.loadedOnce) {
+      statusEl.textContent = 'Consultando...';
+    }
+    try {
+      const count = await global.ViajeCloud.countInboxFiles();
+      if (statusEl) {
+        statusEl.textContent = `${count} ${count === 1 ? 'archivo' : 'archivos'} en buzón`;
+        statusEl.dataset.loadedOnce = '1';
+      }
+    } catch (_err) {
+      if (statusEl) {
+        statusEl.textContent = 'Buzón conectado';
+      }
+    }
+  }
+
+  async function syncCloudAction(triggerBtn) {
+    const btnSpan = triggerBtn ? triggerBtn.querySelector('span') : null;
+    const origLabel = btnSpan ? btnSpan.textContent : '';
+    const statusEl = $('cloud-sync-status');
+
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (btnSpan) btnSpan.textContent = 'Sincronizando...';
+    if (statusEl) {
+      statusEl.textContent = 'Iniciando sincronización...';
+      statusEl.hidden = false;
+    }
+
+    try {
+      await ensureTripRecord();
+      const stats = await global.ViajeCloud.syncBidirectional(global.ViajeStorage, {
+        skipFullDownload: isMobile(),
+        onProgress: (prog) => {
+          if (!prog) return;
+          const msg = prog.message || 'Sincronizando...';
+          if (statusEl) {
+            statusEl.textContent = msg;
+            statusEl.hidden = false;
+          }
+          if (btnSpan) {
+            btnSpan.textContent = msg;
+          }
+        }
+      });
+
+      const reloaded = await global.ViajeStorage.loadAll();
+      state.trip = reloaded.trip;
+      if (state.trip && !Array.isArray(state.trip.itineraryRanges)) {
+        state.trip.itineraryRanges = [];
+      }
+      state.stopOverrides = reloaded.stopOverrides || {};
+      state.cameraClockOffsets = reloaded.cameraClockOffsets || {};
+      state.photos = reloaded.photos || [];
+      state.notes = reloaded.notes || [];
+      await hydrateAllPhotoUrlsFromStorage();
+      refreshAllUI(false);
+      await refreshCloudSettingsUI();
+      await refreshCloudInboxStatus();
+
+      const pushedCount = (stats.pushed.photos || 0) + (stats.pushed.notes || 0);
+      const pulledCount = (stats.pulled.photos || 0) + (stats.pulled.notes || 0);
+      if (statusEl) {
+        statusEl.textContent = `Listo: ${pushedCount} subidos · ${pulledCount} descargados`;
+        statusEl.hidden = false;
+      }
+      showToast(`Sincronizado (${pushedCount} subidos, ${pulledCount} descargados)`);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = err.message || 'Error al sincronizar';
+        statusEl.hidden = false;
+      }
+      showToast(err.message || 'Error al sincronizar con Supabase');
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+      if (btnSpan) btnSpan.textContent = origLabel;
+    }
+  }
+
   async function refreshCloudSettingsUI() {
     const cfg = global.ViajeCloud.getConfig();
     if (cfg) {
@@ -4720,6 +4870,18 @@
     } else {
       $('cloud-cfg-status').textContent = 'Opcional · sin configurar';
       $('cloud-cfg-status').style.color = 'var(--ink-muted)';
+    }
+
+    if (global.ViajeCloud && typeof global.ViajeCloud.getWorkerConfig === 'function') {
+      const wCfg = global.ViajeCloud.getWorkerConfig();
+      if ($('gh-worker-owner')) $('gh-worker-owner').value = wCfg.owner || 'hibonjuru';
+      if ($('gh-worker-repo')) $('gh-worker-repo').value = wCfg.repo || 'Viaje-Europa';
+      if ($('gh-worker-workflow')) $('gh-worker-workflow').value = wCfg.workflow || 'process-inbox.yml';
+      if ($('gh-worker-token')) $('gh-worker-token').value = wCfg.token || '';
+      if ($('gh-worker-status')) {
+        $('gh-worker-status').textContent = wCfg.token ? 'Token configurado' : 'Opcional · sin token';
+        $('gh-worker-status').style.color = wCfg.token ? 'var(--ok)' : 'var(--ink-muted)';
+      }
     }
 
     let session = null;
@@ -4739,6 +4901,9 @@
     $('btn-cloud-signout').hidden = !signedIn;
     $('btn-cloud-sync').hidden = !signedIn || isReadOnly();
     $('cloud-share-box').hidden = !signedIn || isReadOnly();
+    if (!signedIn && $('cloud-sync-status')) {
+      $('cloud-sync-status').hidden = true;
+    }
 
     if (signedIn && state.trip) {
       const isPub = Boolean(state.trip.isPublic && state.trip.shareToken);
@@ -5160,6 +5325,93 @@
       showToast(ok ? 'Guía del Atajo copiada al portapapeles' : 'No se pudo copiar automáticamente');
     });
 
+    // Cloud Inbox Card events
+    $('btn-open-cloud-settings')?.addEventListener('click', () => {
+      closeModal('upload-modal');
+      openSettingsModal('cloud');
+    });
+
+    $('input-upload-inbox')?.addEventListener('change', async (e) => {
+      const inputEl = e.target;
+      const files = inputEl.files ? Array.from(inputEl.files) : [];
+      inputEl.value = '';
+      if (files.length === 0) return;
+
+      const progWrap = $('cloud-inbox-progress');
+      const progLabel = $('cloud-inbox-progress-label');
+      const progPct = $('cloud-inbox-progress-pct');
+      const progFill = $('cloud-inbox-progress-fill');
+
+      inputEl.disabled = true;
+      if (progWrap) progWrap.hidden = false;
+      if (progLabel) progLabel.textContent = `Subiendo 0/${files.length}...`;
+      if (progPct) progPct.textContent = '0%';
+      if (progFill) progFill.style.width = '0%';
+
+      try {
+        const res = await global.ViajeCloud.uploadFilesToInbox(files, {
+          concurrency: 3,
+          onProgress: (info) => {
+            const done = info && Number.isFinite(info.done) ? info.done : 0;
+            const total = info && Number.isFinite(info.total) && info.total > 0 ? info.total : files.length;
+            const pct = Math.round((done / Math.max(1, total)) * 100);
+            if (progLabel) {
+              progLabel.textContent = `Subiendo ${done}/${total}${info && info.currentName ? ' · ' + info.currentName : ''}`;
+            }
+            if (progPct) progPct.textContent = `${pct}%`;
+            if (progFill) progFill.style.width = `${pct}%`;
+          }
+        });
+
+        await refreshCloudInboxStatus();
+
+        if (res.uploaded > 0) {
+          const failNote = res.failed > 0 ? ` (${res.failed} fallaron)` : '';
+          showToast(`${res.uploaded} archivo(s) subidos al buzón · El worker los procesará en ≤30 min o pulsa Procesar ahora${failNote}`, 5200);
+        } else if (res.failed > 0) {
+          showToast(`No se pudieron subir ${res.failed} archivo(s) al buzón`, 4500);
+        }
+      } catch (err) {
+        if (progWrap) progWrap.hidden = true;
+        showToast(err.message || 'Error al subir al buzón en la nube', 4500);
+      } finally {
+        inputEl.disabled = false;
+        setTimeout(() => {
+          if (progWrap) progWrap.hidden = true;
+        }, 1400);
+      }
+    });
+
+    $('btn-inbox-refresh-trip')?.addEventListener('click', () => {
+      syncCloudAction($('btn-inbox-refresh-trip'));
+    });
+
+    $('btn-inbox-trigger-worker')?.addEventListener('click', async () => {
+      const btn = $('btn-inbox-trigger-worker');
+      const cfg = global.ViajeCloud && typeof global.ViajeCloud.getWorkerConfig === 'function'
+        ? global.ViajeCloud.getWorkerConfig()
+        : null;
+      if (!cfg || !cfg.token) {
+        showToast('Configura el token opcional de GitHub en Ajustes → Nube para procesar al instante', 4500);
+        return;
+      }
+
+      const span = btn ? btn.querySelector('span') : null;
+      const origLabel = span ? span.textContent : 'Procesar ahora';
+      if (btn) btn.disabled = true;
+      if (span) span.textContent = 'Enviando...';
+
+      try {
+        const res = await global.ViajeCloud.triggerInboxWorker();
+        showToast(`Worker iniciado en ${res.owner}/${res.repo} · En ~1-2 min pulsa Sincronizar viaje`, 5200);
+      } catch (err) {
+        showToast(err.message || 'No se pudo iniciar el worker de GitHub Actions', 4500);
+      } finally {
+        if (btn) btn.disabled = false;
+        if (span) span.textContent = origLabel;
+      }
+    });
+
     $('btn-open-clock-from-upload').addEventListener('click', () => openClockCalibrator());
     $('btn-batch-temporal-match').addEventListener('click', () => runBatchTemporalMatch(false));
 
@@ -5529,9 +5781,11 @@
       e.target.value = '';
       if (!file) return;
       try {
+        const modeEl = document.querySelector('input[name="backup-import-mode"]:checked');
+        const mode = (modeEl && modeEl.value === 'replace') ? 'replace' : 'merge';
         const text = await file.text();
         const json = JSON.parse(text);
-        const loaded = await global.ViajeStorage.importBackupBundle(json);
+        const loaded = await global.ViajeStorage.importBackupBundle(json, { mode });
         state.trip = loaded.trip;
         if (state.trip && !Array.isArray(state.trip.itineraryRanges)) {
           state.trip.itineraryRanges = [];
@@ -5544,7 +5798,12 @@
         if (state.trip && state.trip.globeTheme) applyPalette(state.trip.globeTheme, false);
         refreshAllUI(true);
         closeModal('settings-modal');
-        showToast('Respaldo importado correctamente');
+        const ms = loaded._mergeStats;
+        if (mode === 'merge' && ms) {
+          showToast(`Fusión lista: +${ms.addedPhotos} foto(s), ${ms.skippedPhotos} omitida(s), +${ms.addedNotes} nota(s)`);
+        } else {
+          showToast('Respaldo importado correctamente');
+        }
       } catch (err) {
         showToast('Error al importar respaldo JSON');
       }
@@ -5566,6 +5825,7 @@
           anonKey: $('cloud-anon-key').value.trim()
         });
         refreshCloudSettingsUI();
+        refreshCloudInboxStatus();
         showToast('Configuración de Supabase guardada');
       } catch (err) {
         showToast(err.message || 'Configuración inválida');
@@ -5577,6 +5837,7 @@
       $('cloud-url').value = '';
       $('cloud-anon-key').value = '';
       refreshCloudSettingsUI();
+      refreshCloudInboxStatus();
       showToast('Configuración de Supabase borrada');
     });
 
@@ -5584,6 +5845,7 @@
       try {
         await global.ViajeCloud.signIn($('cloud-email').value, $('cloud-password').value);
         await refreshCloudSettingsUI();
+        await refreshCloudInboxStatus();
         showToast('Sesión iniciada en Supabase');
       } catch (err) {
         showToast(err.message || 'Error al iniciar sesión');
@@ -5594,6 +5856,7 @@
       try {
         await global.ViajeCloud.signUp($('cloud-email').value, $('cloud-password').value);
         await refreshCloudSettingsUI();
+        await refreshCloudInboxStatus();
         showToast('Cuenta creada. Revisa tu correo si requiere confirmación.');
       } catch (err) {
         showToast(err.message || 'Error al crear cuenta');
@@ -5604,32 +5867,36 @@
       try {
         await global.ViajeCloud.signOut();
         await refreshCloudSettingsUI();
+        await refreshCloudInboxStatus();
         showToast('Sesión cerrada');
       } catch (err) {
         showToast(err.message || 'Error al cerrar sesión');
       }
     });
 
-    $('btn-cloud-sync').addEventListener('click', async () => {
+    $('btn-cloud-sync').addEventListener('click', () => {
+      syncCloudAction($('btn-cloud-sync'));
+    });
+
+    $('btn-gh-worker-save')?.addEventListener('click', () => {
       try {
-        await ensureTripRecord();
-        showToast('Sincronizando con Supabase...');
-        const stats = await global.ViajeCloud.syncBidirectional(global.ViajeStorage);
-        const reloaded = await global.ViajeStorage.loadAll();
-        state.trip = reloaded.trip;
-        if (state.trip && !Array.isArray(state.trip.itineraryRanges)) {
-          state.trip.itineraryRanges = [];
-        }
-        state.stopOverrides = reloaded.stopOverrides || {};
-        state.photos = reloaded.photos || [];
-        state.notes = reloaded.notes || [];
-        await hydrateAllPhotoUrlsFromStorage();
-        refreshAllUI(false);
-        await refreshCloudSettingsUI();
-        showToast(`Sincronizado (${stats.pushed.photos + stats.pushed.notes} subidos, ${stats.pulled.photos + stats.pulled.notes} descargados)`);
+        global.ViajeCloud.saveWorkerConfig({
+          owner: $('gh-worker-owner').value.trim(),
+          repo: $('gh-worker-repo').value.trim(),
+          workflow: $('gh-worker-workflow').value.trim(),
+          token: $('gh-worker-token').value.trim()
+        });
+        refreshCloudSettingsUI();
+        showToast('Configuración de GitHub Actions guardada');
       } catch (err) {
-        showToast(err.message || 'Error al sincronizar con Supabase');
+        showToast(err.message || 'Revisa los datos del worker');
       }
+    });
+
+    $('btn-gh-worker-clear')?.addEventListener('click', () => {
+      global.ViajeCloud.clearWorkerConfig();
+      refreshCloudSettingsUI();
+      showToast('Configuración de GitHub Actions borrada');
     });
 
     $('cloud-public-toggle').addEventListener('change', async (e) => {

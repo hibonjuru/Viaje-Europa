@@ -741,48 +741,176 @@
     };
   }
 
-  async function importBackupBundle(jsonObj) {
+  async function importBackupBundle(jsonObj, opts) {
     var data = typeof jsonObj === 'string' ? JSON.parse(jsonObj) : jsonObj;
     if (!data || typeof data !== 'object') {
       throw new TypeError('Invalid backup bundle JSON.');
     }
 
-    await clearAll();
-
-    if (data.trip) {
-      await saveTrip(data.trip);
-    }
-    if (data.stopOverrides && typeof data.stopOverrides === 'object') {
-      await saveStopOverrides(data.stopOverrides);
-    }
-    if (data.cameraClockOffsets && typeof data.cameraClockOffsets === 'object') {
-      await saveCameraClockOffsets(data.cameraClockOffsets);
-    }
-
+    var mode = (opts && opts.mode === 'merge') ? 'merge' : 'replace';
     var blobsMap = data.photoBlobs || data.blobs || {};
     var photos = Array.isArray(data.photos) ? data.photos : [];
-    for (var i = 0; i < photos.length; i++) {
-      var photo = photos[i];
-      if (!photo || !photo.id) continue;
-      var bEntry = blobsMap[photo.id] || null;
-      var blobs = null;
-      if (bEntry) {
-        blobs = {
-          thumbBlob: bEntry.thumbDataUrl ? dataUrlToBlob(bEntry.thumbDataUrl) : null,
-          fullBlob: bEntry.fullDataUrl ? dataUrlToBlob(bEntry.fullDataUrl) : null
-        };
-      }
-      await putPhoto(photo, blobs);
-    }
-
     var notes = Array.isArray(data.notes) ? data.notes : [];
-    for (var n = 0; n < notes.length; n++) {
-      var note = notes[n];
-      if (!note || !note.id) continue;
-      await putNote(note);
+
+    var addedPhotos = 0;
+    var skippedPhotos = 0;
+    var addedNotes = 0;
+    var skippedNotes = 0;
+
+    function extractBlobs(photoId) {
+      var bEntry = blobsMap[photoId] || null;
+      if (!bEntry) return null;
+      return {
+        thumbBlob: bEntry.thumbDataUrl ? dataUrlToBlob(bEntry.thumbDataUrl) : null,
+        fullBlob: bEntry.fullDataUrl ? dataUrlToBlob(bEntry.fullDataUrl) : null
+      };
     }
 
-    return loadAll();
+    if (mode === 'merge') {
+      var existing = await loadAll();
+
+      if (!existing.trip && data.trip) {
+        await saveTrip(data.trip);
+      } else if (existing.trip && data.trip) {
+        var existingRanges = Array.isArray(existing.trip.itineraryRanges)
+          ? existing.trip.itineraryRanges.slice()
+          : [];
+        var incomingRanges = Array.isArray(data.trip.itineraryRanges)
+          ? data.trip.itineraryRanges
+          : [];
+        if (incomingRanges.length > 0) {
+          var seenRangeIds = new Set();
+          for (var rIdx = 0; rIdx < existingRanges.length; rIdx++) {
+            if (existingRanges[rIdx] && existingRanges[rIdx].id != null) {
+              seenRangeIds.add(String(existingRanges[rIdx].id));
+            }
+          }
+          var mergedAnyRange = false;
+          for (var irIdx = 0; irIdx < incomingRanges.length; irIdx++) {
+            var incRange = incomingRanges[irIdx];
+            if (!incRange) continue;
+            var rid = incRange.id != null ? String(incRange.id) : '';
+            if (rid && seenRangeIds.has(rid)) continue;
+            if (rid) seenRangeIds.add(rid);
+            existingRanges.push(incRange);
+            mergedAnyRange = true;
+          }
+          if (mergedAnyRange) {
+            var mergedTrip = Object.assign({}, existing.trip, {
+              itineraryRanges: existingRanges,
+              updatedAt: new Date().toISOString()
+            });
+            await saveTrip(mergedTrip);
+          }
+        }
+      }
+
+      if (
+        data.stopOverrides &&
+        typeof data.stopOverrides === 'object' &&
+        Object.keys(data.stopOverrides).length > 0
+      ) {
+        await saveStopOverrides(Object.assign({}, existing.stopOverrides || {}, data.stopOverrides));
+      }
+
+      if (
+        data.cameraClockOffsets &&
+        typeof data.cameraClockOffsets === 'object' &&
+        Object.keys(data.cameraClockOffsets).length > 0
+      ) {
+        await saveCameraClockOffsets(Object.assign({}, existing.cameraClockOffsets || {}, data.cameraClockOffsets));
+      }
+
+      var existingPhotos = Array.isArray(existing.photos) ? existing.photos : [];
+      var existingPhotoById = new Map();
+      var existingFingerprints = new Set();
+      for (var ep = 0; ep < existingPhotos.length; ep++) {
+        var exP = existingPhotos[ep];
+        if (!exP || !exP.id) continue;
+        existingPhotoById.set(exP.id, exP);
+        var exFp = (exP.fingerprint !== undefined && exP.fingerprint !== null)
+          ? String(exP.fingerprint).trim()
+          : '';
+        if (exFp) existingFingerprints.add(exFp);
+      }
+
+      for (var i = 0; i < photos.length; i++) {
+        var photo = photos[i];
+        if (!photo || !photo.id) continue;
+        var localExisting = existingPhotoById.get(photo.id) || null;
+        if (localExisting) {
+          skippedPhotos++;
+          continue;
+        }
+        var fp = (photo.fingerprint !== undefined && photo.fingerprint !== null)
+          ? String(photo.fingerprint).trim()
+          : '';
+        if (fp && existingFingerprints.has(fp)) {
+          skippedPhotos++;
+          continue;
+        }
+        await putPhoto(photo, extractBlobs(photo.id));
+        existingPhotoById.set(photo.id, photo);
+        if (fp) existingFingerprints.add(fp);
+        addedPhotos++;
+      }
+
+      var existingNotes = Array.isArray(existing.notes) ? existing.notes : [];
+      var existingNoteIds = new Set();
+      for (var en = 0; en < existingNotes.length; en++) {
+        if (existingNotes[en] && existingNotes[en].id) {
+          existingNoteIds.add(existingNotes[en].id);
+        }
+      }
+
+      for (var n = 0; n < notes.length; n++) {
+        var note = notes[n];
+        if (!note || !note.id) continue;
+        if (existingNoteIds.has(note.id)) {
+          skippedNotes++;
+          continue;
+        }
+        await putNote(note);
+        existingNoteIds.add(note.id);
+        addedNotes++;
+      }
+    } else {
+      await clearAll();
+
+      if (data.trip) {
+        await saveTrip(data.trip);
+      }
+      if (data.stopOverrides && typeof data.stopOverrides === 'object') {
+        await saveStopOverrides(data.stopOverrides);
+      }
+      if (data.cameraClockOffsets && typeof data.cameraClockOffsets === 'object') {
+        await saveCameraClockOffsets(data.cameraClockOffsets);
+      }
+
+      for (var ri = 0; ri < photos.length; ri++) {
+        var rPhoto = photos[ri];
+        if (!rPhoto || !rPhoto.id) continue;
+        await putPhoto(rPhoto, extractBlobs(rPhoto.id));
+        addedPhotos++;
+      }
+
+      for (var rn = 0; rn < notes.length; rn++) {
+        var rNote = notes[rn];
+        if (!rNote || !rNote.id) continue;
+        await putNote(rNote);
+        addedNotes++;
+      }
+    }
+
+    var result = await loadAll();
+    result._mergeStats = {
+      mode: mode,
+      addedPhotos: addedPhotos,
+      skippedPhotos: skippedPhotos,
+      addedNotes: addedNotes,
+      skippedNotes: skippedNotes
+    };
+    return result;
   }
 
   async function tryLoadStaticSharedTrip(options) {

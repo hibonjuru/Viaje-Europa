@@ -1,7 +1,7 @@
 /* ==========================================================================
-   Viaje Europa · Optional Supabase JS v2 Cloud Sync & Public Read-Only Share
+   Viaje Europa · Optional Supabase JS v2 Cloud Sync, Inbox Upload & Worker Trigger
    Global API: globalThis.ViajeCloud
-   Mirrors notas-utalca/cloud.js patterns.
+   Aligned 100% with supabase/schema.sql (viaje_* isolated schema).
    Dependencies (optional/global): supabase (v2 UMD), ViajeEngine
    ========================================================================== */
 
@@ -9,7 +9,39 @@
   'use strict';
 
   var CONFIG_KEY = 'viaje_europa_supabase_cfg';
+  var WORKER_CONFIG_KEY = 'viaje_europa_gh_worker_cfg';
   var DEFAULT_BUCKET = 'trip-photos';
+
+  var TABLES = {
+    TRIPS: 'viaje_trips',
+    PHOTOS: 'viaje_photos',
+    NOTES: 'viaje_notes'
+  };
+
+  var DEFAULT_WORKER_CFG = {
+    owner: 'hibonjuru',
+    repo: 'Viaje-Europa',
+    workflow: 'process-inbox.yml',
+    ref: 'main'
+  };
+
+  var MANUAL_LOCK_LOCATION_FIELDS = [
+    'lat',
+    'lng',
+    'city',
+    'placeName',
+    'subPlace',
+    'region',
+    'country',
+    'countryCode',
+    'code',
+    'flag',
+    'placeLabel',
+    'locationSource',
+    'locationConfirmed',
+    'manualLock',
+    'rangeId'
+  ];
 
   var client = null;
   var initError = null;
@@ -37,6 +69,16 @@
       return true;
     } catch (_err) {
       return false;
+    }
+  }
+
+  function removeStorageKey(key) {
+    try {
+      if (root.localStorage) {
+        root.localStorage.removeItem(key);
+      }
+    } catch (_err) {
+      /* noop */
     }
   }
 
@@ -85,15 +127,46 @@
   }
 
   function clearConfig() {
-    try {
-      if (root.localStorage) {
-        root.localStorage.removeItem(CONFIG_KEY);
-      }
-    } catch (_err) {
-      /* noop */
-    }
+    removeStorageKey(CONFIG_KEY);
     client = null;
     initError = null;
+  }
+
+  function getWorkerConfig() {
+    var stored = readJSON(WORKER_CONFIG_KEY, null) || {};
+    return {
+      owner: String(stored.owner || DEFAULT_WORKER_CFG.owner).trim() || DEFAULT_WORKER_CFG.owner,
+      repo: String(stored.repo || DEFAULT_WORKER_CFG.repo).trim() || DEFAULT_WORKER_CFG.repo,
+      workflow: String(stored.workflow || DEFAULT_WORKER_CFG.workflow).trim() || DEFAULT_WORKER_CFG.workflow,
+      token: String(stored.token || '').trim(),
+      ref: String(stored.ref || DEFAULT_WORKER_CFG.ref).trim() || DEFAULT_WORKER_CFG.ref
+    };
+  }
+
+  function saveWorkerConfig(rawCfg) {
+    var input = rawCfg && typeof rawCfg === 'object' ? rawCfg : {};
+    var cfg = {
+      owner: String(input.owner || DEFAULT_WORKER_CFG.owner).trim() || DEFAULT_WORKER_CFG.owner,
+      repo: String(input.repo || DEFAULT_WORKER_CFG.repo).trim() || DEFAULT_WORKER_CFG.repo,
+      workflow: String(input.workflow || DEFAULT_WORKER_CFG.workflow).trim() || DEFAULT_WORKER_CFG.workflow,
+      token: String(input.token || '').trim(),
+      ref: String(input.ref || DEFAULT_WORKER_CFG.ref).trim() || DEFAULT_WORKER_CFG.ref
+    };
+
+    if (!cfg.owner || !cfg.repo || !cfg.workflow) {
+      throw userError('Revisa owner, repo y nombre de workflow de GitHub Actions.');
+    }
+    if (!cfg.token) {
+      throw userError('Ingresa un Personal Access Token (PAT) de GitHub con permiso Actions.');
+    }
+    if (!writeJSON(WORKER_CONFIG_KEY, cfg)) {
+      throw userError('No se pudo guardar la configuración del worker de GitHub en localStorage.');
+    }
+    return cfg;
+  }
+
+  function clearWorkerConfig() {
+    removeStorageKey(WORKER_CONFIG_KEY);
   }
 
   function initClient() {
@@ -234,11 +307,22 @@
     return '?share=' + encodeURIComponent(shareToken);
   }
 
+  function packTripSettings(trip) {
+    var copy = trip && typeof trip === 'object' ? Object.assign({}, trip) : {};
+    delete copy.geminiApiKey;
+    delete copy.apiKey;
+    delete copy.editKey;
+    delete copy.userId;
+    delete copy.email;
+    return copy;
+  }
+
   function unpackTripRow(row) {
     if (!row) return null;
-    var base = row.payload && typeof row.payload === 'object' ? Object.assign({}, row.payload) : {};
+    var base = row.settings && typeof row.settings === 'object' ? Object.assign({}, row.settings) : {};
     base.id = row.id || base.id;
     base.title = row.title || base.title || 'Viaje a Europa';
+    base.subtitle = row.subtitle !== undefined && row.subtitle !== null ? row.subtitle : (base.subtitle || '');
     base.isPublic = Boolean(row.is_public);
     base.shareToken = row.share_token || base.shareToken || null;
     base.updatedAt = row.updated_at || base.updatedAt || new Date().toISOString();
@@ -247,31 +331,69 @@
 
   function unpackPhotoRow(row) {
     if (!row) return null;
-    var base = row.payload && typeof row.payload === 'object' ? Object.assign({}, row.payload) : {};
+    var base = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : {};
     base.id = row.id || base.id;
     base.tripId = row.trip_id || base.tripId || null;
     base.thumbPath = row.thumb_path || base.thumbPath || null;
     base.fullPath = row.full_path || base.fullPath || null;
-    base.takenAt = row.taken_at || base.takenAt || null;
     base.updatedAt = row.updated_at || base.updatedAt || new Date().toISOString();
+    base.deletedAt = row.deleted_at || base.deletedAt || null;
     return base;
   }
 
   function unpackNoteRow(row) {
     if (!row) return null;
-    var base = row.payload && typeof row.payload === 'object' ? Object.assign({}, row.payload) : {};
+    var base = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : {};
     base.id = row.id || base.id;
     base.tripId = row.trip_id || base.tripId || null;
-    base.isPrivate = Boolean(row.is_private || base.isPrivate || base.private);
+    base.isPrivate = Boolean(base.isPrivate || base.private);
     base.updatedAt = row.updated_at || base.updatedAt || new Date().toISOString();
+    base.deletedAt = row.deleted_at || base.deletedAt || null;
     return base;
+  }
+
+  function preserveManualLockLocation(localPhoto, remotePhoto) {
+    if (!localPhoto || localPhoto.manualLock !== true || !remotePhoto || remotePhoto.manualLock === true) {
+      return remotePhoto;
+    }
+    var merged = Object.assign({}, remotePhoto);
+    for (var i = 0; i < MANUAL_LOCK_LOCATION_FIELDS.length; i++) {
+      var field = MANUAL_LOCK_LOCATION_FIELDS[i];
+      if (Object.prototype.hasOwnProperty.call(localPhoto, field) && localPhoto[field] !== undefined) {
+        merged[field] = localPhoto[field];
+      } else {
+        delete merged[field];
+      }
+    }
+    merged.manualLock = true;
+    return merged;
+  }
+
+  function detectImageExt(blob, fallbackExt) {
+    var mime = blob && blob.type ? String(blob.type).toLowerCase() : '';
+    if (mime.indexOf('webp') !== -1) return 'webp';
+    if (mime.indexOf('png') !== -1) return 'png';
+    if (mime.indexOf('avif') !== -1) return 'avif';
+    if (mime.indexOf('jpeg') !== -1 || mime.indexOf('jpg') !== -1) return 'jpg';
+    return fallbackExt || 'jpg';
+  }
+
+  function resolveUploadPath(userId, photoId, kind, existingPath, blob) {
+    if (existingPath && /\.webp$/i.test(existingPath)) {
+      return existingPath;
+    }
+    var ext = detectImageExt(blob, 'jpg');
+    return userId + '/' + photoId + '_' + kind + '.' + ext;
   }
 
   async function uploadBlobIfPresent(sb, bucket, path, blob) {
     if (!blob) return false;
+    var contentType = blob && blob.type
+      ? String(blob.type)
+      : (/\.webp$/i.test(path) ? 'image/webp' : 'image/jpeg');
     var res = await sb.storage.from(bucket).upload(path, blob, {
       upsert: true,
-      contentType: blob.type || 'image/jpeg'
+      contentType: contentType
     });
     if (res && res.error) throw res.error;
     return true;
@@ -290,16 +412,57 @@
     return null;
   }
 
+  async function runWithConcurrency(items, concurrency, workerFn) {
+    var list = Array.isArray(items) ? items : [];
+    var limit = Math.max(1, Number(concurrency) || 3);
+    var results = new Array(list.length);
+    var cursor = 0;
+
+    async function next() {
+      while (cursor < list.length) {
+        var idx = cursor++;
+        results[idx] = await workerFn(list[idx], idx);
+      }
+    }
+
+    var runners = [];
+    var runnerCount = Math.min(limit, list.length);
+    for (var i = 0; i < runnerCount; i++) {
+      runners.push(next());
+    }
+    await Promise.all(runners);
+    return results;
+  }
+
   /**
    * Bidirectional sync between IndexedDB (storageApi) and Supabase Postgres + Storage.
-   * Uploads local trip, photos, notes & compressed blobs to bucket:
-   *   trip-photos/<userId>/<photoId>_{thumb|full}.jpg
-   * Pulls remote records newer than local updatedAt and downloads missing blobs into IndexedDB.
+   * Options:
+   * - skipFullDownload (boolean, default true): when true, pulls only thumbBlob for remote photos;
+   *   fullBlob is fetched lazily via downloadPhotoFullBlob(photo). Set explicitly to false to pull both.
+   * - onProgress({ phase, message, done, total })
    */
-  async function syncBidirectional(storageApi) {
+  async function syncBidirectional(storageApi, opts) {
     if (!storageApi) {
       throw new TypeError('storageApi is required for syncBidirectional.');
     }
+    var options = opts || {};
+    var skipFullDownload = options.skipFullDownload !== false;
+    var onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+
+    function emitProgress(phase, message, done, total) {
+      if (!onProgress) return;
+      try {
+        onProgress({
+          phase: phase,
+          message: message,
+          done: Number.isFinite(done) ? done : 0,
+          total: Number.isFinite(total) ? total : 0
+        });
+      } catch (_err) {
+        /* ignore progress listener errors */
+      }
+    }
+
     var sb = requireClient();
     var sess = await getSession();
     if (!sess || !sess.userId) {
@@ -309,6 +472,8 @@
     var cfg = getConfig();
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
     var userId = sess.userId;
+
+    emitProgress('init', 'Leyendo estado local...', 0, 1);
     var localState = await storageApi.loadAll();
 
     var stats = {
@@ -318,12 +483,13 @@
       pulled: { trips: 0, photos: 0, blobs: 0, notes: 0 }
     };
 
-    // 1. Sync Trip
+    // 1. Sync Trip (+ stop_overrides & camera_clock_offsets)
+    emitProgress('trip', 'Sincronizando viaje y ajustes...', 0, 1);
     var localTrip = localState.trip;
     var remoteTripsRes = await sb
-      .from('trips')
+      .from(TABLES.TRIPS)
       .select('*')
-      .eq('user_id', userId)
+      .eq('owner_id', userId)
       .order('updated_at', { ascending: false })
       .limit(1);
     if (remoteTripsRes.error) throw remoteTripsRes.error;
@@ -333,15 +499,17 @@
     if (localTrip && (!remoteTripRow || parseTimeMs(localTrip.updatedAt) >= parseTimeMs(remoteTripRow.updated_at))) {
       var tripUpsert = {
         id: localTrip.id,
-        user_id: userId,
+        owner_id: userId,
         title: localTrip.title || 'Viaje a Europa',
-        payload: localTrip,
+        subtitle: localTrip.subtitle || '',
+        settings: packTripSettings(localTrip),
         stop_overrides: localState.stopOverrides || {},
+        camera_clock_offsets: localState.cameraClockOffsets || {},
         is_public: Boolean(localTrip.isPublic),
         share_token: localTrip.shareToken || null,
         updated_at: localTrip.updatedAt || new Date().toISOString()
       };
-      var tUpRes = await sb.from('trips').upsert(tripUpsert, { onConflict: 'id' });
+      var tUpRes = await sb.from(TABLES.TRIPS).upsert(tripUpsert, { onConflict: 'id' });
       if (tUpRes.error) throw tUpRes.error;
       stats.pushed.trips++;
       activeTripId = localTrip.id;
@@ -351,13 +519,21 @@
       if (remoteTripRow.stop_overrides && typeof remoteTripRow.stop_overrides === 'object') {
         await storageApi.saveStopOverrides(remoteTripRow.stop_overrides);
       }
+      if (
+        remoteTripRow.camera_clock_offsets &&
+        typeof remoteTripRow.camera_clock_offsets === 'object' &&
+        typeof storageApi.saveCameraClockOffsets === 'function'
+      ) {
+        await storageApi.saveCameraClockOffsets(remoteTripRow.camera_clock_offsets);
+      }
       localTrip = unpackedTrip;
       activeTripId = unpackedTrip.id;
       stats.pulled.trips++;
     }
+    emitProgress('trip', 'Viaje sincronizado', 1, 1);
 
     // 2. Sync Photos & Blobs
-    var remotePhotosQuery = sb.from('photos').select('*').eq('user_id', userId);
+    var remotePhotosQuery = sb.from(TABLES.PHOTOS).select('*').eq('owner_id', userId);
     if (activeTripId) {
       remotePhotosQuery = remotePhotosQuery.eq('trip_id', activeTripId);
     }
@@ -379,88 +555,123 @@
     }
 
     // Push local photos newer than remote (or absent remotely)
+    var photosToPush = [];
     for (var i = 0; i < localPhotos.length; i++) {
-      var photo = localPhotos[i];
-      if (!photo || !photo.id) continue;
-      var remoteRow = remotePhotoMap.get(photo.id);
-      var localTs = parseTimeMs(photo.updatedAt);
-      var remoteTs = remoteRow ? parseTimeMs(remoteRow.updated_at) : 0;
+      var candidate = localPhotos[i];
+      if (!candidate || !candidate.id) continue;
+      var remRow = remotePhotoMap.get(candidate.id);
+      var localTs = parseTimeMs(candidate.updatedAt);
+      var remoteTs = remRow ? parseTimeMs(remRow.updated_at) : 0;
+      if (!remRow || localTs > remoteTs) {
+        photosToPush.push({ photo: candidate, remoteRow: remRow });
+      }
+    }
 
-      if (!remoteRow || localTs > remoteTs) {
-        var thumbPath = userId + '/' + photo.id + '_thumb.jpg';
-        var fullPath = userId + '/' + photo.id + '_full.jpg';
+    for (var pi = 0; pi < photosToPush.length; pi++) {
+      var pushEntry = photosToPush[pi];
+      var photo = pushEntry.photo;
+      var remoteRow = pushEntry.remoteRow;
+      emitProgress('push_photos', 'Subiendo fotos (' + (pi + 1) + '/' + photosToPush.length + ')...', pi, photosToPush.length);
+
+      var isDeleted = Boolean(photo.deletedAt);
+      var thumbPath = photo.thumbPath || (remoteRow && remoteRow.thumb_path) || null;
+      var fullPath = photo.fullPath || (remoteRow && remoteRow.full_path) || null;
+
+      if (!isDeleted) {
         var blobs = await storageApi.getPhotoBlobs(photo.id);
-
         if (blobs && blobs.thumbBlob) {
+          thumbPath = resolveUploadPath(userId, photo.id, 'thumb', photo.thumbPath, blobs.thumbBlob);
           await uploadBlobIfPresent(sb, bucket, thumbPath, blobs.thumbBlob);
           stats.pushed.blobs++;
-        } else {
-          thumbPath = photo.thumbPath || (remoteRow && remoteRow.thumb_path) || null;
         }
-
         if (blobs && blobs.fullBlob) {
+          fullPath = resolveUploadPath(userId, photo.id, 'full', photo.fullPath, blobs.fullBlob);
           await uploadBlobIfPresent(sb, bucket, fullPath, blobs.fullBlob);
           stats.pushed.blobs++;
-        } else {
-          fullPath = photo.fullPath || (remoteRow && remoteRow.full_path) || null;
         }
-
-        var cleanPayload = Object.assign({}, photo, {
-          tripId: photo.tripId || activeTripId,
-          thumbPath: thumbPath,
-          fullPath: fullPath
-        });
-        var photoUpsert = {
-          id: photo.id,
-          user_id: userId,
-          trip_id: photo.tripId || activeTripId,
-          payload: cleanPayload,
-          thumb_path: thumbPath,
-          full_path: fullPath,
-          taken_at: photo.takenAt || null,
-          updated_at: photo.updatedAt || new Date().toISOString()
-        };
-        var pUpRes = await sb.from('photos').upsert(photoUpsert, { onConflict: 'id' });
-        if (pUpRes.error) throw pUpRes.error;
-        stats.pushed.photos++;
       }
+
+      var cleanData = Object.assign({}, photo, {
+        tripId: photo.tripId || activeTripId,
+        thumbPath: thumbPath,
+        fullPath: fullPath,
+        deletedAt: photo.deletedAt || null
+      });
+      var photoUpsert = {
+        id: photo.id,
+        owner_id: userId,
+        trip_id: photo.tripId || activeTripId,
+        data: cleanData,
+        thumb_path: thumbPath,
+        full_path: fullPath,
+        updated_at: photo.updatedAt || new Date().toISOString(),
+        deleted_at: photo.deletedAt || null
+      };
+      var pUpRes = await sb.from(TABLES.PHOTOS).upsert(photoUpsert, { onConflict: 'id' });
+      if (pUpRes.error) throw pUpRes.error;
+      stats.pushed.photos++;
+      emitProgress('push_photos', 'Subiendo fotos (' + (pi + 1) + '/' + photosToPush.length + ')...', pi + 1, photosToPush.length);
     }
 
     // Pull remote photos newer than local, or backfill missing blobs locally
     for (var j = 0; j < remotePhotoRows.length; j++) {
       var rPhotoRow = remotePhotoRows[j];
+      emitProgress('pull_photos', 'Descargando fotos (' + (j + 1) + '/' + remotePhotoRows.length + ')...', j, remotePhotoRows.length);
+
       var existingLocal = localPhotoMap.get(rPhotoRow.id);
       var rTs = parseTimeMs(rPhotoRow.updated_at);
       var lTs = existingLocal ? parseTimeMs(existingLocal.updatedAt) : 0;
+      var remoteIsNewer = !existingLocal || rTs > lTs;
+      var remoteDeleted = Boolean(rPhotoRow.deleted_at);
+
+      if (remoteDeleted) {
+        if (remoteIsNewer) {
+          var deletedPhoto = unpackPhotoRow(rPhotoRow);
+          deletedPhoto = preserveManualLockLocation(existingLocal, deletedPhoto);
+          await storageApi.putPhoto(deletedPhoto, null);
+          stats.pulled.photos++;
+        }
+        continue;
+      }
+
       var localBlobs = existingLocal ? await storageApi.getPhotoBlobs(rPhotoRow.id) : null;
       var missingThumb = !(localBlobs && localBlobs.thumbBlob);
       var missingFull = !(localBlobs && localBlobs.fullBlob);
+      var needsThumbDownload = Boolean(missingThumb && rPhotoRow.thumb_path);
+      var needsFullDownload = Boolean(!skipFullDownload && missingFull && rPhotoRow.full_path);
 
-      if (!existingLocal || rTs > lTs || (missingThumb && rPhotoRow.thumb_path) || (missingFull && rPhotoRow.full_path)) {
+      if (remoteIsNewer || needsThumbDownload || needsFullDownload) {
         var unpackedPhoto = unpackPhotoRow(rPhotoRow);
-        var downloadedThumb = (missingThumb && rPhotoRow.thumb_path)
+        unpackedPhoto = preserveManualLockLocation(existingLocal, unpackedPhoto);
+
+        var downloadedThumb = needsThumbDownload
           ? await downloadBlobSafe(sb, bucket, rPhotoRow.thumb_path)
           : (localBlobs ? localBlobs.thumbBlob : null);
-        var downloadedFull = (missingFull && rPhotoRow.full_path)
+        var downloadedFull = needsFullDownload
           ? await downloadBlobSafe(sb, bucket, rPhotoRow.full_path)
           : (localBlobs ? localBlobs.fullBlob : null);
 
-        if (downloadedThumb && missingThumb) stats.pulled.blobs++;
-        if (downloadedFull && missingFull) stats.pulled.blobs++;
+        if (downloadedThumb && needsThumbDownload) stats.pulled.blobs++;
+        if (downloadedFull && needsFullDownload) stats.pulled.blobs++;
 
-        var photoToStore = (!existingLocal || rTs > lTs) ? unpackedPhoto : existingLocal;
-        await storageApi.putPhoto(photoToStore, {
-          thumbBlob: downloadedThumb || null,
-          fullBlob: downloadedFull || null
-        });
-        if (!existingLocal || rTs > lTs) {
+        var photoToStore = remoteIsNewer ? unpackedPhoto : existingLocal;
+        var blobPayload = (downloadedThumb || downloadedFull)
+          ? {
+              thumbBlob: downloadedThumb || null,
+              fullBlob: downloadedFull || null
+            }
+          : null;
+
+        await storageApi.putPhoto(photoToStore, blobPayload);
+        if (remoteIsNewer) {
           stats.pulled.photos++;
         }
       }
+      emitProgress('pull_photos', 'Descargando fotos (' + (j + 1) + '/' + remotePhotoRows.length + ')...', j + 1, remotePhotoRows.length);
     }
 
     // 3. Sync Notes
-    var remoteNotesQuery = sb.from('notes').select('*').eq('user_id', userId);
+    var remoteNotesQuery = sb.from(TABLES.NOTES).select('*').eq('owner_id', userId);
     if (activeTripId) {
       remoteNotesQuery = remoteNotesQuery.eq('trip_id', activeTripId);
     }
@@ -479,35 +690,293 @@
       localNoteMap.set(localNotes[lnIdx].id, localNotes[lnIdx]);
     }
 
+    var totalNotesWork = localNotes.length + remoteNoteRows.length;
+    var notesDone = 0;
+    if (totalNotesWork > 0) {
+      emitProgress('notes', 'Sincronizando notas...', 0, totalNotesWork);
+    }
+
     for (var ni = 0; ni < localNotes.length; ni++) {
       var note = localNotes[ni];
+      notesDone++;
       if (!note || !note.id) continue;
       var remNote = remoteNoteMap.get(note.id);
       if (!remNote || parseTimeMs(note.updatedAt) > parseTimeMs(remNote.updated_at)) {
+        var noteData = Object.assign({}, note, {
+          tripId: note.tripId || activeTripId,
+          deletedAt: note.deletedAt || null
+        });
         var noteUpsert = {
           id: note.id,
-          user_id: userId,
+          owner_id: userId,
           trip_id: note.tripId || activeTripId,
-          payload: Object.assign({}, note, { tripId: note.tripId || activeTripId }),
-          is_private: Boolean(note.isPrivate || note.private),
-          updated_at: note.updatedAt || new Date().toISOString()
+          data: noteData,
+          updated_at: note.updatedAt || new Date().toISOString(),
+          deleted_at: note.deletedAt || null
         };
-        var nUpRes = await sb.from('notes').upsert(noteUpsert, { onConflict: 'id' });
+        var nUpRes = await sb.from(TABLES.NOTES).upsert(noteUpsert, { onConflict: 'id' });
         if (nUpRes.error) throw nUpRes.error;
         stats.pushed.notes++;
       }
+      emitProgress('notes', 'Sincronizando notas...', notesDone, totalNotesWork);
     }
 
     for (var nj = 0; nj < remoteNoteRows.length; nj++) {
       var rNoteRow = remoteNoteRows[nj];
+      notesDone++;
       var lNote = localNoteMap.get(rNoteRow.id);
       if (!lNote || parseTimeMs(rNoteRow.updated_at) > parseTimeMs(lNote.updatedAt)) {
         await storageApi.putNote(unpackNoteRow(rNoteRow));
         stats.pulled.notes++;
       }
+      emitProgress('notes', 'Sincronizando notas...', notesDone, totalNotesWork);
     }
 
+    emitProgress('done', 'Sincronización completada', 1, 1);
     return stats;
+  }
+
+  /**
+   * Downloads a photo's full-resolution Blob from Supabase Storage (works for both owner and public shared trips via RLS).
+   */
+  async function downloadPhotoFullBlob(photo) {
+    var path = typeof photo === 'string'
+      ? photo
+      : (photo && (photo.fullPath || photo.full_path));
+    if (!path) return null;
+    var sb = requireClient();
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    return downloadBlobSafe(sb, bucket, path);
+  }
+
+  function sanitizeInboxFileName(name, index) {
+    var base = String(name || '').split(/[\\/]/).pop() || ('file_' + index);
+    var cleaned = base
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (!cleaned) cleaned = 'file_' + index;
+    if (cleaned.length > 120) {
+      var dot = cleaned.lastIndexOf('.');
+      if (dot > 0 && cleaned.length - dot <= 12) {
+        cleaned = cleaned.slice(0, 120 - (cleaned.length - dot)) + cleaned.slice(dot);
+      } else {
+        cleaned = cleaned.slice(0, 120);
+      }
+    }
+    return cleaned;
+  }
+
+  /**
+   * Uploads raw files untouched (no canvas/compression) to inbox/<userId>/<timestamp>_<index>_<safeName>.
+   */
+  async function uploadFilesToInbox(fileList, opts) {
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para subir archivos al buzón.');
+    }
+
+    var options = opts || {};
+    var concurrency = Math.max(1, Number(options.concurrency) || 3);
+    var onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+    var files = fileList ? Array.prototype.slice.call(fileList).filter(Boolean) : [];
+
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    var userId = sess.userId;
+    var batchTs = Date.now();
+
+    var total = files.length;
+    var done = 0;
+    var uploaded = 0;
+    var failed = 0;
+    var paths = [];
+    var errors = [];
+
+    if (total === 0) {
+      return { uploaded: 0, failed: 0, paths: [], errors: [] };
+    }
+
+    var indexed = files.map(function (file, idx) {
+      return { file: file, idx: idx };
+    });
+
+    await runWithConcurrency(indexed, concurrency, async function (entry) {
+      var file = entry.file;
+      var idx = entry.idx;
+      var rawName = (file && file.name) ? String(file.name) : ('archivo_' + idx);
+      var safeName = sanitizeInboxFileName(rawName, idx);
+      var path = 'inbox/' + userId + '/' + batchTs + '_' + idx + '_' + safeName;
+
+      try {
+        var res = await sb.storage.from(bucket).upload(path, file, {
+          upsert: false,
+          contentType: (file && file.type) || 'application/octet-stream'
+        });
+        if (res && res.error) {
+          failed++;
+          errors.push({ name: rawName, path: path, message: res.error.message || String(res.error) });
+        } else {
+          uploaded++;
+          paths.push(path);
+        }
+      } catch (err) {
+        failed++;
+        errors.push({ name: rawName, path: path, message: err && err.message ? err.message : String(err) });
+      } finally {
+        done++;
+        if (onProgress) {
+          try {
+            onProgress({
+              done: done,
+              total: total,
+              currentName: rawName,
+              uploaded: uploaded,
+              failed: failed
+            });
+          } catch (_err) {
+            /* ignore */
+          }
+        }
+      }
+    });
+
+    return {
+      uploaded: uploaded,
+      failed: failed,
+      paths: paths,
+      errors: errors
+    };
+  }
+
+  /**
+   * Lists raw files waiting in inbox/<userId>/ (ignores .emptyFolderPlaceholder).
+   */
+  async function listInboxFiles() {
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para consultar el buzón.');
+    }
+
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    var prefix = 'inbox/' + sess.userId;
+    var out = [];
+    var limit = 1000;
+    var offset = 0;
+
+    while (true) {
+      var res = await sb.storage.from(bucket).list(prefix, {
+        limit: limit,
+        offset: offset,
+        sortBy: { column: 'name', order: 'asc' }
+      });
+      if (res && res.error) throw res.error;
+      var page = Array.isArray(res && res.data) ? res.data : [];
+      for (var i = 0; i < page.length; i++) {
+        var item = page[i];
+        if (!item || !item.name || item.name === '.emptyFolderPlaceholder') continue;
+        if (item.id === null && !item.metadata) continue;
+        out.push({
+          name: item.name,
+          path: prefix + '/' + item.name,
+          size: (item.metadata && typeof item.metadata.size === 'number')
+            ? item.metadata.size
+            : (typeof item.size === 'number' ? item.size : 0),
+          createdAt: item.created_at || item.createdAt || null
+        });
+      }
+      if (page.length < limit) break;
+      offset += page.length;
+    }
+
+    return out;
+  }
+
+  async function countInboxFiles() {
+    var files = await listInboxFiles();
+    return files.length;
+  }
+
+  /**
+   * Triggers GitHub Actions workflow_dispatch (BYOK PAT in localStorage) to process the inbox.
+   */
+  async function triggerInboxWorker(customCfg) {
+    var base = getWorkerConfig();
+    var override = customCfg && typeof customCfg === 'object' ? customCfg : {};
+    var cfg = {
+      owner: String(override.owner || base.owner || DEFAULT_WORKER_CFG.owner).trim(),
+      repo: String(override.repo || base.repo || DEFAULT_WORKER_CFG.repo).trim(),
+      workflow: String(override.workflow || base.workflow || DEFAULT_WORKER_CFG.workflow).trim(),
+      token: String(override.token || base.token || '').trim(),
+      ref: String(override.ref || base.ref || DEFAULT_WORKER_CFG.ref).trim() || DEFAULT_WORKER_CFG.ref
+    };
+
+    if (!cfg.owner || !cfg.repo || !cfg.workflow) {
+      throw userError('Configura owner, repo y workflow de GitHub Actions antes de ejecutar.');
+    }
+    if (!cfg.token) {
+      throw userError('Configura tu token (PAT) de GitHub Actions antes de ejecutar el worker.');
+    }
+
+    var fetchFn = root.fetch;
+    if (typeof fetchFn !== 'function') {
+      throw userError('fetch no está disponible en este entorno.');
+    }
+
+    var url = 'https://api.github.com/repos/' +
+      encodeURIComponent(cfg.owner) + '/' +
+      encodeURIComponent(cfg.repo) + '/actions/workflows/' +
+      encodeURIComponent(cfg.workflow) + '/dispatches';
+
+    var res;
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Accept': 'application/vnd.github+json',
+          'Authorization': 'Bearer ' + cfg.token,
+          'Content-Type': 'application/json',
+          'X-GitHub-Api-Version': '2022-11-28'
+        },
+        body: JSON.stringify({ ref: cfg.ref })
+      });
+    } catch (netErr) {
+      throw userError('No se pudo conectar con la API de GitHub Actions: ' + (netErr && netErr.message ? netErr.message : String(netErr)));
+    }
+
+    if (!res.ok) {
+      var errBody = null;
+      try {
+        errBody = await res.json();
+      } catch (_e) {
+        errBody = null;
+      }
+      var apiMsg = errBody && errBody.message ? String(errBody.message) : '';
+      if (res.status === 401 || res.status === 403) {
+        throw userError('Token de GitHub rechazado o sin permisos de Actions (workflow dispatch).' + (apiMsg ? ' (' + apiMsg + ')' : ''));
+      }
+      if (res.status === 404) {
+        throw userError('No se encontró el repositorio o workflow "' + cfg.workflow + '" en ' + cfg.owner + '/' + cfg.repo + '.');
+      }
+      if (res.status === 422) {
+        throw userError('GitHub rechazó la rama "' + cfg.ref + '" o los parámetros del workflow' + (apiMsg ? ': ' + apiMsg : '.'));
+      }
+      throw userError('GitHub Actions respondió HTTP ' + res.status + (apiMsg ? ': ' + apiMsg : ''));
+    }
+
+    return {
+      ok: true,
+      owner: cfg.owner,
+      repo: cfg.repo,
+      workflow: cfg.workflow,
+      ref: cfg.ref,
+      triggeredAt: new Date().toISOString()
+    };
   }
 
   /**
@@ -533,20 +1002,32 @@
       updatedAt: updatedAt
     });
 
+    var upsertRow = {
+      id: updatedTrip.id,
+      owner_id: sess.userId,
+      title: updatedTrip.title || 'Viaje a Europa',
+      subtitle: updatedTrip.subtitle || '',
+      settings: packTripSettings(updatedTrip),
+      is_public: isPublic,
+      share_token: shareToken,
+      updated_at: updatedAt
+    };
+
+    if (storageApi && typeof storageApi.loadAll === 'function') {
+      try {
+        var curState = await storageApi.loadAll();
+        if (curState) {
+          upsertRow.stop_overrides = curState.stopOverrides || {};
+          upsertRow.camera_clock_offsets = curState.cameraClockOffsets || {};
+        }
+      } catch (_err) {
+        /* omit if unavailable */
+      }
+    }
+
     var res = await sb
-      .from('trips')
-      .upsert(
-        {
-          id: updatedTrip.id,
-          user_id: sess.userId,
-          title: updatedTrip.title || 'Viaje a Europa',
-          payload: updatedTrip,
-          is_public: isPublic,
-          share_token: shareToken,
-          updated_at: updatedAt
-        },
-        { onConflict: 'id' }
-      );
+      .from(TABLES.TRIPS)
+      .upsert(upsertRow, { onConflict: 'id' });
     if (res.error) throw res.error;
 
     if (storageApi && typeof storageApi.saveTrip === 'function') {
@@ -562,7 +1043,7 @@
   }
 
   /**
-   * Anonymous read-only fetch of a public trip + photos + notes + public storage URLs
+   * Anonymous read-only fetch of a public trip + photos + notes
    * for ?share=<token> visitors.
    */
   async function loadSharedTripByToken(token) {
@@ -575,7 +1056,7 @@
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
 
     var tripRes = await sb
-      .from('trips')
+      .from(TABLES.TRIPS)
       .select('*')
       .eq('share_token', cleanToken)
       .eq('is_public', true)
@@ -593,35 +1074,49 @@
       : {};
 
     var photosRes = await sb
-      .from('photos')
+      .from(TABLES.PHOTOS)
       .select('*')
       .eq('trip_id', tripRow.id)
-      .order('taken_at', { ascending: true });
+      .is('deleted_at', null);
     if (photosRes.error) throw photosRes.error;
 
     var notesRes = await sb
-      .from('notes')
+      .from(TABLES.NOTES)
       .select('*')
-      .eq('trip_id', tripRow.id);
+      .eq('trip_id', tripRow.id)
+      .is('deleted_at', null);
     if (notesRes.error) throw notesRes.error;
 
-    var photos = (Array.isArray(photosRes.data) ? photosRes.data : []).map(function (row) {
-      var p = unpackPhotoRow(row);
+    var photos = (Array.isArray(photosRes.data) ? photosRes.data : [])
+      .map(unpackPhotoRow)
+      .filter(function (p) { return p && !p.deletedAt; });
+
+    photos.sort(function (a, b) {
+      return parseTimeMs(a.takenAt) - parseTimeMs(b.takenAt);
+    });
+
+    var storageBucket = sb.storage.from(bucket);
+    var canDownload = storageBucket && typeof storageBucket.download === 'function';
+    var canObjectUrl = root.URL && typeof root.URL.createObjectURL === 'function';
+
+    await runWithConcurrency(photos, 6, async function (p) {
       if (p.thumbPath) {
-        var pubThumb = sb.storage.from(bucket).getPublicUrl(p.thumbPath);
-        p.thumbUrl = pubThumb && pubThumb.data ? pubThumb.data.publicUrl : null;
+        if (canDownload && canObjectUrl) {
+          var thumbBlob = await downloadBlobSafe(sb, bucket, p.thumbPath);
+          if (thumbBlob) {
+            p.thumbUrl = root.URL.createObjectURL(thumbBlob);
+          }
+        } else if (storageBucket && typeof storageBucket.getPublicUrl === 'function') {
+          var pubThumb = storageBucket.getPublicUrl(p.thumbPath);
+          p.thumbUrl = pubThumb && pubThumb.data ? pubThumb.data.publicUrl : null;
+        }
       }
-      if (p.fullPath) {
-        var pubFull = sb.storage.from(bucket).getPublicUrl(p.fullPath);
-        p.fullUrl = pubFull && pubFull.data ? pubFull.data.publicUrl : null;
-      }
-      return p;
     });
 
     var notes = (Array.isArray(notesRes.data) ? notesRes.data : [])
       .map(unpackNoteRow)
       .filter(function (n) {
-        return n && !n.isPrivate && !n.private;
+        return n && !n.deletedAt && !n.isPrivate && !n.private;
       });
 
     var result = {
@@ -648,12 +1143,18 @@
   }
 
   var api = {
+    TABLES: TABLES,
     CONFIG_KEY: CONFIG_KEY,
+    WORKER_CONFIG_KEY: WORKER_CONFIG_KEY,
     DEFAULT_BUCKET: DEFAULT_BUCKET,
     isConfigured: isConfigured,
     getConfig: getConfig,
     saveConfig: saveConfig,
     clearConfig: clearConfig,
+    getWorkerConfig: getWorkerConfig,
+    saveWorkerConfig: saveWorkerConfig,
+    clearWorkerConfig: clearWorkerConfig,
+    triggerInboxWorker: triggerInboxWorker,
     initClient: initClient,
     getInitError: function () { return initError; },
     signIn: signIn,
@@ -661,6 +1162,10 @@
     signOut: signOut,
     getSession: getSession,
     syncBidirectional: syncBidirectional,
+    downloadPhotoFullBlob: downloadPhotoFullBlob,
+    uploadFilesToInbox: uploadFilesToInbox,
+    listInboxFiles: listInboxFiles,
+    countInboxFiles: countInboxFiles,
     togglePublicShare: togglePublicShare,
     loadSharedTripByToken: loadSharedTripByToken
   };
