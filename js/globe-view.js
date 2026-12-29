@@ -474,6 +474,7 @@
         dms: s.dms || '',
         notes: Array.isArray(s.notes) ? s.notes : [],
         photos: Array.isArray(s.photos) ? s.photos : [],
+        isLocked: Boolean(s.isLocked || (s.lockInfo && s.lockInfo.isLocked && !s.lockInfo.unlockedAt)),
         raw: s,
         nextLeg: s.nextLeg || null
       });
@@ -840,15 +841,20 @@
     }
 
     _buildPinInnerHTML(stop) {
-      const avatarHtml = stop.coverUrl
-        ? `<img class="pin-avatar" src="${escapeHtml(stop.coverUrl)}" alt="" loading="lazy" />`
-        : `<span class="pin-avatar pin-avatar-fallback" style="display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-family:var(--font-mono,monospace);font-size:10px;font-weight:700;">${escapeHtml(stop.indexLabel)}</span>`;
+      const avatarHtml = stop.isLocked
+        ? `<span class="pin-lock-badge" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>`
+        : (stop.coverUrl
+          ? `<img class="pin-avatar" src="${escapeHtml(stop.coverUrl)}" alt="" loading="lazy" />`
+          : `<span class="pin-avatar pin-avatar-fallback" style="display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-family:var(--font-mono,monospace);font-size:10px;font-weight:700;">${escapeHtml(stop.indexLabel)}</span>`);
+      const subText = stop.isLocked
+        ? `${escapeHtml(stop.indexLabel)} · BLOQUEADA`
+        : `${escapeHtml(stop.indexLabel)} · ${escapeHtml(stop.code)}`;
       return `
         <div class="pin-capsule">
           ${avatarHtml}
           <div class="pin-text">
             <div class="pin-label">${escapeHtml(stop.city)}</div>
-            <div class="pin-sub">${escapeHtml(stop.indexLabel)} · ${escapeHtml(stop.code)}</div>
+            <div class="pin-sub">${subText}</div>
           </div>
           <span class="pin-compact-num">${escapeHtml(stop.indexLabel)}</span>
         </div>
@@ -872,10 +878,11 @@
       // Create or update pins non-destructively
       for (const s of this.stops) {
         let el = this.pinMap.get(s.key);
-        const sig = `${s.city}|${s.indexLabel}|${s.code}|${s.coverUrl}`;
+        const sig = `${s.city}|${s.indexLabel}|${s.code}|${s.coverUrl}|${s.isLocked ? 'L' : 'O'}`;
         if (!el) {
           el = document.createElement('div');
           el.className = 'globe-pin' + (s.key === this.activeStopKey ? ' active' : '');
+          el.classList.toggle('is-locked', Boolean(s.isLocked));
           el.dataset.stopKey = s.key;
           el.setAttribute('role', 'button');
           el.setAttribute('tabindex', '0');
@@ -907,10 +914,13 @@
           const wasCompact = el.classList.contains('compact');
           if (wasCompact) el.classList.remove('compact');
           el.innerHTML = this._buildPinInnerHTML(s);
+          el.classList.toggle('is-locked', Boolean(s.isLocked));
           el.setAttribute('aria-label', s.country ? `${s.city}, ${s.country}` : s.city);
           el._sig = sig;
           this._measurePin(s.key, el);
           if (wasCompact) el.classList.add('compact');
+        } else {
+          el.classList.toggle('is-locked', Boolean(s.isLocked));
         }
       }
     }

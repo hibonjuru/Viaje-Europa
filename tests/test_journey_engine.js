@@ -3086,7 +3086,9 @@ test('cloud: ViajeCloud exposes isolated viaje_* tables and matches schema.sql c
   assert.deepStrictEqual(ViajeCloud.TABLES, {
     TRIPS: 'viaje_trips',
     PHOTOS: 'viaje_photos',
-    NOTES: 'viaje_notes'
+    NOTES: 'viaje_notes',
+    STOP_LOCKS: 'viaje_stop_locks',
+    UNLOCK_REQUESTS: 'viaje_unlock_requests'
   });
 
   assert.strictEqual(typeof ViajeCloud.downloadPhotoFullBlob, 'function');
@@ -4339,6 +4341,333 @@ test('cloud-worker: parseICloudAlbumLink, isAllowedCloudKitHost, parseCloudKitRe
   assert.ok(!JSON.stringify(importedModern).includes('0a0k-etPOSW321lKg14TF1PLg'));
   assert.ok(updatedModernTrip && updatedModernTrip.settings.icloudLastSyncAt);
   assert.strictEqual(updatedModernTrip.settings.icloudLastSyncSummary.processed, 1);
+});
+
+test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 fallback, and SQL contract', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const ViajeCloud = require('../js/cloud.js');
+
+  // 1. normalizePlaceLockKey & matchStopLock
+  assert.strictEqual(ViajeEngine.normalizePlaceLockKey('Düsseldorf'), 'dusseldorf');
+
+  const locks = [
+    {
+      id: 'trip1::tok::dusseldorf',
+      stopKey: 'dusseldorf-1',
+      placeNorm: 'dusseldorf',
+      displayTitle: 'Düsseldorf',
+      isLocked: true,
+      unlockedAt: null
+    },
+    {
+      id: 'trip1::tok::paris',
+      stopKey: null,
+      placeNorm: 'paris',
+      displayTitle: 'París',
+      isLocked: true,
+      unlockedAt: null
+    }
+  ];
+
+  const byKey = ViajeEngine.matchStopLock({ key: 'dusseldorf-1', placeName: 'Otro' }, locks);
+  assert.ok(byKey);
+  assert.strictEqual(byKey.id, 'trip1::tok::dusseldorf');
+
+  const byAccentInsensitivePlace = ViajeEngine.matchStopLock({ key: 'otra-key', placeName: 'París' }, locks);
+  assert.ok(byAccentInsensitivePlace);
+  assert.strictEqual(byAccentInsensitivePlace.id, 'trip1::tok::paris');
+
+  const byDusseldorfAccent = ViajeEngine.matchStopLock({ key: 'k-2', placeName: 'Düsseldorf' }, locks);
+  assert.ok(byDusseldorfAccent);
+  assert.strictEqual(byDusseldorfAccent.id, 'trip1::tok::dusseldorf');
+
+  // 2. buildJourney with stopLocks (inserts locked placeholder chronologically & reindexes 01..NN)
+  const basePhotos = [
+    {
+      id: 'p-mad',
+      fileName: 'IMG_MAD.jpg',
+      takenAt: '2026-12-12T10:00:00',
+      lat: 40.4168,
+      lng: -3.7038,
+      placeName: 'Madrid',
+      country: 'España',
+      countryCode: 'ES'
+    },
+    {
+      id: 'p-rom',
+      fileName: 'IMG_ROM.jpg',
+      takenAt: '2026-12-20T15:00:00',
+      lat: 41.9028,
+      lng: 12.4964,
+      placeName: 'Roma',
+      country: 'Italia',
+      countryCode: 'IT'
+    }
+  ];
+
+  const journeyEmptyLocks = ViajeEngine.buildJourney({
+    photos: basePhotos,
+    notes: [],
+    stopLocks: []
+  });
+  assert.strictEqual(journeyEmptyLocks.stops.length, 2);
+  assert.strictEqual(journeyEmptyLocks.stops[0].indexLabel, '01');
+  assert.strictEqual(journeyEmptyLocks.stops[1].indexLabel, '02');
+  assert.ok(journeyEmptyLocks.stops.every((s) => !s.isLocked && !s.isLockedPlaceholder));
+
+  const journeyWithLockedMid = ViajeEngine.buildJourney({
+    photos: basePhotos,
+    notes: [],
+    stopLocks: [
+      {
+        id: 'trip1::tok::paris',
+        stopKey: 'paris-locked',
+        placeNorm: 'paris',
+        displayTitle: 'París',
+        country: 'Francia',
+        lat: 48.8566,
+        lng: 2.3522,
+        startAt: '2026-12-16T12:00:00',
+        clueText: 'Foto frente a la Torre Eiffel',
+        isLocked: true,
+        unlockedAt: null,
+        photoCount: 6,
+        noteCount: 2,
+        hasPendingRequest: false
+      }
+    ]
+  });
+
+  assert.strictEqual(journeyWithLockedMid.stops.length, 3);
+  assert.deepStrictEqual(
+    journeyWithLockedMid.stops.map((s) => [s.indexLabel, s.title]),
+    [
+      ['01', 'Madrid'],
+      ['02', 'París'],
+      ['03', 'Roma']
+    ]
+  );
+  const midStop = journeyWithLockedMid.stops[1];
+  assert.strictEqual(midStop.isLocked, true);
+  assert.strictEqual(midStop.isLockedPlaceholder, true);
+  assert.strictEqual(midStop.lockInfo.clueText, 'Foto frente a la Torre Eiffel');
+  assert.strictEqual(midStop.lockInfo.photoCount, 6);
+
+  // 3. sanitizeTripForReadOnly preserves stopLocks / isLocked / lockInfo and strips ownerId / owner_id
+  const sanitized = ViajeEngine.sanitizeTripForReadOnly({
+    trip: {
+      id: 't1',
+      title: 'Viaje',
+      ownerId: 'owner-secret',
+      owner_id: 'owner-secret-2'
+    },
+    photos: [],
+    notes: [],
+    stopLocks: [
+      {
+        id: 'lock-1',
+        ownerId: 'owner-secret',
+        owner_id: 'owner-secret-2',
+        placeNorm: 'paris',
+        displayTitle: 'París',
+        isLocked: true,
+        lockInfo: { id: 'lock-1', clueText: 'Pista' }
+      }
+    ],
+    stops: [
+      {
+        key: 'paris-1',
+        isLocked: true,
+        lockInfo: { id: 'lock-1', clueText: 'Pista' },
+        ownerId: 'owner-secret'
+      }
+    ]
+  });
+  assert.strictEqual(sanitized.trip.ownerId, undefined);
+  assert.strictEqual(sanitized.trip.owner_id, undefined);
+  assert.strictEqual(sanitized.stopLocks.length, 1);
+  assert.strictEqual(sanitized.stopLocks[0].isLocked, true);
+  assert.strictEqual(sanitized.stopLocks[0].ownerId, undefined);
+  assert.strictEqual(sanitized.stopLocks[0].owner_id, undefined);
+  assert.strictEqual(sanitized.stops[0].isLocked, true);
+  assert.strictEqual(sanitized.stops[0].lockInfo.clueText, 'Pista');
+  assert.strictEqual(sanitized.stops[0].ownerId, undefined);
+
+  // 4. loadSharedTripByToken RPC path + PGRST202 fallback
+  const prevCloudConfig = global.VIAJE_CLOUD_CONFIG;
+  const prevSupabase = global.supabase;
+  const prevViajeEngine = global.ViajeEngine;
+
+  try {
+    global.ViajeEngine = ViajeEngine;
+    global.VIAJE_CLOUD_CONFIG = {
+      url: 'https://mock-project.supabase.co',
+      anonKey: 'mock-anon-key-1234567890',
+      bucket: 'trip-photos'
+    };
+
+    const rpcCalls = [];
+    const rpcSb = {
+      async rpc(fnName, fnArgs) {
+        rpcCalls.push({ fnName, fnArgs });
+        return {
+          data: {
+            trip: {
+              id: 'trip-rpc-1',
+              title: 'Europa RPC',
+              subtitle: '',
+              is_public: true,
+              share_token: 'tok_rpc_1',
+              stop_overrides: {},
+              settings: { id: 'trip-rpc-1', title: 'Europa RPC' },
+              updated_at: '2026-12-28T10:00:00Z'
+            },
+            stop_overrides: {},
+            photos: [
+              {
+                id: 'ph-1',
+                trip_id: 'trip-rpc-1',
+                thumb_path: 'owner/ph-1_thumb.webp',
+                full_path: 'owner/ph-1_full.webp',
+                updated_at: '2026-12-28T10:00:00Z',
+                deleted_at: null,
+                data: {
+                  id: 'ph-1',
+                  takenAt: '2026-12-12T10:00:00',
+                  lat: 40.4168,
+                  lng: -3.7038,
+                  placeName: 'Madrid'
+                }
+              }
+            ],
+            notes: [],
+            stop_locks: [
+              {
+                id: 'trip-rpc-1::tok_rpc_1::paris',
+                trip_id: 'trip-rpc-1',
+                share_token: 'tok_rpc_1',
+                stop_key: 'paris-1',
+                place_norm: 'paris',
+                display_title: 'París',
+                country: 'Francia',
+                lat: 48.8566,
+                lng: 2.3522,
+                start_at: '2026-12-16T12:00:00',
+                clue_text: 'Sube foto de un café',
+                is_locked: true,
+                unlocked_at: null,
+                photo_count: 5,
+                note_count: 1,
+                has_pending_request: false
+              }
+            ]
+          },
+          error: null
+        };
+      },
+      from() {
+        throw new Error('Direct from() select should not be called when RPC succeeds');
+      },
+      storage: {
+        from() {
+          return {
+            async createSignedUrls(paths) {
+              return {
+                data: paths.map((p) => ({ path: p, signedUrl: `https://cdn.example.com/${p}`, error: null })),
+                error: null
+              };
+            }
+          };
+        }
+      }
+    };
+
+    global.supabase = { createClient: () => rpcSb };
+    ViajeCloud.clearConfig();
+
+    const rpcLoaded = await ViajeCloud.loadSharedTripByToken('tok_rpc_1');
+    assert.strictEqual(rpcCalls.length, 1);
+    assert.strictEqual(rpcCalls[0].fnName, 'viaje_get_shared_trip');
+    assert.deepStrictEqual(rpcCalls[0].fnArgs, { p_share_token: 'tok_rpc_1' });
+    assert.strictEqual(rpcLoaded.stopLocks.length, 1);
+    assert.strictEqual(rpcLoaded.stopLocks[0].placeNorm, 'paris');
+    assert.strictEqual(rpcLoaded.stopLocks[0].clueText, 'Sube foto de un café');
+    assert.strictEqual(rpcLoaded.stopLocks[0].photoCount, 5);
+
+    // Fallback on PGRST202
+    let directSelectUsed = false;
+    const pgrstSb = {
+      async rpc() {
+        return {
+          data: null,
+          error: { code: 'PGRST202', message: 'Could not find the function public.viaje_get_shared_trip' }
+        };
+      },
+      from(table) {
+        directSelectUsed = true;
+        if (table === 'viaje_trips') {
+          return {
+            select() { return this; },
+            eq() { return this; },
+            async maybeSingle() {
+              return {
+                data: {
+                  id: 'trip-fb-1',
+                  title: 'Europa Fallback',
+                  subtitle: '',
+                  is_public: true,
+                  share_token: 'tok_fb_1',
+                  stop_overrides: {},
+                  settings: { id: 'trip-fb-1', title: 'Europa Fallback' },
+                  updated_at: '2026-12-28T10:00:00Z'
+                },
+                error: null
+              };
+            }
+          };
+        }
+        return {
+          select() { return this; },
+          eq() { return this; },
+          async is() { return { data: [], error: null }; }
+        };
+      },
+      storage: {
+        from() {
+          return {
+            async createSignedUrls() { return { data: [], error: null }; }
+          };
+        }
+      }
+    };
+
+    global.supabase = { createClient: () => pgrstSb };
+    ViajeCloud.clearConfig();
+
+    const fbLoaded = await ViajeCloud.loadSharedTripByToken('tok_fb_1');
+    assert.strictEqual(directSelectUsed, true);
+    assert.strictEqual(fbLoaded.trip.id, 'trip-fb-1');
+    assert.deepStrictEqual(fbLoaded.stopLocks, []);
+  } finally {
+    ViajeCloud.clearConfig();
+    if (prevCloudConfig === undefined) delete global.VIAJE_CLOUD_CONFIG;
+    else global.VIAJE_CLOUD_CONFIG = prevCloudConfig;
+    if (prevSupabase === undefined) delete global.supabase;
+    else global.supabase = prevSupabase;
+    if (prevViajeEngine === undefined) delete global.ViajeEngine;
+    else global.ViajeEngine = prevViajeEngine;
+  }
+
+  // 5. SQL contract verification
+  const migrationPath = path.join(__dirname, '..', 'supabase', 'migrations_stop_locks.sql');
+  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+  assert.ok(/viaje_stop_locks/i.test(migrationSql));
+  assert.ok(/viaje_unlock_requests/i.test(migrationSql));
+  assert.ok(/viaje_get_shared_trip/i.test(migrationSql));
+  assert.ok(/viaje_submit_unlock_request/i.test(migrationSql));
+  assert.ok(/viaje_has_active_stop_lock/i.test(migrationSql));
+  assert.ok(/unlocks\//i.test(migrationSql));
 });
 
 // ============================================================================

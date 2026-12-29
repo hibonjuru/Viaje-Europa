@@ -40,6 +40,35 @@
       .replace(/^-+|-+$/g, '') || 'parada';
   }
 
+  function normalizePlaceLockKey(name) {
+    return normalizeStr(name);
+  }
+
+  function matchStopLock(stop, stopLocks) {
+    if (!stop || !Array.isArray(stopLocks) || stopLocks.length === 0) return null;
+    if (stop.key) {
+      for (let i = 0; i < stopLocks.length; i++) {
+        const lock = stopLocks[i];
+        if (!lock || typeof lock !== 'object') continue;
+        if (lock.stopKey && stop.key === lock.stopKey) {
+          return lock;
+        }
+      }
+    }
+    const stopPlaceKey = normalizePlaceLockKey(stop.placeName || stop.title);
+    if (stopPlaceKey) {
+      for (let i = 0; i < stopLocks.length; i++) {
+        const lock = stopLocks[i];
+        if (!lock || typeof lock !== 'object') continue;
+        const lockPlaceKey = normalizePlaceLockKey(lock.placeNorm || lock.displayTitle);
+        if (lockPlaceKey && lockPlaceKey === stopPlaceKey) {
+          return lock;
+        }
+      }
+    }
+    return null;
+  }
+
   function normalizeLegKeyPart(v) {
     return slugify(v);
   }
@@ -1022,6 +1051,7 @@
     const notes = Array.isArray(opts.notes) ? opts.notes : [];
     const stopOverrides = opts.stopOverrides || {};
     const itineraryRanges = Array.isArray(opts.itineraryRanges) ? opts.itineraryRanges : [];
+    const stopLocks = Array.isArray(opts.stopLocks) ? opts.stopLocks : [];
     const clusterRadiusKm = opts.clusterRadiusKm === undefined ? 22 : Number(opts.clusterRadiusKm);
 
     const rangeById = new Map();
@@ -1746,6 +1776,131 @@
       }
     }
 
+    if (stopLocks.length > 0) {
+      let insertedPlaceholders = false;
+      for (let i = 0; i < stopLocks.length; i++) {
+        const lock = stopLocks[i];
+        if (!lock || typeof lock !== 'object') continue;
+        if (!lock.isLocked || lock.unlockedAt) continue;
+        const alreadyExists = stops.some((s) => Boolean(matchStopLock(s, [lock])));
+        if (alreadyExists) continue;
+        if (!hasValidCoords(lock)) continue;
+
+        const lat = Number(lock.lat);
+        const lng = Number(lock.lng);
+        const displayTitle = lock.displayTitle || lock.placeNorm || '';
+        const normKeyPart = normalizePlaceLockKey(lock.placeNorm || lock.displayTitle) || 'parada';
+        const key = lock.stopKey || `locked-${normKeyPart}`;
+        const startAt = lock.startAt || '';
+        const parsedStartMs = parseDateMs(startAt);
+        const startMs = Number.isFinite(parsedStartMs) ? parsedStartMs : null;
+        const meta = resolvePlaceMetadata(lat, lng, {
+          placeName: displayTitle,
+          country: lock.country || '',
+          countryCode: lock.countryCode || '',
+          code: lock.code || '',
+          flag: lock.flag || ''
+        });
+
+        stops.push({
+          index: stops.length + 1,
+          indexLabel: String(stops.length + 1).padStart(2, '0'),
+          key,
+          placeName: displayTitle,
+          subPlaces: [],
+          subDestinations: [],
+          title: displayTitle,
+          customTitle: null,
+          region: lock.region || meta.region || '',
+          country: lock.country || '',
+          countryCode: lock.countryCode || meta.countryCode || '',
+          code: lock.code || meta.code || '',
+          flag: lock.flag || meta.flag || '',
+          lat,
+          lng,
+          dms: ViajeGeo ? ViajeGeo.formatDMS(lat, lng) : '',
+          startAt,
+          endAt: startAt,
+          startMs,
+          endMs: startMs,
+          photos: [],
+          notes: [],
+          coverPhotoId: null,
+          nextTransportOverride: null,
+          isLockedPlaceholder: true,
+          isLocked: true,
+          lockInfo: {
+            id: lock.id,
+            isLocked: true,
+            unlockedAt: null,
+            clueText: lock.clueText || '',
+            photoCount: Number(lock.photoCount) || 0,
+            noteCount: Number(lock.noteCount) || 0,
+            hasPendingRequest: Boolean(lock.hasPendingRequest),
+            placeNorm: lock.placeNorm,
+            displayTitle: lock.displayTitle,
+            stopKey: lock.stopKey
+          }
+        });
+        insertedPlaceholders = true;
+      }
+
+      if (insertedPlaceholders) {
+        const hasFinitePlaceholder = stops.some((s) => s.isLockedPlaceholder && Number.isFinite(s.startMs));
+        if (hasFinitePlaceholder) {
+          const indexed = stops.map((s, idx) => ({ s, idx }));
+          indexed.sort((a, b) => {
+            const aMs = Number.isFinite(a.s.startMs) ? a.s.startMs : parseDateMs(a.s.startAt);
+            const bMs = Number.isFinite(b.s.startMs) ? b.s.startMs : parseDateMs(b.s.startAt);
+            const aFinite = Number.isFinite(aMs);
+            const bFinite = Number.isFinite(bMs);
+            if (aFinite && bFinite) {
+              if (aMs !== bMs) return aMs - bMs;
+              return a.idx - b.idx;
+            }
+            if (aFinite !== bFinite) return aFinite ? -1 : 1;
+            return a.idx - b.idx;
+          });
+          stops = indexed.map((entry) => entry.s);
+        } else {
+          const withDate = [];
+          const withoutDate = [];
+          for (let i = 0; i < stops.length; i++) {
+            const s = stops[i];
+            const ms = Number.isFinite(s.startMs) ? s.startMs : parseDateMs(s.startAt);
+            if (Number.isFinite(ms)) withDate.push(s);
+            else withoutDate.push(s);
+          }
+          stops = withDate.concat(withoutDate);
+        }
+        for (let i = 0; i < stops.length; i++) {
+          const index = i + 1;
+          stops[i].index = index;
+          stops[i].indexLabel = String(index).padStart(2, '0');
+        }
+      }
+
+      for (let i = 0; i < stops.length; i++) {
+        const stop = stops[i];
+        const matchedLock = matchStopLock(stop, stopLocks);
+        if (matchedLock) {
+          stop.lockInfo = {
+            id: matchedLock.id,
+            isLocked: Boolean(matchedLock.isLocked),
+            unlockedAt: matchedLock.unlockedAt || null,
+            clueText: matchedLock.clueText || '',
+            photoCount: Number(matchedLock.photoCount) || 0,
+            noteCount: Number(matchedLock.noteCount) || 0,
+            hasPendingRequest: Boolean(matchedLock.hasPendingRequest),
+            placeNorm: matchedLock.placeNorm,
+            displayTitle: matchedLock.displayTitle,
+            stopKey: matchedLock.stopKey
+          };
+          stop.isLocked = Boolean(matchedLock.isLocked && !matchedLock.unlockedAt);
+        }
+      }
+    }
+
     function toEndpointSummary(stop) {
       return {
         key: stop.key,
@@ -2105,7 +2260,7 @@
     });
   }
 
-  const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey|icloudSharedAlbumUrl|icloudLastSyncSummary|icloudLastSyncAt|icloudAlbumToken)$/i;
+  const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey|ownerId|owner_id|icloudSharedAlbumUrl|icloudLastSyncSummary|icloudLastSyncAt|icloudAlbumToken)$/i;
 
   function stripSensitiveRecursive(node) {
     if (Array.isArray(node)) {
@@ -2631,6 +2786,8 @@
     inferTransportMode,
     normalizeLegKeyPart,
     buildStableLegKey,
+    normalizePlaceLockKey,
+    matchStopLock,
     parseDateMs,
     buildPhotoFingerprint,
     computeClockDeltaMs,

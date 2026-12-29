@@ -15,7 +15,9 @@
   var TABLES = {
     TRIPS: 'viaje_trips',
     PHOTOS: 'viaje_photos',
-    NOTES: 'viaje_notes'
+    NOTES: 'viaje_notes',
+    STOP_LOCKS: 'viaje_stop_locks',
+    UNLOCK_REQUESTS: 'viaje_unlock_requests'
   };
 
   var DEFAULT_WORKER_CFG = {
@@ -350,6 +352,121 @@
     base.updatedAt = row.updated_at || base.updatedAt || new Date().toISOString();
     base.deletedAt = row.deleted_at || base.deletedAt || null;
     return base;
+  }
+
+  function unpackStopLockRow(row) {
+    if (!row || typeof row !== 'object') return null;
+    var rawLat = row.lat !== undefined && row.lat !== null && row.lat !== '' ? Number(row.lat) : null;
+    var rawLng = row.lng !== undefined && row.lng !== null && row.lng !== '' ? Number(row.lng) : null;
+    return {
+      id: row.id || null,
+      tripId: row.trip_id || row.tripId || null,
+      shareToken: row.share_token || row.shareToken || null,
+      stopKey: row.stop_key !== undefined ? row.stop_key : (row.stopKey !== undefined ? row.stopKey : null),
+      placeNorm: row.place_norm || row.placeNorm || '',
+      displayTitle: row.display_title || row.displayTitle || '',
+      country: row.country !== undefined ? row.country : null,
+      lat: Number.isFinite(rawLat) ? rawLat : null,
+      lng: Number.isFinite(rawLng) ? rawLng : null,
+      startAt: row.start_at !== undefined ? row.start_at : (row.startAt !== undefined ? row.startAt : null),
+      clueText: row.clue_text !== undefined && row.clue_text !== null
+        ? String(row.clue_text)
+        : (row.clueText !== undefined && row.clueText !== null ? String(row.clueText) : ''),
+      isLocked: row.is_locked !== undefined ? Boolean(row.is_locked) : Boolean(row.isLocked),
+      unlockedAt: row.unlocked_at || row.unlockedAt || null,
+      photoCount: Number.isFinite(Number(row.photo_count))
+        ? Number(row.photo_count)
+        : (Number.isFinite(Number(row.photoCount)) ? Number(row.photoCount) : 0),
+      noteCount: Number.isFinite(Number(row.note_count))
+        ? Number(row.note_count)
+        : (Number.isFinite(Number(row.noteCount)) ? Number(row.noteCount) : 0),
+      hasPendingRequest: row.has_pending_request !== undefined
+        ? Boolean(row.has_pending_request)
+        : Boolean(row.hasPendingRequest)
+    };
+  }
+
+  function unpackUnlockRequestRow(row, signedUrlByPath) {
+    if (!row || typeof row !== 'object') return null;
+    var photoPath = row.photo_path || row.photoPath || null;
+    var photoUrl = null;
+    if (photoPath && signedUrlByPath && signedUrlByPath.has(photoPath)) {
+      photoUrl = signedUrlByPath.get(photoPath);
+    } else if (row.photoUrl) {
+      photoUrl = row.photoUrl;
+    }
+    return {
+      id: row.id || null,
+      lockId: row.lock_id || row.lockId || null,
+      tripId: row.trip_id || row.tripId || null,
+      ownerId: row.owner_id || row.ownerId || null,
+      shareToken: row.share_token || row.shareToken || null,
+      stopKey: row.stop_key !== undefined ? row.stop_key : (row.stopKey !== undefined ? row.stopKey : null),
+      placeNorm: row.place_norm || row.placeNorm || '',
+      message: row.message !== undefined && row.message !== null ? String(row.message) : '',
+      photoPath: photoPath,
+      photoUrl: photoUrl,
+      status: row.status || 'pending',
+      createdAt: row.created_at || row.createdAt || null,
+      reviewedAt: row.reviewed_at || row.reviewedAt || null
+    };
+  }
+
+  function isMissingRpcError(err) {
+    if (!err) return false;
+    var code = err.code ? String(err.code).toUpperCase() : '';
+    var status = err.status !== undefined ? Number(err.status) : 0;
+    var msg = err.message ? String(err.message) : String(err);
+    return (
+      code === 'PGRST202' ||
+      code === '42883' ||
+      status === 404 ||
+      /does not exist|could not find the function|schema cache/i.test(msg)
+    );
+  }
+
+  async function signStoragePathsBatch(sb, bucket, paths, expiresIn) {
+    var signedUrlByPath = new Map();
+    var uniquePaths = [];
+    var seen = new Set();
+    var list = Array.isArray(paths) ? paths : [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i] ? String(list[i]).trim() : '';
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        uniquePaths.push(p);
+      }
+    }
+    var storageBucket = sb && sb.storage ? sb.storage.from(bucket) : null;
+    if (
+      uniquePaths.length === 0 ||
+      !storageBucket ||
+      typeof storageBucket.createSignedUrls !== 'function'
+    ) {
+      return signedUrlByPath;
+    }
+    var ttl = Number(expiresIn) > 0 ? Number(expiresIn) : 21600;
+    var BATCH_SIZE = 100;
+    for (var offset = 0; offset < uniquePaths.length; offset += BATCH_SIZE) {
+      var chunk = uniquePaths.slice(offset, offset + BATCH_SIZE);
+      try {
+        var signedRes = await storageBucket.createSignedUrls(chunk, ttl);
+        if (signedRes && !signedRes.error && Array.isArray(signedRes.data)) {
+          for (var si = 0; si < signedRes.data.length; si++) {
+            var item = signedRes.data[si];
+            if (!item || item.error) continue;
+            var signedUrl = item.signedUrl || item.signedURL || null;
+            var itemPath = item.path || chunk[si] || null;
+            if (signedUrl && itemPath) {
+              signedUrlByPath.set(itemPath, signedUrl);
+            }
+          }
+        }
+      } catch (_signedErr) {
+        /* non-blocking */
+      }
+    }
+    return signedUrlByPath;
   }
 
   function preserveManualLockLocation(localPhoto, remotePhoto) {
@@ -1081,9 +1198,37 @@
     };
   }
 
+  function finalizeSharedTripResult(trip, stopOverrides, photos, notes, stopLocks) {
+    var result = {
+      trip: trip,
+      stopOverrides: stopOverrides,
+      photos: photos,
+      notes: notes,
+      stopLocks: Array.isArray(stopLocks) ? stopLocks : [],
+      readOnly: true
+    };
+
+    var engine = root.ViajeEngine;
+    if (engine && typeof engine.sanitizeTripForReadOnly === 'function') {
+      try {
+        var sanitized = engine.sanitizeTripForReadOnly(result);
+        if (sanitized && (sanitized.trip || sanitized.photos || sanitized.notes)) {
+          result = Object.assign(result, sanitized, {
+            stopLocks: Array.isArray(sanitized.stopLocks) ? sanitized.stopLocks : result.stopLocks,
+            readOnly: true
+          });
+        }
+      } catch (_err) {
+        /* keep already-sanitized result */
+      }
+    }
+
+    return result;
+  }
+
   /**
-   * Anonymous read-only fetch of a public trip + photos + notes
-   * for ?share=<token> visitors.
+   * Anonymous read-only fetch of a public trip + photos + notes + stopLocks
+   * for ?share=<token> visitors (prefers server-side RPC, falls back to v23 direct select).
    */
   async function loadSharedTripByToken(token, opts) {
     var cleanToken = String(token || '').trim();
@@ -1096,39 +1241,76 @@
     var cfg = getConfig();
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
 
-    var tripRes = await sb
-      .from(TABLES.TRIPS)
-      .select('*')
-      .eq('share_token', cleanToken)
-      .eq('is_public', true)
-      .maybeSingle();
+    var tripRow = null;
+    var stopOverrides = {};
+    var rawPhotoRows = null;
+    var rawNoteRows = null;
+    var stopLocks = [];
+    var usedRpc = false;
 
-    if (tripRes.error) throw tripRes.error;
-    if (!tripRes.data) {
-      throw userError('Este viaje compartido no existe o ya no es público.');
+    if (typeof sb.rpc === 'function') {
+      var rpcRes = await sb.rpc('viaje_get_shared_trip', {
+        p_share_token: cleanToken
+      });
+      if (!rpcRes.error) {
+        var rpcData = rpcRes.data;
+        if (!rpcData || !rpcData.trip) {
+          throw userError('Este viaje compartido no existe o ya no es público.');
+        }
+        usedRpc = true;
+        tripRow = rpcData.trip;
+        stopOverrides = rpcData.stop_overrides && typeof rpcData.stop_overrides === 'object'
+          ? rpcData.stop_overrides
+          : (tripRow.stop_overrides && typeof tripRow.stop_overrides === 'object' ? tripRow.stop_overrides : {});
+        rawPhotoRows = Array.isArray(rpcData.photos) ? rpcData.photos : [];
+        rawNoteRows = Array.isArray(rpcData.notes) ? rpcData.notes : [];
+        stopLocks = (Array.isArray(rpcData.stop_locks) ? rpcData.stop_locks : [])
+          .map(unpackStopLockRow)
+          .filter(Boolean);
+      } else if (!isMissingRpcError(rpcRes.error)) {
+        throw rpcRes.error;
+      }
     }
 
-    var tripRow = tripRes.data;
+    if (!usedRpc) {
+      var tripRes = await sb
+        .from(TABLES.TRIPS)
+        .select('*')
+        .eq('share_token', cleanToken)
+        .eq('is_public', true)
+        .maybeSingle();
+
+      if (tripRes.error) throw tripRes.error;
+      if (!tripRes.data) {
+        throw userError('Este viaje compartido no existe o ya no es público.');
+      }
+
+      tripRow = tripRes.data;
+      stopOverrides = tripRow.stop_overrides && typeof tripRow.stop_overrides === 'object'
+        ? tripRow.stop_overrides
+        : {};
+
+      var photosRes = await sb
+        .from(TABLES.PHOTOS)
+        .select('*')
+        .eq('trip_id', tripRow.id)
+        .is('deleted_at', null);
+      if (photosRes.error) throw photosRes.error;
+      rawPhotoRows = Array.isArray(photosRes.data) ? photosRes.data : [];
+
+      var notesRes = await sb
+        .from(TABLES.NOTES)
+        .select('*')
+        .eq('trip_id', tripRow.id)
+        .is('deleted_at', null);
+      if (notesRes.error) throw notesRes.error;
+      rawNoteRows = Array.isArray(notesRes.data) ? notesRes.data : [];
+      stopLocks = [];
+    }
+
     var trip = unpackTripRow(tripRow);
-    var stopOverrides = tripRow.stop_overrides && typeof tripRow.stop_overrides === 'object'
-      ? tripRow.stop_overrides
-      : {};
 
-    var photosRes = await sb
-      .from(TABLES.PHOTOS)
-      .select('*')
-      .eq('trip_id', tripRow.id)
-      .is('deleted_at', null);
-    if (photosRes.error) throw photosRes.error;
-
-    var notesRes = await sb
-      .from(TABLES.NOTES)
-      .select('*')
-      .eq('trip_id', tripRow.id)
-      .is('deleted_at', null);
-    if (notesRes.error) throw notesRes.error;
-
-    var photos = (Array.isArray(photosRes.data) ? photosRes.data : [])
+    var photos = (Array.isArray(rawPhotoRows) ? rawPhotoRows : [])
       .map(unpackPhotoRow)
       .filter(function (p) { return p && !p.deletedAt; });
 
@@ -1136,44 +1318,13 @@
       return parseTimeMs(a.takenAt) - parseTimeMs(b.takenAt);
     });
 
-    var storageBucket = sb.storage.from(bucket);
-    var uniqueThumbPaths = [];
-    var seenThumbPaths = new Set();
+    var thumbPaths = [];
     for (var pi = 0; pi < photos.length; pi++) {
-      var thumbPath = photos[pi] && photos[pi].thumbPath;
-      if (thumbPath && !seenThumbPaths.has(thumbPath)) {
-        seenThumbPaths.add(thumbPath);
-        uniqueThumbPaths.push(thumbPath);
+      if (photos[pi] && photos[pi].thumbPath) {
+        thumbPaths.push(photos[pi].thumbPath);
       }
     }
-
-    var signedUrlByPath = new Map();
-    if (
-      uniqueThumbPaths.length > 0 &&
-      storageBucket &&
-      typeof storageBucket.createSignedUrls === 'function'
-    ) {
-      var BATCH_SIZE = 100;
-      for (var offset = 0; offset < uniqueThumbPaths.length; offset += BATCH_SIZE) {
-        var chunk = uniqueThumbPaths.slice(offset, offset + BATCH_SIZE);
-        try {
-          var signedRes = await storageBucket.createSignedUrls(chunk, expiresIn);
-          if (signedRes && !signedRes.error && Array.isArray(signedRes.data)) {
-            for (var si = 0; si < signedRes.data.length; si++) {
-              var item = signedRes.data[si];
-              if (!item || item.error) continue;
-              var signedUrl = item.signedUrl || item.signedURL || null;
-              var itemPath = item.path || chunk[si] || null;
-              if (signedUrl && itemPath) {
-                signedUrlByPath.set(itemPath, signedUrl);
-              }
-            }
-          }
-        } catch (_signedErr) {
-          /* non-blocking: leave thumbUrl = null so app.js lazy-loads visible thumbnails */
-        }
-      }
-    }
+    var signedUrlByPath = await signStoragePathsBatch(sb, bucket, thumbPaths, expiresIn);
 
     for (var pj = 0; pj < photos.length; pj++) {
       var ph = photos[pj];
@@ -1184,33 +1335,284 @@
       }
     }
 
-    var notes = (Array.isArray(notesRes.data) ? notesRes.data : [])
+    var notes = (Array.isArray(rawNoteRows) ? rawNoteRows : [])
       .map(unpackNoteRow)
       .filter(function (n) {
         return n && !n.deletedAt && !n.isPrivate && !n.private;
       });
 
-    var result = {
-      trip: trip,
-      stopOverrides: stopOverrides,
-      photos: photos,
-      notes: notes,
-      readOnly: true
-    };
+    return finalizeSharedTripResult(trip, stopOverrides, photos, notes, stopLocks);
+  }
 
-    var engine = root.ViajeEngine;
-    if (engine && typeof engine.sanitizeTripForReadOnly === 'function') {
-      try {
-        var sanitized = engine.sanitizeTripForReadOnly(result);
-        if (sanitized && (sanitized.trip || sanitized.photos || sanitized.notes)) {
-          result = Object.assign(result, sanitized, { readOnly: true });
-        }
-      } catch (_err) {
-        /* keep already-sanitized result */
-      }
+  /**
+   * Lists owner's stop locks for a trip (optionally scoped by shareToken).
+   */
+  async function loadOwnerStopLocks(tripId, shareToken) {
+    var cleanTripId = String(tripId || '').trim();
+    if (!cleanTripId) {
+      throw new TypeError('tripId is required for loadOwnerStopLocks.');
+    }
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para consultar los candados.');
     }
 
-    return result;
+    var query = sb
+      .from(TABLES.STOP_LOCKS)
+      .select('*')
+      .eq('owner_id', sess.userId)
+      .eq('trip_id', cleanTripId);
+
+    var cleanShareToken = shareToken ? String(shareToken).trim() : '';
+    if (cleanShareToken) {
+      query = query.eq('share_token', cleanShareToken);
+    }
+    query = query.order('start_at', { ascending: true });
+
+    var res = await query;
+    if (res.error) throw res.error;
+    return (Array.isArray(res.data) ? res.data : [])
+      .map(unpackStopLockRow)
+      .filter(Boolean);
+  }
+
+  /**
+   * Creates or updates a stop lock for (tripId, shareToken, placeNorm).
+   */
+  async function upsertStopLock(params) {
+    var input = params && typeof params === 'object' ? params : {};
+    var cleanTripId = String(input.tripId || '').trim();
+    var cleanShareToken = String(input.shareToken || '').trim();
+    var cleanPlaceNorm = String(input.placeNorm || '').trim();
+    if (!cleanTripId || !cleanShareToken || !cleanPlaceNorm) {
+      throw userError('tripId, shareToken y placeNorm son obligatorios para guardar el candado.');
+    }
+
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para configurar candados.');
+    }
+
+    var lockId = cleanTripId + '::' + cleanShareToken + '::' + cleanPlaceNorm;
+    var hasLat = input.lat !== undefined && input.lat !== null && input.lat !== '' && Number.isFinite(Number(input.lat));
+    var hasLng = input.lng !== undefined && input.lng !== null && input.lng !== '' && Number.isFinite(Number(input.lng));
+
+    var row = {
+      id: lockId,
+      trip_id: cleanTripId,
+      owner_id: sess.userId,
+      share_token: cleanShareToken,
+      stop_key: input.stopKey !== undefined && input.stopKey !== null && input.stopKey !== '' ? String(input.stopKey) : null,
+      place_norm: cleanPlaceNorm,
+      display_title: String(input.displayTitle || cleanPlaceNorm).trim() || cleanPlaceNorm,
+      country: input.country !== undefined && input.country !== null && input.country !== '' ? String(input.country) : null,
+      lat: hasLat ? Number(input.lat) : null,
+      lng: hasLng ? Number(input.lng) : null,
+      start_at: input.startAt !== undefined && input.startAt !== null && input.startAt !== '' ? String(input.startAt) : null,
+      clue_text: input.clueText !== undefined && input.clueText !== null ? String(input.clueText) : '',
+      is_locked: input.isLocked !== undefined ? Boolean(input.isLocked) : true,
+      unlocked_at: input.unlockedAt !== undefined ? (input.unlockedAt || null) : null,
+      updated_at: new Date().toISOString()
+    };
+
+    var res = await sb
+      .from(TABLES.STOP_LOCKS)
+      .upsert(row, { onConflict: 'id' });
+    if (res.error) throw res.error;
+
+    return unpackStopLockRow(row);
+  }
+
+  /**
+   * Unlocks all currently active stop locks for a trip (and optionally a specific shareToken).
+   */
+  async function releaseAllStopLocks(tripId, shareToken) {
+    var cleanTripId = String(tripId || '').trim();
+    if (!cleanTripId) {
+      throw new TypeError('tripId is required for releaseAllStopLocks.');
+    }
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para liberar los candados.');
+    }
+
+    var nowIso = new Date().toISOString();
+    var query = sb
+      .from(TABLES.STOP_LOCKS)
+      .update({
+        unlocked_at: nowIso,
+        updated_at: nowIso
+      })
+      .eq('owner_id', sess.userId)
+      .eq('trip_id', cleanTripId)
+      .eq('is_locked', true)
+      .is('unlocked_at', null);
+
+    var cleanShareToken = shareToken ? String(shareToken).trim() : '';
+    if (cleanShareToken) {
+      query = query.eq('share_token', cleanShareToken);
+    }
+
+    var res = await query;
+    if (res.error) throw res.error;
+
+    return {
+      ok: true,
+      tripId: cleanTripId,
+      shareToken: cleanShareToken || null,
+      unlockedAt: nowIso
+    };
+  }
+
+  /**
+   * Visitor action: uploads proof photo to unlocks/<tripId>/<reqId>.<ext> and calls viaje_submit_unlock_request RPC.
+   */
+  async function submitUnlockRequest(params) {
+    var input = params && typeof params === 'object' ? params : {};
+    var cleanShareToken = String(input.shareToken || '').trim();
+    var cleanTripId = String(input.tripId || '').trim();
+    var cleanLockId = String(input.lockId || '').trim();
+    var photoBlob = input.photoBlob;
+
+    if (!cleanShareToken || !cleanTripId || !cleanLockId) {
+      throw userError('Faltan datos de la parada o del enlace compartido.');
+    }
+    if (!photoBlob) {
+      throw userError('Adjunta una foto para enviar la solicitud de desbloqueo.');
+    }
+
+    var sb = requireClient();
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+
+    var reqId = 'req_' + Date.now().toString(36) + '_' + generateShareToken().slice(0, 10);
+    var mime = photoBlob && photoBlob.type ? String(photoBlob.type).toLowerCase() : '';
+    var ext = mime.indexOf('webp') !== -1 ? 'webp' : 'jpg';
+    var photoPath = 'unlocks/' + cleanTripId + '/' + reqId + '.' + ext;
+
+    var uploadRes = await sb.storage.from(bucket).upload(photoPath, photoBlob, {
+      upsert: false,
+      contentType: (photoBlob && photoBlob.type) || (ext === 'webp' ? 'image/webp' : 'image/jpeg')
+    });
+    if (uploadRes && uploadRes.error) throw uploadRes.error;
+
+    var rpcRes = await sb.rpc('viaje_submit_unlock_request', {
+      p_share_token: cleanShareToken,
+      p_lock_id: cleanLockId,
+      p_message: input.message !== undefined && input.message !== null ? String(input.message) : '',
+      p_photo_path: photoPath
+    });
+    if (rpcRes && rpcRes.error) throw rpcRes.error;
+
+    var rpcData = (rpcRes && rpcRes.data) || {};
+    return {
+      ok: rpcData.ok !== false,
+      id: rpcData.id || reqId,
+      status: rpcData.status || 'pending',
+      photoPath: photoPath
+    };
+  }
+
+  /**
+   * Lists unlock requests owned by the signed-in user with 1-hour signed photo URLs.
+   */
+  async function listUnlockRequests(tripId, status) {
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para revisar solicitudes de desbloqueo.');
+    }
+
+    var cfg = getConfig();
+    var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
+    var cleanTripId = tripId ? String(tripId).trim() : '';
+    var effectiveStatus = status === undefined ? 'pending' : (status ? String(status).trim() : '');
+
+    var query = sb
+      .from(TABLES.UNLOCK_REQUESTS)
+      .select('*')
+      .eq('owner_id', sess.userId);
+
+    if (cleanTripId) {
+      query = query.eq('trip_id', cleanTripId);
+    }
+    if (effectiveStatus) {
+      query = query.eq('status', effectiveStatus);
+    }
+    query = query.order('created_at', { ascending: false });
+
+    var res = await query;
+    if (res.error) throw res.error;
+
+    var rows = Array.isArray(res.data) ? res.data : [];
+    var photoPaths = [];
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i] && rows[i].photo_path) {
+        photoPaths.push(rows[i].photo_path);
+      }
+    }
+    var signedUrlByPath = await signStoragePathsBatch(sb, bucket, photoPaths, 3600);
+
+    return rows
+      .map(function (row) {
+        return unpackUnlockRequestRow(row, signedUrlByPath);
+      })
+      .filter(Boolean);
+  }
+
+  /**
+   * Owner action: approves or rejects an unlock request and unlocks the corresponding stop lock on approval.
+   */
+  async function reviewUnlockRequest(requestId, decision, lockId) {
+    var cleanRequestId = String(requestId || '').trim();
+    if (!cleanRequestId) {
+      throw new TypeError('requestId is required for reviewUnlockRequest.');
+    }
+    if (decision !== 'approved' && decision !== 'rejected') {
+      throw userError('Decisión inválida: debe ser "approved" o "rejected".');
+    }
+
+    var sb = requireClient();
+    var sess = await getSession();
+    if (!sess || !sess.userId) {
+      throw userError('Inicia sesión para aprobar o rechazar solicitudes.');
+    }
+
+    var nowIso = new Date().toISOString();
+    var reqRes = await sb
+      .from(TABLES.UNLOCK_REQUESTS)
+      .update({
+        status: decision,
+        reviewed_at: nowIso
+      })
+      .eq('id', cleanRequestId)
+      .eq('owner_id', sess.userId);
+    if (reqRes.error) throw reqRes.error;
+
+    var cleanLockId = lockId ? String(lockId).trim() : '';
+    if (decision === 'approved' && cleanLockId) {
+      var lockRes = await sb
+        .from(TABLES.STOP_LOCKS)
+        .update({
+          unlocked_at: nowIso,
+          updated_at: nowIso
+        })
+        .eq('id', cleanLockId)
+        .eq('owner_id', sess.userId);
+      if (lockRes.error) throw lockRes.error;
+    }
+
+    return {
+      ok: true,
+      id: cleanRequestId,
+      status: decision,
+      reviewedAt: nowIso,
+      lockId: cleanLockId || null,
+      unlockedAt: decision === 'approved' ? nowIso : null
+    };
   }
 
   var api = {
@@ -1240,7 +1642,13 @@
     listInboxFiles: listInboxFiles,
     countInboxFiles: countInboxFiles,
     togglePublicShare: togglePublicShare,
-    loadSharedTripByToken: loadSharedTripByToken
+    loadSharedTripByToken: loadSharedTripByToken,
+    loadOwnerStopLocks: loadOwnerStopLocks,
+    upsertStopLock: upsertStopLock,
+    releaseAllStopLocks: releaseAllStopLocks,
+    submitUnlockRequest: submitUnlockRequest,
+    listUnlockRequests: listUnlockRequests,
+    reviewUnlockRequest: reviewUnlockRequest
   };
 
   root.ViajeCloud = api;
