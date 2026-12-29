@@ -388,13 +388,16 @@ function buildPhotoObjectFromMeta(meta = {}) {
 
   const exifOffset = mergedExif.OffsetTimeOriginal || mergedExif.OffsetTime || null;
   const hintDate = normalizeExifDate(filenameHints.date || filenameHints.takenAt);
+  const fallbackMetaDate = meta.fallbackTakenAt ? normalizeExifDate(meta.fallbackTakenAt) : null;
   const fileModDate = meta.lastModified ? normalizeExifDate(meta.lastModified) : null;
   const refNowMs = Number.isFinite(meta.nowMs) ? Number(meta.nowMs) : Date.now();
 
-  const rawTakenAt = exifDate || hintDate || fileModDate || formatWallClockDate(new Date(refNowMs));
+  const rawTakenAt = exifDate || fallbackMetaDate || hintDate || fileModDate || formatWallClockDate(new Date(refNowMs));
   const dateSource = exifDate
     ? 'exif'
-    : (hintDate ? 'filename' : (fileModDate ? 'file_modified' : 'import_time'));
+    : (fallbackMetaDate
+      ? (meta.fallbackDateSource || 'icloud_metadata')
+      : (hintDate ? 'filename' : (fileModDate ? 'file_modified' : 'import_time')));
 
   const offsets = meta.cameraClockOffsets && typeof meta.cameraClockOffsets === 'object'
     ? meta.cameraClockOffsets
@@ -571,6 +574,15 @@ function buildPhotoObjectFromMeta(meta = {}) {
   }
   if (skippedClockOffset) {
     photo.skippedClockOffset = true;
+  }
+  if (typeof meta.caption === 'string') {
+    photo.caption = meta.caption;
+  }
+  if (meta.icloudPhotoGuid) {
+    photo.icloudPhotoGuid = String(meta.icloudPhotoGuid);
+  }
+  if (meta.source) {
+    photo.source = String(meta.source);
   }
 
   return photo;
@@ -973,9 +985,20 @@ async function listStorageFilesRecursive(supabase, bucket, prefix) {
   return collected;
 }
 
+function extractICloudUrlFromTrip(tripRow) {
+  const settings = tripRow && tripRow.settings && typeof tripRow.settings === 'object' ? tripRow.settings : {};
+  const dataObj = tripRow && tripRow.data && typeof tripRow.data === 'object' ? tripRow.data : {};
+  const raw =
+    (tripRow && typeof tripRow.icloud_shared_album_url === 'string' ? tripRow.icloud_shared_album_url : '') ||
+    (typeof settings.icloudSharedAlbumUrl === 'string' ? settings.icloudSharedAlbumUrl : '') ||
+    (typeof dataObj.icloudSharedAlbumUrl === 'string' ? dataObj.icloudSharedAlbumUrl : '') ||
+    (typeof process.env.ICLOUD_SHARED_ALBUM_URL === 'string' ? process.env.ICLOUD_SHARED_ALBUM_URL : '');
+  return String(raw || '').trim() || null;
+}
+
 function extractTripConfig(tripRow) {
   if (!tripRow || typeof tripRow !== 'object') {
-    return { itineraryRanges: [], cameraClockOffsets: {} };
+    return { itineraryRanges: [], cameraClockOffsets: {}, icloudSharedAlbumUrl: null };
   }
   const settings = tripRow.settings && typeof tripRow.settings === 'object' ? tripRow.settings : {};
   const dataObj = tripRow.data && typeof tripRow.data === 'object' ? tripRow.data : {};
@@ -1000,7 +1023,317 @@ function extractTripConfig(tripRow) {
       ? dataObj.cameraClockOffsets
       : {});
 
-  return { itineraryRanges, cameraClockOffsets };
+  const icloudSharedAlbumUrl =
+    String(
+      (typeof tripRow.icloud_shared_album_url === 'string' ? tripRow.icloud_shared_album_url : '') ||
+      (typeof settings.icloudSharedAlbumUrl === 'string' ? settings.icloudSharedAlbumUrl : '') ||
+      (typeof dataObj.icloudSharedAlbumUrl === 'string' ? dataObj.icloudSharedAlbumUrl : '')
+    ).trim() || null;
+
+  return { itineraryRanges, cameraClockOffsets, icloudSharedAlbumUrl };
+}
+
+// ---------------------------------------------------------------------------
+// iCloud Shared Album Sync Helpers (sharedstreams / webstream / webasseturls)
+// ---------------------------------------------------------------------------
+
+const ICLOUD_TOKEN_RE = /^[A-Za-z0-9_-]{8,40}$/;
+
+function extractICloudAlbumToken(input) {
+  if (typeof input !== 'string') return null;
+  const raw = input.trim();
+  if (!raw) return null;
+
+  if (ICLOUD_TOKEN_RE.test(raw)) {
+    return raw;
+  }
+
+  if (raw.startsWith('#')) {
+    const rawHash = raw.slice(1).trim();
+    const parts = rawHash.split(';');
+    if (parts.length > 2) return null;
+    if (parts.length === 2 && !/^[A-Za-z0-9_-]{1,80}$/.test(parts[1].trim())) {
+      return null;
+    }
+    const token = parts[0].trim();
+    return ICLOUD_TOKEN_RE.test(token) ? token : null;
+  }
+
+  let candidateUrl = raw;
+  if (/^(?:www\.)?icloud\.com\//i.test(candidateUrl)) {
+    candidateUrl = `https://${candidateUrl}`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch (_err) {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'icloud.com' && host !== 'www.icloud.com') {
+    return null;
+  }
+
+  if (!/^\/sharedalbum(?:\/|$)/i.test(parsed.pathname || '')) {
+    return null;
+  }
+
+  const rawHash = (parsed.hash || '').replace(/^#/, '').trim();
+  if (!rawHash) return null;
+  const parts = rawHash.split(';');
+  if (parts.length > 2) return null;
+  if (parts.length === 2 && !/^[A-Za-z0-9_-]{1,80}$/.test(parts[1].trim())) {
+    return null;
+  }
+  const token = parts[0].trim();
+  return ICLOUD_TOKEN_RE.test(token) ? token : null;
+}
+
+function isAllowedAppleHost(hostname) {
+  if (typeof hostname !== 'string') return false;
+  const clean = hostname.trim();
+  if (!clean) return false;
+  return /^[a-z0-9-]+\.icloud\.com$/i.test(clean);
+}
+
+function isAllowedAppleAssetHost(hostname) {
+  if (typeof hostname !== 'string') return false;
+  const clean = hostname.trim();
+  if (!clean || clean.startsWith('.') || clean.startsWith('-') || clean.includes('..')) {
+    return false;
+  }
+  return /^[a-z0-9.-]+\.(icloud-content\.com|icloud\.com|apple-cloudkit\.com|cdn-apple\.com)$/i.test(clean);
+}
+
+function isVideoDerivativeEntry(key, deriv) {
+  const k = String(key || '').toLowerCase();
+  const mime = String((deriv && deriv.mimeType) || '').toLowerCase();
+  const ext = String((deriv && deriv.fileExtension) || '').toLowerCase();
+  const assetType = String((deriv && deriv.mediaAssetType) || '').toLowerCase();
+  if (assetType === 'video' || mime.startsWith('video/') || /^(mp4|mov|m4v)$/.test(ext)) {
+    return true;
+  }
+  return /(?:^|[_-])(video|movie|mp4|mov|m4v|360p|480p|720p|1080p)(?:$|[_-])/.test(k);
+}
+
+function isPosterDerivativeKey(key) {
+  return /poster/i.test(String(key || ''));
+}
+
+function pickBestPhotoDerivative(derivatives) {
+  if (!derivatives || typeof derivatives !== 'object' || Array.isArray(derivatives)) {
+    return null;
+  }
+
+  const allCandidates = [];
+  const keys = Object.keys(derivatives);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const d = derivatives[key];
+    if (!d || typeof d !== 'object') continue;
+    const checksum = typeof d.checksum === 'string' ? d.checksum.trim() : '';
+    if (!checksum) continue;
+    if (isVideoDerivativeEntry(key, d)) continue;
+
+    const fileSize = Number.isFinite(Number(d.fileSize)) && Number(d.fileSize) >= 0 ? Number(d.fileSize) : 0;
+    const width = Number.isFinite(Number(d.width)) && Number(d.width) >= 0 ? Number(d.width) : 0;
+    const height = Number.isFinite(Number(d.height)) && Number(d.height) >= 0 ? Number(d.height) : 0;
+
+    allCandidates.push({
+      key,
+      checksum,
+      fileSize,
+      width,
+      height,
+      isPoster: isPosterDerivativeKey(key)
+    });
+  }
+
+  if (allCandidates.length === 0) return null;
+
+  const nonPosters = allCandidates.filter((c) => !c.isPoster);
+  const pool = nonPosters.length > 0 ? nonPosters : allCandidates;
+
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i];
+    if (cand.fileSize !== best.fileSize) {
+      if (cand.fileSize > best.fileSize) best = cand;
+      continue;
+    }
+    const candArea = cand.width * cand.height;
+    const bestArea = best.width * best.height;
+    if (candArea !== bestArea) {
+      if (candArea > bestArea) best = cand;
+      continue;
+    }
+    if (Number(cand.key) > Number(best.key)) {
+      best = cand;
+    }
+  }
+
+  return {
+    key: best.key,
+    checksum: best.checksum,
+    fileSize: best.fileSize,
+    width: best.width,
+    height: best.height
+  };
+}
+
+function maskICloudToken(token) {
+  const s = String(token || '');
+  if (s.length <= 6) return '***';
+  return `${s.slice(0, 3)}***${s.slice(-2)}`;
+}
+
+async function parseJsonSafe(res) {
+  if (!res) return null;
+  if (typeof res.json === 'function') {
+    try {
+      return await res.json();
+    } catch (_err) {
+      return null;
+    }
+  }
+  if (typeof res.text === 'function') {
+    try {
+      const txt = await res.text();
+      return txt ? JSON.parse(txt) : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function fetchICloudSharedAlbumStream(token, fetchFn) {
+  const cleanToken = extractICloudAlbumToken(token);
+  if (!cleanToken) {
+    throw new Error('Token de álbum compartido de iCloud inválido.');
+  }
+  const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    throw new Error('fetch no disponible para consultar álbum compartido de iCloud.');
+  }
+
+  let host = 'p01-sharedstreams.icloud.com';
+  const maxHops = 4;
+
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const endpoint = `https://${host}/${encodeURIComponent(cleanToken)}/sharedstreams/webstream`;
+    const res = await doFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({ streamCtag: null })
+    });
+
+    if (res && res.status === 330) {
+      const body330 = await parseJsonSafe(res);
+      const headerHost =
+        res.headers && typeof res.headers.get === 'function'
+          ? res.headers.get('X-Apple-MMe-Host') || res.headers.get('x-apple-mme-host')
+          : null;
+      const nextHost = String((body330 && body330['X-Apple-MMe-Host']) || headerHost || '').trim();
+      if (!isAllowedAppleHost(nextHost)) {
+        throw new Error(`Host de redirección iCloud (330) no permitido o ausente (álbum ${maskICloudToken(cleanToken)}).`);
+      }
+      if (hop >= maxHops) {
+        throw new Error(`Se excedió el máximo de redirecciones (330) en iCloud para álbum ${maskICloudToken(cleanToken)}.`);
+      }
+      host = nextHost;
+      continue;
+    }
+
+    if (!res || !res.ok) {
+      const status = res ? res.status : 'NO_RESPONSE';
+      throw new Error(`Error al consultar iCloud webstream: HTTP ${status} en ${host} (álbum ${maskICloudToken(cleanToken)}).`);
+    }
+
+    const json = await parseJsonSafe(res);
+    if (!json || typeof json !== 'object') {
+      throw new Error(`Respuesta JSON inválida de iCloud webstream (álbum ${maskICloudToken(cleanToken)}).`);
+    }
+
+    return {
+      host,
+      streamName: typeof json.streamName === 'string' ? json.streamName : '',
+      photos: Array.isArray(json.photos) ? json.photos : []
+    };
+  }
+
+  throw new Error(`No se pudo resolver iCloud webstream (álbum ${maskICloudToken(cleanToken)}).`);
+}
+
+async function fetchICloudAssetUrls(host, token, photoGuids, fetchFn) {
+  if (!isAllowedAppleHost(host)) {
+    throw new Error(`Host de iCloud no permitido para webasseturls: ${String(host || '')}`);
+  }
+  const cleanToken = extractICloudAlbumToken(token);
+  if (!cleanToken) {
+    throw new Error('Token de álbum compartido de iCloud inválido.');
+  }
+  const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    throw new Error('fetch no disponible para consultar webasseturls de iCloud.');
+  }
+
+  const guids = Array.from(
+    new Set(
+      (Array.isArray(photoGuids) ? photoGuids : [])
+        .map((g) => (typeof g === 'string' ? g.trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  const urlMap = new Map();
+  if (guids.length === 0) return urlMap;
+
+  const CHUNK_SIZE = 25;
+  for (let i = 0; i < guids.length; i += CHUNK_SIZE) {
+    const chunk = guids.slice(i, i + CHUNK_SIZE);
+    const endpoint = `https://${host.trim()}/${encodeURIComponent(cleanToken)}/sharedstreams/webasseturls`;
+    const res = await doFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({ photoGuids: chunk })
+    });
+
+    if (!res || !res.ok) {
+      const status = res ? res.status : 'NO_RESPONSE';
+      throw new Error(`Error al consultar iCloud webasseturls: HTTP ${status} en ${host} (álbum ${maskICloudToken(cleanToken)}).`);
+    }
+
+    const json = await parseJsonSafe(res);
+    const items = json && json.items && typeof json.items === 'object' ? json.items : {};
+    const checksums = Object.keys(items);
+    for (let j = 0; j < checksums.length; j++) {
+      const checksum = checksums[j];
+      const item = items[checksum];
+      if (!item || typeof item !== 'object') continue;
+      const loc = typeof item.url_location === 'string' ? item.url_location.trim() : '';
+      const urlPath = typeof item.url_path === 'string' ? item.url_path.trim() : '';
+      if (!loc || !urlPath || !isAllowedAppleAssetHost(loc)) {
+        continue;
+      }
+      const normalizedPath = urlPath.startsWith('/') ? urlPath : `/${urlPath}`;
+      urlMap.set(checksum, `https://${loc}${normalizedPath}`);
+    }
+  }
+
+  return urlMap;
 }
 
 async function resolveOrCreateTripForOwner(supabase, ownerId, requestedTripId) {
@@ -1042,7 +1375,7 @@ async function resolveOrCreateTripForOwner(supabase, ownerId, requestedTripId) {
   return inserted || newTripRow;
 }
 
-async function loadActivePhotosForOwner(supabase, ownerId) {
+async function loadAllPhotosForOwner(supabase, ownerId) {
   const allRows = [];
   let from = 0;
   const pageSize = 1000;
@@ -1052,7 +1385,6 @@ async function loadActivePhotosForOwner(supabase, ownerId) {
       .from('viaje_photos')
       .select('id, trip_id, data, thumb_path, full_path, updated_at, deleted_at')
       .eq('owner_id', ownerId)
-      .is('deleted_at', null)
       .range(from, from + pageSize - 1);
 
     if (error) throw error;
@@ -1062,11 +1394,19 @@ async function loadActivePhotosForOwner(supabase, ownerId) {
     from += pageSize;
   }
 
+  return allRows;
+}
+
+async function loadActivePhotosForOwner(supabase, ownerId) {
+  const allRows = await loadAllPhotosForOwner(supabase, ownerId);
+  const activeRows = [];
   const existingFingerprints = new Set();
   const manualLockedIds = new Set();
 
   for (let i = 0; i < allRows.length; i++) {
     const row = allRows[i];
+    if (row && row.deleted_at) continue;
+    activeRows.push(row);
     const pData = row && row.data && typeof row.data === 'object' ? row.data : {};
     if (pData.fingerprint) {
       existingFingerprints.add(pData.fingerprint);
@@ -1076,10 +1416,312 @@ async function loadActivePhotosForOwner(supabase, ownerId) {
     }
   }
 
-  return { rows: allRows, existingFingerprints, manualLockedIds };
+  return { rows: activeRows, allRows, existingFingerprints, manualLockedIds };
 }
 
-async function processSupabaseInbox(args) {
+async function processICloudSharedAlbumForTrip({
+  supabase,
+  bucket,
+  tripRow,
+  existingRows,
+  sharp,
+  exifr,
+  heicConvert,
+  fetchFn,
+  geocoder
+}) {
+  const url = extractICloudUrlFromTrip(tripRow);
+  const token = extractICloudAlbumToken(url);
+  if (!token) {
+    return {
+      processed: 0,
+      skippedExisting: 0,
+      skippedVideos: 0,
+      failed: 0,
+      error: url ? 'URL o token de álbum compartido de iCloud inválido.' : 'No hay URL de álbum compartido de iCloud configurada.'
+    };
+  }
+
+  const ownerId = tripRow && tripRow.owner_id ? String(tripRow.owner_id).trim() : '';
+  const tripId = tripRow && tripRow.id ? String(tripRow.id).trim() : '';
+  if (!ownerId || !tripId) {
+    return {
+      processed: 0,
+      skippedExisting: 0,
+      skippedVideos: 0,
+      failed: 0,
+      error: 'Falta owner_id o id en tripRow.'
+    };
+  }
+
+  const rows = Array.isArray(existingRows)
+    ? existingRows
+    : (supabase ? await loadAllPhotosForOwner(supabase, ownerId) : []);
+
+  const existingGuids = new Set();
+  const existingFingerprints = new Set();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const pData = row && row.data && typeof row.data === 'object' ? row.data : {};
+    if (pData.icloudPhotoGuid) {
+      existingGuids.add(String(pData.icloudPhotoGuid));
+    }
+    if (!row.deleted_at && pData.fingerprint) {
+      existingFingerprints.add(pData.fingerprint);
+    }
+  }
+
+  let stream;
+  try {
+    stream = await fetchICloudSharedAlbumStream(token, fetchFn);
+  } catch (err) {
+    return {
+      processed: 0,
+      skippedExisting: 0,
+      skippedVideos: 0,
+      failed: 0,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+
+  let skippedVideos = 0;
+  let skippedExisting = 0;
+  const newPhotos = [];
+
+  for (let i = 0; i < stream.photos.length; i++) {
+    const p = stream.photos[i];
+    if (!p || typeof p !== 'object') continue;
+    if (String(p.mediaAssetType || '').toLowerCase() === 'video') {
+      skippedVideos += 1;
+      continue;
+    }
+    const guid = p.photoGuid ? String(p.photoGuid).trim() : '';
+    if (!guid) continue;
+    if (existingGuids.has(guid)) {
+      skippedExisting += 1;
+      continue;
+    }
+    newPhotos.push(p);
+  }
+
+  const saveTripSyncSummary = async (summaryObj) => {
+    if (!supabase || typeof supabase.from !== 'function') return;
+    try {
+      const syncAt = new Date().toISOString();
+      const baseSettings = tripRow.settings && typeof tripRow.settings === 'object' ? tripRow.settings : {};
+      const nextSettings = Object.assign({}, baseSettings, {
+        icloudLastSyncAt: syncAt,
+        icloudLastSyncSummary: Object.assign({}, summaryObj, { syncedAt: syncAt })
+      });
+      const { error: updErr } = await supabase
+        .from('viaje_trips')
+        .update({ settings: nextSettings, updated_at: syncAt })
+        .eq('id', tripId);
+      if (updErr) {
+        console.warn(`[icloud] No se pudo actualizar settings de viaje ${tripId}:`, updErr.message || updErr);
+      }
+    } catch (updCatchErr) {
+      console.warn(`[icloud] Error actualizando settings de viaje ${tripId}:`, updCatchErr && updCatchErr.message ? updCatchErr.message : updCatchErr);
+    }
+  };
+
+  if (newPhotos.length === 0) {
+    const out = {
+      processed: 0,
+      skippedExisting,
+      skippedVideos,
+      failed: 0,
+      streamName: stream.streamName || ''
+    };
+    await saveTripSyncSummary(out);
+    return out;
+  }
+
+  const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
+  let assetUrlMap;
+  try {
+    assetUrlMap = await fetchICloudAssetUrls(
+      stream.host,
+      token,
+      newPhotos.map((p) => p.photoGuid),
+      doFetch
+    );
+  } catch (err) {
+    return {
+      processed: 0,
+      skippedExisting,
+      skippedVideos,
+      failed: newPhotos.length,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+
+  const { itineraryRanges, cameraClockOffsets } = extractTripConfig(tripRow);
+  const activeGeocoder = geocoder || createOnlineGeocoder();
+  const activeBucket = bucket || DEFAULT_BUCKET;
+
+  let processed = 0;
+  let failed = 0;
+
+  for (let i = 0; i < newPhotos.length; i++) {
+    const p = newPhotos[i];
+    const guid = String(p.photoGuid).trim();
+
+    try {
+      const bestDeriv = pickBestPhotoDerivative(p.derivatives);
+      if (!bestDeriv) {
+        throw new Error(`Sin derivado de imagen válido para photoGuid ${guid}`);
+      }
+
+      const assetUrl = assetUrlMap.get(bestDeriv.checksum);
+      if (!assetUrl) {
+        throw new Error(`Sin URL de descarga válida para checksum ${bestDeriv.checksum}`);
+      }
+
+      let parsedAssetUrl;
+      try {
+        parsedAssetUrl = new URL(assetUrl);
+      } catch (_urlErr) {
+        throw new Error(`URL de descarga inválida para ${guid}`);
+      }
+      if (parsedAssetUrl.protocol !== 'https:' || !isAllowedAppleAssetHost(parsedAssetUrl.hostname)) {
+        throw new Error(`Host de descarga no permitido: ${parsedAssetUrl.hostname}`);
+      }
+
+      const dlRes = await doFetch(assetUrl);
+      if (!dlRes || !dlRes.ok) {
+        throw new Error(`Error descargando foto iCloud ${guid}: HTTP ${dlRes ? dlRes.status : 'NO_RESPONSE'}`);
+      }
+
+      const arrayBuf = await dlRes.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuf);
+      const rawSize = bytes.byteLength;
+
+      const detectedFmt = ViajeRaw.detectFormatFromBytes(bytes, 'icloud_photo.jpg');
+      const ext = (detectedFmt && detectedFmt.ext) || 'jpg';
+      const rawName =
+        p.fileName ||
+        p.originalFileName ||
+        `icloud_${guid.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20)}.${ext}`;
+      const cleanName = normalizeInboxFileName(rawName, ownerId) || `icloud_${guid.slice(0, 12)}.${ext}`;
+
+      const metaInfo = await extractPhotoMetadata(bytes, cleanName, exifr);
+      const fallbackDate = p.dateCreated || p.batchDateCreated || null;
+
+      const prePhoto = buildPhotoObjectFromMeta({
+        fileName: cleanName,
+        fileSize: rawSize,
+        formatInfo: metaInfo.formatInfo,
+        exif: metaInfo.mergedExif,
+        filenameHints: metaInfo.filenameHints,
+        cameraClockOffsets,
+        fallbackTakenAt: fallbackDate,
+        fallbackDateSource: 'icloud_metadata'
+      });
+
+      if (existingFingerprints.has(prePhoto.fingerprint)) {
+        skippedExisting += 1;
+        existingGuids.add(guid);
+        continue;
+      }
+
+      const rendered = await decodeAndResizeImage(bytes, metaInfo, sharp, heicConvert);
+
+      let geocodeResult = null;
+      const rawLat = metaInfo.mergedExif.latitude !== undefined ? metaInfo.mergedExif.latitude : metaInfo.mergedExif.lat;
+      const rawLng = metaInfo.mergedExif.longitude !== undefined ? metaInfo.mergedExif.longitude : metaInfo.mergedExif.lng;
+      const numLat = rawLat != null && rawLat !== '' ? Number(rawLat) : null;
+      const numLng = rawLng != null && rawLng !== '' ? Number(rawLng) : null;
+
+      if (ViajeEngine.hasValidCoords(numLat, numLng)) {
+        geocodeResult = await activeGeocoder.reverseGeocode(numLat, numLng);
+      }
+
+      const photoId = generatePhotoId();
+      const thumbPath = `${ownerId}/${photoId}_thumb.webp`;
+      const fullPath = `${ownerId}/${photoId}_full.webp`;
+
+      const photo = buildPhotoObjectFromMeta({
+        id: photoId,
+        tripId,
+        ownerId,
+        fileName: cleanName,
+        fileSize: rawSize,
+        mimeType: metaInfo.formatInfo && metaInfo.formatInfo.mime,
+        formatInfo: metaInfo.formatInfo,
+        width: rendered.width,
+        height: rendered.height,
+        exif: metaInfo.mergedExif,
+        filenameHints: metaInfo.filenameHints,
+        cameraClockOffsets,
+        itineraryRanges,
+        geocodeResult,
+        visualSignature: rendered.visualSignature,
+        fallbackTakenAt: fallbackDate,
+        fallbackDateSource: 'icloud_metadata',
+        caption: typeof p.caption === 'string' ? p.caption : '',
+        icloudPhotoGuid: guid,
+        source: 'icloud_shared_album',
+        thumbPath,
+        fullPath
+      });
+
+      const { error: upThumbErr } = await supabase.storage.from(activeBucket).upload(thumbPath, rendered.thumbBuffer, {
+        contentType: 'image/webp',
+        upsert: true
+      });
+      if (upThumbErr) throw upThumbErr;
+
+      const { error: upFullErr } = await supabase.storage.from(activeBucket).upload(fullPath, rendered.fullBuffer, {
+        contentType: 'image/webp',
+        upsert: true
+      });
+      if (upFullErr) throw upFullErr;
+
+      const photoRow = {
+        id: photo.id,
+        trip_id: tripId,
+        owner_id: ownerId,
+        data: photo,
+        thumb_path: thumbPath,
+        full_path: fullPath,
+        updated_at: photo.updatedAt,
+        deleted_at: null
+      };
+
+      const { error: upsertErr } = await supabase
+        .from('viaje_photos')
+        .upsert(photoRow, { onConflict: 'id' });
+      if (upsertErr) throw upsertErr;
+
+      existingGuids.add(guid);
+      existingFingerprints.add(photo.fingerprint);
+      if (Array.isArray(existingRows)) {
+        existingRows.push(photoRow);
+      }
+      processed += 1;
+    } catch (err) {
+      console.error(`[icloud] Error procesando foto ${guid} (trip ${tripId}):`, err && err.message ? err.message : err);
+      failed += 1;
+    }
+  }
+
+  const out = {
+    processed,
+    skippedExisting,
+    skippedVideos,
+    failed,
+    streamName: stream.streamName || ''
+  };
+
+  if (failed === 0) {
+    await saveTripSyncSummary(out);
+  }
+
+  return out;
+}
+
+async function runSupabaseMode(args) {
   const supabaseUrl = String(process.env.SUPABASE_URL || '').trim();
   const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const bucket = String(args.bucket || process.env.STORAGE_BUCKET || DEFAULT_BUCKET).trim() || DEFAULT_BUCKET;
@@ -1132,8 +1774,17 @@ async function processSupabaseInbox(args) {
     failed: 0,
     deletedInbox: 0,
     skippedUnsupported: 0,
-    owners: []
+    owners: [],
+    icloud: {
+      albumsChecked: 0,
+      processed: 0,
+      skippedExisting: 0,
+      skippedVideos: 0,
+      failed: 0
+    }
   };
+
+  const allPhotosByOwner = new Map();
 
   for (let oIdx = 0; oIdx < ownerIds.length; oIdx++) {
     const ownerId = ownerIds[oIdx];
@@ -1161,7 +1812,8 @@ async function processSupabaseInbox(args) {
     ownerSummary.tripId = activeTripId;
 
     const { itineraryRanges, cameraClockOffsets } = extractTripConfig(tripRow);
-    const { existingFingerprints, manualLockedIds } = await loadActivePhotosForOwner(supabase, ownerId);
+    const { allRows, existingFingerprints, manualLockedIds } = await loadActivePhotosForOwner(supabase, ownerId);
+    allPhotosByOwner.set(ownerId, allRows);
 
     for (let fIdx = 0; fIdx < files.length; fIdx++) {
       const fileItem = files[fIdx];
@@ -1287,6 +1939,7 @@ async function processSupabaseInbox(args) {
         if (upsertErr) throw upsertErr;
 
         existingFingerprints.add(photo.fingerprint);
+        allRows.push(photoRow);
         ownerSummary.processed += 1;
         summary.processed += 1;
 
@@ -1308,9 +1961,77 @@ async function processSupabaseInbox(args) {
     summary.owners.push(ownerSummary);
   }
 
+  // Sincronización de Álbumes Compartidos de iCloud configurados en viaje_trips
+  try {
+    let tripsQuery = supabase.from('viaje_trips').select('*').order('updated_at', { ascending: false });
+    if (envOwnerId) {
+      tripsQuery = tripsQuery.eq('owner_id', envOwnerId);
+    }
+    if (envTripId) {
+      tripsQuery = tripsQuery.eq('id', envTripId);
+    }
+
+    const { data: tripRows, error: tripsErr } = await tripsQuery;
+    if (tripsErr) throw tripsErr;
+
+    const envICloudUrl = String(process.env.ICLOUD_SHARED_ALBUM_URL || '').trim();
+    const listTrips = Array.isArray(tripRows) ? tripRows : [];
+    const icloudTrips = listTrips.filter((row) => {
+      if (!row || typeof row !== 'object') return false;
+      const cfg = extractTripConfig(row);
+      if (cfg.icloudSharedAlbumUrl) return true;
+      if (envICloudUrl && (envOwnerId || envTripId || listTrips.length === 1)) return true;
+      return false;
+    });
+
+    if (icloudTrips.length === 0 && envICloudUrl && envOwnerId) {
+      const createdTrip = await resolveOrCreateTripForOwner(supabase, envOwnerId, envTripId || null);
+      if (createdTrip) {
+        icloudTrips.push(createdTrip);
+      }
+    }
+
+    for (let tIdx = 0; tIdx < icloudTrips.length; tIdx++) {
+      const tripRow = icloudTrips[tIdx];
+      const ownerId = tripRow && tripRow.owner_id ? String(tripRow.owner_id).trim() : '';
+      if (!ownerId) continue;
+
+      let existingRows = allPhotosByOwner.get(ownerId);
+      if (!existingRows) {
+        existingRows = await loadAllPhotosForOwner(supabase, ownerId);
+        allPhotosByOwner.set(ownerId, existingRows);
+      }
+
+      summary.icloud.albumsChecked += 1;
+      const albumRes = await processICloudSharedAlbumForTrip({
+        supabase,
+        bucket,
+        tripRow,
+        existingRows,
+        sharp,
+        exifr,
+        heicConvert,
+        geocoder
+      });
+
+      summary.icloud.processed += albumRes.processed || 0;
+      summary.icloud.skippedExisting += albumRes.skippedExisting || 0;
+      summary.icloud.skippedVideos += albumRes.skippedVideos || 0;
+      summary.icloud.failed += albumRes.failed || 0;
+
+      if (albumRes.error) {
+        console.warn(`[icloud] Aviso en viaje ${tripRow.id}: ${albumRes.error}`);
+      }
+    }
+  } catch (icloudErr) {
+    console.error('[icloud] Error consultando álbumes compartidos:', icloudErr && icloudErr.message ? icloudErr.message : icloudErr);
+  }
+
   console.log(JSON.stringify(summary, null, 2));
   return summary;
 }
+
+const processSupabaseInbox = runSupabaseMode;
 
 // ---------------------------------------------------------------------------
 // Mode 2: Local / --dry-run
@@ -1467,7 +2188,7 @@ async function main() {
     await processLocalDirectory(args);
     return;
   }
-  await processSupabaseInbox(args);
+  await runSupabaseMode(args);
 }
 
 if (require.main === module) {
@@ -1482,5 +2203,17 @@ module.exports = {
   isSupportedImageFile,
   buildPhotoObjectFromMeta,
   normalizeInboxFileName,
-  stripInboxPrefix
+  stripInboxPrefix,
+  extractICloudAlbumToken,
+  isAllowedAppleHost,
+  isAllowedAppleAssetHost,
+  pickBestPhotoDerivative,
+  fetchICloudSharedAlbumStream,
+  fetchICloudAssetUrls,
+  extractICloudUrlFromTrip,
+  extractTripConfig,
+  loadAllPhotosForOwner,
+  processICloudSharedAlbumForTrip,
+  runSupabaseMode,
+  processSupabaseInbox
 };
