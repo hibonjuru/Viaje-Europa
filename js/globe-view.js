@@ -339,11 +339,21 @@
 
   function haversineKm(a, b) {
     if (!a || !b) return 0;
-    const dLat = toRad(b.lat - a.lat);
-    const dLng = toRad(b.lng - a.lng);
+    if (globalScope && globalScope.ViajeGeo && typeof globalScope.ViajeGeo.distanceKm === 'function') {
+      return globalScope.ViajeGeo.distanceKm(a, b);
+    }
+    const lat1 = Number(a.lat);
+    const lng1 = Number(a.lng);
+    const lat2 = Number(b.lat);
+    const lng2 = Number(b.lng);
+    if (!Number.isFinite(lat1) || !Number.isFinite(lng1) || !Number.isFinite(lat2) || !Number.isFinite(lng2)) {
+      return 0;
+    }
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
     const sinLat = Math.sin(dLat * 0.5);
     const sinLng = Math.sin(dLng * 0.5);
-    const h = sinLat * sinLat + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
+    const h = sinLat * sinLat + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * sinLng * sinLng;
     return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(Math.max(0, h))));
   }
 
@@ -354,6 +364,28 @@
     const omega = Math.acos(dot);
     if (omega < 0.0001) return { lat: a.lat, lng: a.lng };
     const sinO = Math.sin(omega);
+    if (Math.abs(sinO) < 1e-6) {
+      // Antipodal points (dot ≈ -1): rotate along a deterministic great circle
+      const ref = Math.abs(va.y) < 0.9 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+      const ax = va.y * ref.z - va.z * ref.y;
+      const ay = va.z * ref.x - va.x * ref.z;
+      const az = va.x * ref.y - va.y * ref.x;
+      const aLen = Math.hypot(ax, ay, az) || 1;
+      const ux = ax / aLen, uy = ay / aLen, uz = az / aLen;
+      const px = uy * va.z - uz * va.y;
+      const py = uz * va.x - ux * va.z;
+      const pz = ux * va.y - uy * va.x;
+      const theta = Math.PI * t;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const x = va.x * cosT + px * sinT;
+      const y = va.y * cosT + py * sinT;
+      const z = va.z * cosT + pz * sinT;
+      return {
+        lat: toDeg(Math.asin(clamp(y, -1, 1))),
+        lng: toDeg(Math.atan2(x, z))
+      };
+    }
     const w1 = Math.sin((1 - t) * omega) / sinO;
     const w2 = Math.sin(t * omega) / sinO;
     const x = va.x * w1 + vb.x * w2;
@@ -424,6 +456,14 @@
       return cc.slice(0, 3);
     }
     return city ? city.replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 3) || 'STP' : 'STP';
+  }
+
+  function parseOptionalNonNegKm(rawVal) {
+    if (rawVal === null || rawVal === undefined || rawVal === '' || typeof rawVal === 'boolean') {
+      return null;
+    }
+    const num = Number(rawVal);
+    return Number.isFinite(num) ? Math.max(0, num) : null;
   }
 
   function normalizeJourney(journey) {
@@ -505,9 +545,8 @@
         if (!from || !to) continue;
 
         const computedKm = haversineKm(from, to);
-        const km = Number.isFinite(Number(matched.km ?? matched.distanceKm))
-          ? Math.max(0, Number(matched.km ?? matched.distanceKm))
-          : computedKm;
+        const parsedKm = parseOptionalNonNegKm(matched.km) ?? parseOptionalNonNegKm(matched.distanceKm);
+        const km = parsedKm !== null ? parsedKm : computedKm;
         let mode = String(matched.mode || matched.transport || inferTransportMode(km)).toLowerCase();
         if (mode === 'road') mode = 'car';
         if (!VEHICLE_ICONS[mode]) mode = inferTransportMode(km);
@@ -541,9 +580,8 @@
         const matched = from.nextLeg || null;
 
         const computedKm = haversineKm(from, to);
-        const km = Number.isFinite(Number(matched?.km ?? matched?.distanceKm))
-          ? Math.max(0, Number(matched.km ?? matched.distanceKm))
-          : computedKm;
+        const parsedKm = parseOptionalNonNegKm(matched?.km) ?? parseOptionalNonNegKm(matched?.distanceKm);
+        const km = parsedKm !== null ? parsedKm : computedKm;
         let mode = String(matched?.mode || matched?.transport || inferTransportMode(km)).toLowerCase();
         if (mode === 'road') mode = 'car';
         if (!VEHICLE_ICONS[mode]) mode = inferTransportMode(km);
@@ -644,7 +682,6 @@
       this.destroyed = false;
       this.viewport = { w: 1, h: 1, R: 200, cx: 0.5, cy: 0.5, cyOffset: 0 };
 
-      this._styleCacheFrame = -1;
       this._tokens = { ...DEFAULT_TOKENS };
       this._isLight = true;
 
@@ -713,7 +750,9 @@
       const dpr = Math.min(globalScope.devicePixelRatio || 1, 2);
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
-      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this.ctx) {
+        this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
       this._updateViewportMetrics();
       this._measureAllPins();
     }
@@ -1530,6 +1569,7 @@
       this._updateViewportMetrics();
       const { w, h, R, cx, cy, cyOffset, mobile } = this.viewport;
       const ctx = this.ctx;
+      if (!ctx) return;
       const isLight = this._isLight;
 
       // 1. Two-phase cinematic tour state machine
@@ -2449,8 +2489,12 @@
 
     destroy() {
       if (this.destroyed) return;
+      this.stopTour('destroy');
       this.destroyed = true;
-      if (this.rafId) globalScope.cancelAnimationFrame(this.rafId);
+      if (this.rafId) {
+        globalScope.cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
 
       ['gesturestart', 'gesturechange', 'gestureend'].forEach((ev) => {
         this.stageEl.removeEventListener(ev, this._onGesturePrevent);
@@ -2465,11 +2509,27 @@
         this._winTarget.removeEventListener('resize', this._onResize);
       }
 
+      this.pickMode = false;
+      if (this.stageEl && this.stageEl.classList) {
+        this.stageEl.classList.remove('is-pick-mode');
+      }
+      if (this.canvas && this.canvas.style) {
+        this.canvas.style.cursor = '';
+      }
       if (this.pinsLayer) {
         this.pinsLayer.innerHTML = '';
         this.pinsLayer.style.pointerEvents = '';
       }
-      if (this.vehicleEl) this.vehicleEl.style.display = 'none';
+      if (this.vehicleEl) {
+        this.vehicleEl.style.display = 'none';
+        this.vehicleEl._iconEl = null;
+        this.vehicleEl._chevEl = null;
+      }
+      this.onSelectStop = null;
+      this.onPickCoords = null;
+      this.onTourUpdate = null;
+      this.onTourStop = null;
+      this.ctx = null;
       this.pinMap.clear();
       this.pinDims.clear();
       this.pinMotion.clear();
