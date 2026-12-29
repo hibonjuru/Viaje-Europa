@@ -3195,6 +3195,44 @@ select.input-clean option {
   margin: 0;
   overflow-wrap: anywhere;
 }
+.lock-rejected-note {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.lock-rejected-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.lock-rejected-icon {
+  color: var(--danger);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.lock-rejected-text {
+  margin: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
 
 .owner-lock-section {
   padding: 14px 22px;
@@ -3352,13 +3390,31 @@ select.input-clean option {
   min-width: 0;
   max-width: 100%;
 }
+#unlock-requests-modal .modal-card {
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+.unlock-req-photo-wrap {
+  width: 100%;
+  max-width: 100%;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
 .unlock-req-photo {
   width: 100%;
-  max-height: 320px;
-  object-fit: cover;
+  height: auto;
+  max-height: 55vh;
+  object-fit: contain;
   display: block;
-  background: var(--surface-solid);
-  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  margin: 0 auto;
+  cursor: pointer;
 }
 .unlock-req-body {
   padding: 12px 14px 10px;
@@ -4063,7 +4119,7 @@ select.input-clean option {
     padding: 12px 16px;
   }
   .unlock-req-photo {
-    max-height: 240px;
+    max-height: 52vh;
   }
   .unlock-req-actions .btn {
     flex: 1 1 100%;

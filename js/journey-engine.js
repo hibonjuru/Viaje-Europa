@@ -1837,6 +1837,8 @@
             photoCount: Number(lock.photoCount) || 0,
             noteCount: Number(lock.noteCount) || 0,
             hasPendingRequest: Boolean(lock.hasPendingRequest),
+            lastRequestStatus: lock.lastRequestStatus || null,
+            lastRequestReviewedAt: lock.lastRequestReviewedAt || null,
             placeNorm: lock.placeNorm,
             displayTitle: lock.displayTitle,
             stopKey: lock.stopKey
@@ -1892,6 +1894,8 @@
             photoCount: Number(matchedLock.photoCount) || 0,
             noteCount: Number(matchedLock.noteCount) || 0,
             hasPendingRequest: Boolean(matchedLock.hasPendingRequest),
+            lastRequestStatus: matchedLock.lastRequestStatus || null,
+            lastRequestReviewedAt: matchedLock.lastRequestReviewedAt || null,
             placeNorm: matchedLock.placeNorm,
             displayTitle: matchedLock.displayTitle,
             stopKey: matchedLock.stopKey

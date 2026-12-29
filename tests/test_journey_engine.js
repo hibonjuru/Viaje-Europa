@@ -4421,6 +4421,20 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
     notes: [],
     stopLocks: [
       {
+        id: 'trip1::tok::madrid',
+        stopKey: 'madrid-1',
+        placeNorm: 'madrid',
+        displayTitle: 'Madrid',
+        country: 'España',
+        isLocked: true,
+        unlockedAt: null,
+        photoCount: 1,
+        noteCount: 0,
+        hasPendingRequest: false,
+        lastRequestStatus: 'rejected',
+        lastRequestReviewedAt: '2026-12-28T08:00:00Z'
+      },
+      {
         id: 'trip1::tok::paris',
         stopKey: 'paris-locked',
         placeNorm: 'paris',
@@ -4434,7 +4448,9 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
         unlockedAt: null,
         photoCount: 6,
         noteCount: 2,
-        hasPendingRequest: false
+        hasPendingRequest: false,
+        lastRequestStatus: 'rejected',
+        lastRequestReviewedAt: '2026-12-28T09:15:00Z'
       }
     ]
   });
@@ -4448,11 +4464,19 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
       ['03', 'Roma']
     ]
   );
+  const madridStop = journeyWithLockedMid.stops[0];
+  assert.strictEqual(madridStop.isLocked, true);
+  assert.strictEqual(Boolean(madridStop.isLockedPlaceholder), false);
+  assert.strictEqual(madridStop.lockInfo.lastRequestStatus, 'rejected');
+  assert.strictEqual(madridStop.lockInfo.lastRequestReviewedAt, '2026-12-28T08:00:00Z');
+
   const midStop = journeyWithLockedMid.stops[1];
   assert.strictEqual(midStop.isLocked, true);
   assert.strictEqual(midStop.isLockedPlaceholder, true);
   assert.strictEqual(midStop.lockInfo.clueText, 'Foto frente a la Torre Eiffel');
   assert.strictEqual(midStop.lockInfo.photoCount, 6);
+  assert.strictEqual(midStop.lockInfo.lastRequestStatus, 'rejected');
+  assert.strictEqual(midStop.lockInfo.lastRequestReviewedAt, '2026-12-28T09:15:00Z');
 
   // 3. sanitizeTripForReadOnly preserves stopLocks / isLocked / lockInfo and strips ownerId / owner_id
   const sanitized = ViajeEngine.sanitizeTripForReadOnly({
@@ -4559,7 +4583,9 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
                 unlocked_at: null,
                 photo_count: 5,
                 note_count: 1,
-                has_pending_request: false
+                has_pending_request: false,
+                last_request_status: 'rejected',
+                last_request_reviewed_at: '2026-12-28T09:45:00Z'
               }
             ]
           },
@@ -4594,6 +4620,8 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
     assert.strictEqual(rpcLoaded.stopLocks[0].placeNorm, 'paris');
     assert.strictEqual(rpcLoaded.stopLocks[0].clueText, 'Sube foto de un café');
     assert.strictEqual(rpcLoaded.stopLocks[0].photoCount, 5);
+    assert.strictEqual(rpcLoaded.stopLocks[0].lastRequestStatus, 'rejected');
+    assert.strictEqual(rpcLoaded.stopLocks[0].lastRequestReviewedAt, '2026-12-28T09:45:00Z');
 
     // Fallback on PGRST202
     let directSelectUsed = false;
@@ -4661,13 +4689,19 @@ test('stop-locks: matchStopLock, locked placeholder stops, RPC load + PGRST202 f
 
   // 5. SQL contract verification
   const migrationPath = path.join(__dirname, '..', 'supabase', 'migrations_stop_locks.sql');
+  const schemaPath = path.join(__dirname, '..', 'supabase', 'schema.sql');
   const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
   assert.ok(/viaje_stop_locks/i.test(migrationSql));
   assert.ok(/viaje_unlock_requests/i.test(migrationSql));
   assert.ok(/viaje_get_shared_trip/i.test(migrationSql));
   assert.ok(/viaje_submit_unlock_request/i.test(migrationSql));
   assert.ok(/viaje_has_active_stop_lock/i.test(migrationSql));
   assert.ok(/unlocks\//i.test(migrationSql));
+  assert.ok(/last_request_status/i.test(migrationSql));
+  assert.ok(/last_request_reviewed_at/i.test(migrationSql));
+  assert.ok(/last_request_status/i.test(schemaSql));
+  assert.ok(/last_request_reviewed_at/i.test(schemaSql));
 });
 
 // ============================================================================
