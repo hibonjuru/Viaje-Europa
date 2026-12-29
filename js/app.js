@@ -57,10 +57,12 @@
   let lastFailedUploadFiles = [];
   let uploadInProgress = false;
   let uploadProgressHideTimer = null;
+  let inboxProgressHideTimer = null;
   let uploadWakeLock = null;
   let appSplashHidden = false;
   let appSplashFailSafeTimer = null;
   let appSplashFadeTimer = null;
+  const AI_THUMB_CACHE_MAX = 100;
 
   const state = {
     trip: null,
@@ -77,7 +79,6 @@
     journalVisibleCount: JOURNAL_PAGE_SIZE,
     journalSelectMode: false,
     selectedPhotoIds: new Set(),
-    batchEditMode: 'place', // 'place' | 'date'
     batchDateMode: 'shift', // 'shift' | 'fixed'
     batchChosenCity: null,
     mobileView: 'map', // 'map' | 'route' | 'journal'
@@ -92,6 +93,7 @@
     stopLocks: [],
     unlockRequests: [],
     unlockSubmitting: false,
+    _unlockDraftMessages: {},
     unlockPollTimer: null,
     unlockPollInFlight: false,
     sharedPollTimer: null,
@@ -195,10 +197,6 @@
     return `${dd} ${mon} ${p.year} · ${hh}:${mm}`;
   }
 
-  function formatFullDateTime(iso) {
-    return formatDateTimeWithYear(iso);
-  }
-
   function formatLocationSourceLabel(source) {
     const key = String(source || '').trim().toLowerCase();
     if (!key) return '';
@@ -289,6 +287,14 @@
     return Boolean(lockId && state._clientRejectedLocks && state._clientRejectedLocks[lockId]);
   }
 
+  function markClientRejectedLock(lockId) {
+    if (!lockId) return false;
+    state._clientRejectedLocks = state._clientRejectedLocks || {};
+    if (state._clientRejectedLocks[lockId]) return false;
+    state._clientRejectedLocks[lockId] = true;
+    return true;
+  }
+
   function clearClientRejectedLock(lockId) {
     if (!lockId) return;
     if (state._clientRejectedLocks) {
@@ -375,6 +381,22 @@
     return true;
   }
 
+  function showRejectedPhotoAlertBanner(lockInfo, stopKey, stopTitle, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const lockId = (lockInfo && lockInfo.id) || stopKey;
+    const reviewedAt = (lockInfo && lockInfo.lastRequestReviewedAt) || '';
+    const dismissKey = `${lockId}:${reviewedAt || options.dismissFallback || 'rejected'}`;
+    return showUnlockAlertBanner({
+      variant: 'danger',
+      title: 'Foto rechazada',
+      text: options.text || `Tu foto anterior para ${stopTitle} fue rechazada. Sube otra foto.`,
+      actionLabel: options.actionLabel || 'Subir otra',
+      lockId,
+      dismissKey,
+      onAction: () => jumpToStopInJournal(stopKey)
+    });
+  }
+
   function readLocalPref(key, fallback) {
     try {
       const v = global.localStorage ? global.localStorage.getItem(key) : null;
@@ -399,15 +421,42 @@
   let lazyThumbRenderToken = 0;
   let photoUrlCacheEpoch = 0;
 
+  function safeRevokeObjectUrl(url) {
+    if (url && typeof url === 'string' && url.startsWith('blob:')) {
+      try { URL.revokeObjectURL(url); } catch (_e) {}
+    }
+  }
+
+  function setPhotoCacheEntry(photoId, updates) {
+    const entry = state.photoUrlCache.get(photoId) || {
+      thumbUrl: null,
+      fullUrl: null,
+      ownedThumb: false,
+      ownedFull: false
+    };
+    if (Object.prototype.hasOwnProperty.call(updates, 'thumbUrl')) {
+      if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl !== updates.thumbUrl) {
+        safeRevokeObjectUrl(entry.thumbUrl);
+      }
+      entry.thumbUrl = updates.thumbUrl;
+      entry.ownedThumb = Boolean(updates.ownedThumb);
+    }
+    if (Object.prototype.hasOwnProperty.call(updates, 'fullUrl')) {
+      if (entry.ownedFull && entry.fullUrl && entry.fullUrl !== updates.fullUrl) {
+        safeRevokeObjectUrl(entry.fullUrl);
+      }
+      entry.fullUrl = updates.fullUrl;
+      entry.ownedFull = Boolean(updates.ownedFull);
+    }
+    state.photoUrlCache.set(photoId, entry);
+    return entry;
+  }
+
   function revokePhotoUrls(photoId) {
     const entry = state.photoUrlCache.get(photoId);
     if (!entry) return;
-    if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
-      try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
-    }
-    if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
-      try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
-    }
+    if (entry.ownedThumb) safeRevokeObjectUrl(entry.thumbUrl);
+    if (entry.ownedFull) safeRevokeObjectUrl(entry.fullUrl);
     state.photoUrlCache.delete(photoId);
   }
 
@@ -513,18 +562,10 @@
           const rec = await global.ViajeStorage.getPhotoBlobs(photo.id);
           if (epoch !== photoUrlCacheEpoch) return '';
           if (rec && rec.thumbBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-            const entry = state.photoUrlCache.get(photo.id) || {
-              thumbUrl: null,
-              fullUrl: null,
-              ownedThumb: false,
-              ownedFull: false
-            };
-            if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
-              try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
-            }
-            entry.thumbUrl = URL.createObjectURL(rec.thumbBlob);
-            entry.ownedThumb = true;
-            state.photoUrlCache.set(photo.id, entry);
+            const entry = setPhotoCacheEntry(photo.id, {
+              thumbUrl: URL.createObjectURL(rec.thumbBlob),
+              ownedThumb: true
+            });
             return entry.thumbUrl;
           }
         } catch (_err) {
@@ -539,18 +580,10 @@
             const signedThumbUrl = await global.ViajeCloud.createSignedUrlForPath(photo.thumbPath, 21600);
             if (epoch !== photoUrlCacheEpoch) return '';
             if (signedThumbUrl) {
-              const entry = state.photoUrlCache.get(photo.id) || {
-                thumbUrl: null,
-                fullUrl: null,
-                ownedThumb: false,
-                ownedFull: false
-              };
-              if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
-                try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
-              }
-              entry.thumbUrl = signedThumbUrl;
-              entry.ownedThumb = false;
-              state.photoUrlCache.set(photo.id, entry);
+              setPhotoCacheEntry(photo.id, {
+                thumbUrl: signedThumbUrl,
+                ownedThumb: false
+              });
               return signedThumbUrl;
             }
           } catch (_signedErr) {
@@ -569,18 +602,10 @@
               typeof URL !== 'undefined' &&
               typeof URL.createObjectURL === 'function'
             ) {
-              const entry = state.photoUrlCache.get(photo.id) || {
-                thumbUrl: null,
-                fullUrl: null,
-                ownedThumb: false,
-                ownedFull: false
-              };
-              if (entry.ownedThumb && entry.thumbUrl && entry.thumbUrl.startsWith('blob:')) {
-                try { URL.revokeObjectURL(entry.thumbUrl); } catch (_e) {}
-              }
-              entry.thumbUrl = URL.createObjectURL(thumbBlob);
-              entry.ownedThumb = true;
-              state.photoUrlCache.set(photo.id, entry);
+              const entry = setPhotoCacheEntry(photo.id, {
+                thumbUrl: URL.createObjectURL(thumbBlob),
+                ownedThumb: true
+              });
               return entry.thumbUrl;
             }
           } catch (_blobErr) {
@@ -658,22 +683,16 @@
         existing = await global.ViajeStorage.getPhotoBlobs(photo.id);
         if (epoch !== photoUrlCacheEpoch) return '';
         if (existing && existing.fullBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-          const entry = state.photoUrlCache.get(photo.id) || {
-            thumbUrl: null,
-            fullUrl: null,
-            ownedThumb: false,
-            ownedFull: false
+          const patch = {
+            fullUrl: URL.createObjectURL(existing.fullBlob),
+            ownedFull: true
           };
-          if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
-            try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+          const prevEntry = state.photoUrlCache.get(photo.id);
+          if ((!prevEntry || !prevEntry.thumbUrl) && existing.thumbBlob) {
+            patch.thumbUrl = URL.createObjectURL(existing.thumbBlob);
+            patch.ownedThumb = true;
           }
-          entry.fullUrl = URL.createObjectURL(existing.fullBlob);
-          entry.ownedFull = true;
-          if (!entry.thumbUrl && existing.thumbBlob) {
-            entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
-            entry.ownedThumb = true;
-          }
-          state.photoUrlCache.set(photo.id, entry);
+          const entry = setPhotoCacheEntry(photo.id, patch);
           return entry.fullUrl;
         }
       } catch (_err) {
@@ -689,18 +708,10 @@
             const signedFullUrl = await global.ViajeCloud.createSignedUrlForPath(photo.fullPath, 21600);
             if (epoch !== photoUrlCacheEpoch) return '';
             if (signedFullUrl) {
-              const entry = state.photoUrlCache.get(photo.id) || {
-                thumbUrl: null,
-                fullUrl: null,
-                ownedThumb: false,
+              setPhotoCacheEntry(photo.id, {
+                fullUrl: signedFullUrl,
                 ownedFull: false
-              };
-              if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
-                try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
-              }
-              entry.fullUrl = signedFullUrl;
-              entry.ownedFull = false;
-              state.photoUrlCache.set(photo.id, entry);
+              });
               return signedFullUrl;
             }
           } catch (_signedErr) {
@@ -724,22 +735,16 @@
             if (epoch !== photoUrlCacheEpoch) return '';
           }
           if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-            const entry = state.photoUrlCache.get(photo.id) || {
-              thumbUrl: null,
-              fullUrl: null,
-              ownedThumb: false,
-              ownedFull: false
+            const patch = {
+              fullUrl: URL.createObjectURL(fullBlob),
+              ownedFull: true
             };
-            if (entry.ownedFull && entry.fullUrl && entry.fullUrl.startsWith('blob:')) {
-              try { URL.revokeObjectURL(entry.fullUrl); } catch (_e) {}
+            const prevEntry = state.photoUrlCache.get(photo.id);
+            if ((!prevEntry || !prevEntry.thumbUrl) && existing && existing.thumbBlob) {
+              patch.thumbUrl = URL.createObjectURL(existing.thumbBlob);
+              patch.ownedThumb = true;
             }
-            entry.fullUrl = URL.createObjectURL(fullBlob);
-            entry.ownedFull = true;
-            if (!entry.thumbUrl && existing && existing.thumbBlob) {
-              entry.thumbUrl = URL.createObjectURL(existing.thumbBlob);
-              entry.ownedThumb = true;
-            }
-            state.photoUrlCache.set(photo.id, entry);
+            const entry = setPhotoCacheEntry(photo.id, patch);
             return entry.fullUrl;
           }
         }
@@ -752,10 +757,25 @@
     return getPhotoThumbUrl(photo);
   }
 
+  function setAiThumbCache(photoId, base64) {
+    if (!photoId || !base64) return;
+    if (state.aiThumbCache.has(photoId)) {
+      state.aiThumbCache.delete(photoId);
+    }
+    state.aiThumbCache.set(photoId, base64);
+    while (state.aiThumbCache.size > AI_THUMB_CACHE_MAX) {
+      const oldestKey = state.aiThumbCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      state.aiThumbCache.delete(oldestKey);
+    }
+  }
+
   async function ensureAiThumbBase64(photo) {
     if (!photo) return null;
     if (state.aiThumbCache.has(photo.id)) {
-      return state.aiThumbCache.get(photo.id);
+      const cached = state.aiThumbCache.get(photo.id);
+      setAiThumbCache(photo.id, cached);
+      return cached;
     }
     try {
       let sourceBlob = null;
@@ -770,7 +790,7 @@
       if (global.ViajeExif && typeof global.ViajeExif.compressImageToBlobs === 'function') {
         const comp = await global.ViajeExif.compressImageToBlobs(sourceBlob);
         if (comp && comp.aiThumbBase64) {
-          state.aiThumbCache.set(photo.id, comp.aiThumbBase64);
+          setAiThumbCache(photo.id, comp.aiThumbBase64);
           return comp.aiThumbBase64;
         }
       }
@@ -1521,7 +1541,7 @@
           ` : '')}
 
           <div class="lock-form">
-            <input id="unlock-msg-input" class="input-clean" type="text" maxlength="500" placeholder="Añade un mensaje opcional..." ${state.unlockSubmitting ? 'disabled' : ''} />
+            <input id="unlock-msg-input" class="input-clean" type="text" maxlength="500" value="${escapeHtml((lockInfo.id && state._unlockDraftMessages && state._unlockDraftMessages[lockInfo.id]) || '')}" placeholder="Añade un mensaje opcional..." ${state.unlockSubmitting ? 'disabled' : ''} />
             <label class="btn btn-primary file-overlay-btn">
               ${ICONS.camera}
               <span>${state.unlockSubmitting ? 'Enviando foto...' : 'Subir foto para desbloquear'}</span>
@@ -1539,6 +1559,14 @@
       });
 
       box.querySelector('[data-close-sheets]')?.addEventListener('click', () => setMobileView('map'));
+
+      box.querySelector('#unlock-msg-input')?.addEventListener('input', (e) => {
+        if (!lockInfo.id) return;
+        state._unlockDraftMessages = state._unlockDraftMessages || {};
+        const val = String(e.target.value || '');
+        if (val) state._unlockDraftMessages[lockInfo.id] = val;
+        else delete state._unlockDraftMessages[lockInfo.id];
+      });
 
       box.querySelector('#btn-check-unlock-status')?.addEventListener('click', async () => {
         const btn = box.querySelector('#btn-check-unlock-status');
@@ -1560,8 +1588,7 @@
               !refreshedLock.hasPendingRequest &&
               !refreshedLock.lastRequestStatus
             ) {
-              state._clientRejectedLocks = state._clientRejectedLocks || {};
-              state._clientRejectedLocks[refreshedLock.id] = true;
+              markClientRejectedLock(refreshedLock.id);
               renderJournal();
             }
             const stopTitle = (refreshedStop && refreshedStop.title) || s.title;
@@ -1570,17 +1597,7 @@
               !refreshedLock.hasPendingRequest &&
               (refreshedLock.lastRequestStatus === 'rejected' || isClientRejectedLock(refreshedLock.id))
             ) {
-              const lockId = refreshedLock.id || (refreshedStop && refreshedStop.key) || s.key;
-              const dismissKey = `${lockId}:${refreshedLock.lastRequestReviewedAt || 'rejected'}`;
-              showUnlockAlertBanner({
-                variant: 'danger',
-                title: 'Foto rechazada',
-                text: `Tu foto anterior para ${stopTitle} fue rechazada. Sube otra foto.`,
-                actionLabel: 'Subir otra',
-                lockId,
-                dismissKey,
-                onAction: () => jumpToStopInJournal(refreshedStop ? refreshedStop.key : s.key)
-              });
+              showRejectedPhotoAlertBanner(refreshedLock, refreshedStop ? refreshedStop.key : s.key, stopTitle);
               showToast(`Tu foto para ${stopTitle} fue rechazada · sube otra foto`, 4500);
             } else if (refreshedLock && refreshedLock.hasPendingRequest) {
               showToast('Aún esperando confirmación');
@@ -1606,6 +1623,9 @@
         }
 
         const msgVal = String(box.querySelector('#unlock-msg-input')?.value || '').trim();
+        state._unlockDraftMessages = state._unlockDraftMessages || {};
+        if (msgVal) state._unlockDraftMessages[lockInfo.id] = msgVal;
+        else delete state._unlockDraftMessages[lockInfo.id];
         state.unlockSubmitting = true;
         renderJournal();
 
@@ -1648,6 +1668,9 @@
             photoBlob
           });
 
+          if (state._unlockDraftMessages) {
+            delete state._unlockDraftMessages[lockInfo.id];
+          }
           clearClientRejectedLock(lockInfo.id);
           if (state._activeUnlockAlertLockId === lockInfo.id) {
             hideUnlockAlertBanner();
@@ -3509,7 +3532,7 @@
     photo.updatedAt = new Date().toISOString();
 
     if (visualData && visualData.aiThumbBase64) {
-      state.aiThumbCache.set(photo.id, visualData.aiThumbBase64);
+      setAiThumbCache(photo.id, visualData.aiThumbBase64);
     }
     return photo;
   }
@@ -4383,7 +4406,9 @@
     try {
       const rec = await global.ViajeStorage.getPhotoBlobs(photo.id);
       if (rec) fullBlob = rec.fullBlob || rec.thumbBlob || null;
-    } catch (_err) {}
+    } catch (err) {
+      console.warn('[Viaje] No se pudo leer blob local para análisis IA:', err);
+    }
 
     const cascade = await global.ViajeDetector.detectLocationCascade(
       photo,
@@ -5129,7 +5154,6 @@
 
   function activateBatchEditTab(mode) {
     const next = mode === 'date' ? 'date' : 'place';
-    state.batchEditMode = next;
     document.querySelectorAll('#batch-edit-modal .b-tab').forEach((t) => {
       const active = t.dataset.betab === next;
       t.classList.toggle('active', active);
@@ -5473,8 +5497,8 @@
     $('lb-title').textContent = photo.title || photo.placeLabel || photo.placeName || photo.fileName || 'Captura';
     $('lb-specs').textContent = photo.cameraSpecs || (photo.width && photo.height ? `${photo.width} × ${photo.height} px` : '');
 
-    const takenLabel = formatFullDateTime(photo.takenAt);
-    const rawLabel = formatFullDateTime(photo.rawTakenAt);
+    const takenLabel = formatDateTimeWithYear(photo.takenAt);
+    const rawLabel = formatDateTimeWithYear(photo.rawTakenAt);
     $('lb-dates').textContent = (Number(photo.timeShiftMs) !== 0 && rawLabel)
       ? `Calibrada: ${takenLabel} · EXIF original: ${rawLabel}`
       : (takenLabel ? `Fecha: ${takenLabel}` : '');
@@ -5530,7 +5554,7 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => safeRevokeObjectUrl(url), 1000);
   }
 
   function isValidICloudSharedAlbumUrl(raw) {
@@ -5868,7 +5892,8 @@
           reqTripId,
           reqShareToken || undefined
         );
-      } catch (_err) {
+      } catch (err) {
+        console.warn('[Viaje] Error cargando candados del dueño:', err);
         nextLocks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
       }
       if (isStale()) return;
@@ -5876,7 +5901,8 @@
       try {
         nextReqs = await global.ViajeCloud.listUnlockRequests(reqTripId, 'pending');
         reqsLoadedOk = true;
-      } catch (_err) {
+      } catch (err) {
+        console.warn('[Viaje] Error listando solicitudes de desbloqueo:', err);
         nextReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
       }
       if (isStale()) return;
@@ -6032,16 +6058,10 @@
     if (rejectedStops.length === 0) return;
     const preferred = rejectedStops.find((s) => s.key === state.activeStopKey) || rejectedStops[0];
     if (!preferred || !preferred.lockInfo) return;
-    const lockId = preferred.lockInfo.id || preferred.key;
-    const dismissKey = `${lockId}:${preferred.lockInfo.lastRequestReviewedAt || preferred.lockInfo.lastRequestStatus || 'rejected'}`;
-    showUnlockAlertBanner({
-      variant: 'danger',
-      title: 'Foto rechazada',
+    showRejectedPhotoAlertBanner(preferred.lockInfo, preferred.key, preferred.title, {
       text: `Tu foto anterior para ${preferred.title} fue rechazada. Sube otra para desbloquearla.`,
       actionLabel: 'Ver parada',
-      lockId,
-      dismissKey,
-      onAction: () => jumpToStopInJournal(preferred.key)
+      dismissFallback: preferred.lockInfo.lastRequestStatus || 'rejected'
     });
   }
 
@@ -6171,12 +6191,8 @@
           !nextStop.lockInfo.lastRequestStatus &&
           !prev.prevClientRejectedHint
         );
-        if (fallbackRejected && nextStop.lockInfo.id) {
-          state._clientRejectedLocks = state._clientRejectedLocks || {};
-          if (!state._clientRejectedLocks[nextStop.lockInfo.id]) {
-            state._clientRejectedLocks[nextStop.lockInfo.id] = true;
-            fallbackRejectedMarked = true;
-          }
+        if (fallbackRejected && markClientRejectedLock(nextStop.lockInfo.id)) {
+          fallbackRejectedMarked = true;
         }
         if ((explicitRejected || fallbackRejected) && !rejectedMatch) {
           rejectedMatch = {
@@ -6205,18 +6221,7 @@
           onAction: () => jumpToStopInJournal(unlockedMatch.stop.key)
         });
       } else if (rejectedMatch) {
-        const lockId = rejectedMatch.lockInfo.id || rejectedMatch.stop.key;
-        const reviewedAt = rejectedMatch.lockInfo.lastRequestReviewedAt || '';
-        const dismissKey = `${lockId}:${reviewedAt || 'rejected'}`;
-        showUnlockAlertBanner({
-          variant: 'danger',
-          title: 'Foto rechazada',
-          text: `Tu foto anterior para ${rejectedMatch.title} fue rechazada. Sube otra foto.`,
-          actionLabel: 'Subir otra',
-          lockId,
-          dismissKey,
-          onAction: () => jumpToStopInJournal(rejectedMatch.stop.key)
-        });
+        showRejectedPhotoAlertBanner(rejectedMatch.lockInfo, rejectedMatch.stop.key, rejectedMatch.title);
       }
     }
 
@@ -6228,7 +6233,7 @@
   function revokeUnlockReqObjectUrls() {
     if (Array.isArray(state._unlockReqObjectUrls)) {
       for (const u of state._unlockReqObjectUrls) {
-        try { URL.revokeObjectURL(u); } catch (_e) {}
+        safeRevokeObjectUrl(u);
       }
     }
     state._unlockReqObjectUrls = [];
@@ -6459,56 +6464,17 @@
   // =========================================================================
   // BOOT & INITIALIZATION
   // =========================================================================
-  async function loadSampleTripAction() {
-    const seeded = await global.ViajeStorage.seedSampleTrip();
-    ownerPollEpoch++;
-    state.unlockPollInFlight = false;
-    clearAllPhotoUrls();
-    state.trip = seeded.trip;
-    if (state.trip && !Array.isArray(state.trip.itineraryRanges)) {
-      state.trip.itineraryRanges = [];
-    }
-    state.stopOverrides = seeded.stopOverrides || {};
-    state.photos = seeded.photos || [];
-    state.notes = seeded.notes || [];
-    state.stopLocks = [];
-    state.unlockRequests = [];
-    state._unlockReqsLoadedOnce = false;
-    state._clientRejectedLocks = {};
-    state._dismissedUnlockAlerts = new Set();
-    hideUnlockAlertBanner();
-    state.cameraClockOffsets = {};
-    state.activeStopKey = null;
-    state.lastJournalStopKey = null;
-    state.journalSelectMode = false;
-    state.selectedPhotoIds.clear();
-    state.journalSubFilter = { stopKey: null, value: 'ALL' };
-    state.journalVisibleCount = JOURNAL_PAGE_SIZE;
-    resetRangeForm({ skipPrefill: true });
-
-    if (state.trip && state.trip.globeTheme) {
-      applyPalette(state.trip.globeTheme, false);
-    }
-    refreshAllUI(false);
-    if (state.globe) state.globe.focusRegion('atlantic');
-    showToast('Viaje de ejemplo cargado (Talca → Roma)');
-  }
-
-  async function clearTripAction() {
-    await global.ViajeStorage.clearAll();
+  function resetTripUiState() {
     ownerPollEpoch++;
     state.unlockPollInFlight = false;
     clearAllPhotoUrls();
     state.aiThumbCache.clear();
-    state.trip = null;
-    state.stopOverrides = {};
-    state.photos = [];
-    state.notes = [];
     state.stopLocks = [];
     state.unlockRequests = [];
     state._unlockReqsLoadedOnce = false;
     state._clientRejectedLocks = {};
     state._dismissedUnlockAlerts = new Set();
+    state._unlockDraftMessages = {};
     hideUnlockAlertBanner();
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
@@ -6520,6 +6486,34 @@
     state.sessionUploadedCount = 0;
     updateUploadSessionPill();
     resetRangeForm({ skipPrefill: true });
+  }
+
+  async function loadSampleTripAction() {
+    const seeded = await global.ViajeStorage.seedSampleTrip();
+    resetTripUiState();
+    state.trip = seeded.trip;
+    if (state.trip && !Array.isArray(state.trip.itineraryRanges)) {
+      state.trip.itineraryRanges = [];
+    }
+    state.stopOverrides = seeded.stopOverrides || {};
+    state.photos = seeded.photos || [];
+    state.notes = seeded.notes || [];
+
+    if (state.trip && state.trip.globeTheme) {
+      applyPalette(state.trip.globeTheme, false);
+    }
+    refreshAllUI(false);
+    if (state.globe) state.globe.focusRegion('atlantic');
+    showToast('Viaje de ejemplo cargado (Talca → Roma)');
+  }
+
+  async function clearTripAction() {
+    await global.ViajeStorage.clearAll();
+    resetTripUiState();
+    state.trip = null;
+    state.stopOverrides = {};
+    state.photos = [];
+    state.notes = [];
     refreshAllUI(false);
     if (state.globe) state.globe.focusRegion('atlantic');
     showToast('Bitácora vaciada');
@@ -6605,8 +6599,8 @@
             try {
               await global.ViajeStorage.updatePhoto(p);
               autoHealedCount += 1;
-            } catch (_) {
-              // Ignorar si IndexedDB no permite escribir en este momento
+            } catch (err) {
+              console.warn('[Viaje] No se pudo persistir auto-reparación de reloj:', err);
             }
           }
         }
@@ -6617,9 +6611,11 @@
       await hydrateAllPhotoUrlsFromStorage();
       if (global.ViajeCloud && global.ViajeCloud.isConfigured()) {
         try {
-          refreshOwnerLocksAndRequests().catch(() => {});
-        } catch (_err) {
-          /* non-blocking background lock sync */
+          refreshOwnerLocksAndRequests().catch((err) => {
+            console.warn('[Viaje] Error en sincronización inicial de candados:', err);
+          });
+        } catch (err) {
+          console.warn('[Viaje] Error iniciando sincronización inicial de candados:', err);
         }
       }
     }
@@ -6958,6 +6954,10 @@
       const progFill = $('cloud-inbox-progress-fill');
 
       inputEl.disabled = true;
+      if (inboxProgressHideTimer) {
+        clearTimeout(inboxProgressHideTimer);
+        inboxProgressHideTimer = null;
+      }
       if (progWrap) progWrap.hidden = false;
       if (progLabel) progLabel.textContent = `Subiendo 0/${files.length}...`;
       if (progPct) progPct.textContent = '0%';
@@ -6991,7 +6991,9 @@
         showToast(err.message || 'Error al subir al buzón en la nube', 4500);
       } finally {
         inputEl.disabled = false;
-        setTimeout(() => {
+        if (inboxProgressHideTimer) clearTimeout(inboxProgressHideTimer);
+        inboxProgressHideTimer = setTimeout(() => {
+          inboxProgressHideTimer = null;
           if (progWrap) progWrap.hidden = true;
         }, 1400);
       }
