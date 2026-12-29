@@ -3338,6 +3338,341 @@ test('cloud-worker: exports, image filter, inbox strip, and +8h clock guard', ()
   assert.strictEqual(futureDatePhoto.skippedClockOffset, undefined);
 });
 
+test('cloud-worker: iCloud shared album token parser, host allowlist, HTTP 330 redirect and derivative picker', async () => {
+  const CloudWorker = require('../scripts/cloud-worker.js');
+
+  // 1. extractICloudAlbumToken
+  assert.strictEqual(
+    CloudWorker.extractICloudAlbumToken('https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123'),
+    'B0zG4TcsmG8abc123'
+  );
+  assert.strictEqual(
+    CloudWorker.extractICloudAlbumToken('https://www.icloud.com/sharedalbum/es-es/#B0zG4TcsmG8abc123'),
+    'B0zG4TcsmG8abc123'
+  );
+  assert.strictEqual(
+    CloudWorker.extractICloudAlbumToken('#B0zG4TcsmG8abc123'),
+    'B0zG4TcsmG8abc123'
+  );
+  assert.strictEqual(
+    CloudWorker.extractICloudAlbumToken('B0zG4TcsmG8abc123'),
+    'B0zG4TcsmG8abc123'
+  );
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken('http://evil.com/sharedalbum/#B0zG4TcsmG8abc123'), null);
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken('https://icloud.com.evil.com/sharedalbum/#B0zG4TcsmG8abc123'), null);
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken('http://evil.com'), null);
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken('#short'), null);
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken(''), null);
+  assert.strictEqual(CloudWorker.extractICloudAlbumToken(null), null);
+
+  // 2. isAllowedAppleHost & isAllowedAppleAssetHost
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('p42-sharedstreams.icloud.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('p01-sharedstreams.icloud.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('cvws.icloud-content.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('evil.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('127.0.0.1'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('localhost'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleHost('icloud.com.evil.com'), false);
+
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('cvws.icloud-content.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('p42-sharedstreams.icloud.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('assets.apple-cloudkit.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('media.cdn-apple.com'), true);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('evil.com'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('127.0.0.1'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('localhost'), false);
+  assert.strictEqual(CloudWorker.isAllowedAppleAssetHost('icloud.com.evil.com'), false);
+
+  // 3. pickBestPhotoDerivative
+  const best1 = CloudWorker.pickBestPhotoDerivative({
+    '359': { checksum: 'chk-359', fileSize: 45000, width: 359, height: 269 },
+    '2048': { checksum: 'chk-2048', fileSize: 950000, width: 2048, height: 1536 },
+    PosterFrame: { checksum: 'chk-poster', fileSize: 1200000, width: 640, height: 480 },
+    '720p': { checksum: 'chk-video', fileSize: 5000000, width: 1280, height: 720, mimeType: 'video/mp4' }
+  });
+  assert.deepStrictEqual(best1, {
+    key: '2048',
+    checksum: 'chk-2048',
+    fileSize: 950000,
+    width: 2048,
+    height: 1536
+  });
+
+  // Tie-break on equal fileSize by width * height
+  const best2 = CloudWorker.pickBestPhotoDerivative({
+    small: { checksum: 'chk-small', fileSize: 100000, width: 800, height: 600 },
+    large: { checksum: 'chk-large', fileSize: 100000, width: 1600, height: 1200 }
+  });
+  assert.strictEqual(best2.key, 'large');
+  assert.strictEqual(best2.checksum, 'chk-large');
+  assert.strictEqual(CloudWorker.pickBestPhotoDerivative(null), null);
+  assert.strictEqual(CloudWorker.pickBestPhotoDerivative({}), null);
+
+  // 4. fetchICloudSharedAlbumStream with HTTP 330 redirect -> 200
+  const streamCalls = [];
+  const mockStreamFetch = async (url, init) => {
+    streamCalls.push({ url, method: init.method, body: JSON.parse(init.body) });
+    if (url.startsWith('https://p01-sharedstreams.icloud.com/')) {
+      return {
+        status: 330,
+        ok: false,
+        json: async () => ({ 'X-Apple-MMe-Host': 'p42-sharedstreams.icloud.com' })
+      };
+    }
+    if (url.startsWith('https://p42-sharedstreams.icloud.com/')) {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          streamName: 'Europa 2026',
+          photos: [
+            { photoGuid: 'guid-1', derivatives: { '2048': { checksum: 'chk-1', fileSize: 200000, width: 2048, height: 1536 } } }
+          ]
+        })
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const streamRes = await CloudWorker.fetchICloudSharedAlbumStream('B0zG4TcsmG8abc123', mockStreamFetch);
+  assert.strictEqual(streamCalls.length, 2);
+  assert.strictEqual(streamCalls[0].url, 'https://p01-sharedstreams.icloud.com/B0zG4TcsmG8abc123/sharedstreams/webstream');
+  assert.deepStrictEqual(streamCalls[0].body, { streamCtag: null });
+  assert.strictEqual(streamCalls[1].url, 'https://p42-sharedstreams.icloud.com/B0zG4TcsmG8abc123/sharedstreams/webstream');
+  assert.strictEqual(streamRes.host, 'p42-sharedstreams.icloud.com');
+  assert.strictEqual(streamRes.streamName, 'Europa 2026');
+  assert.strictEqual(streamRes.photos.length, 1);
+
+  // Rejects 330 redirect to disallowed host and masks full token
+  await assert.rejects(
+    () =>
+      CloudWorker.fetchICloudSharedAlbumStream('B0zG4TcsmG8abc123', async () => ({
+        status: 330,
+        ok: false,
+        json: async () => ({ 'X-Apple-MMe-Host': 'evil.com' })
+      })),
+    (err) => err instanceof Error && !err.message.includes('B0zG4TcsmG8abc123')
+  );
+
+  // 5. fetchICloudAssetUrls chunking by 25 & host allowlist filtering
+  const guids30 = Array.from({ length: 30 }, (_, idx) => `guid-${idx + 1}`);
+  const assetBatches = [];
+  const mockAssetFetch = async (url, init) => {
+    const parsedBody = JSON.parse(init.body);
+    assetBatches.push({ url, count: parsedBody.photoGuids.length });
+    if (assetBatches.length === 1) {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          items: {
+            'chk-valid': { url_location: 'cvws.icloud-content.com', url_path: '/B/img1.jpg?o=abc' },
+            'chk-evil': { url_location: 'evil.com', url_path: '/steal' }
+          }
+        })
+      };
+    }
+    return {
+      status: 200,
+      ok: true,
+      json: async () => ({
+        items: {
+          'chk-valid-2': { url_location: 'p42-sharedstreams.icloud.com', url_path: '/B/img2.jpg?o=def' }
+        }
+      })
+    };
+  };
+
+  const urlMap = await CloudWorker.fetchICloudAssetUrls('p42-sharedstreams.icloud.com', 'B0zG4TcsmG8abc123', guids30, mockAssetFetch);
+  assert.strictEqual(assetBatches.length, 2);
+  assert.strictEqual(assetBatches[0].count, 25);
+  assert.strictEqual(assetBatches[1].count, 5);
+  assert.strictEqual(urlMap.get('chk-valid'), 'https://cvws.icloud-content.com/B/img1.jpg?o=abc');
+  assert.strictEqual(urlMap.get('chk-valid-2'), 'https://p42-sharedstreams.icloud.com/B/img2.jpg?o=def');
+  assert.strictEqual(urlMap.has('chk-evil'), false);
+
+  // 6. extractTripConfig & sanitizeTripForReadOnly
+  const tripCfg = CloudWorker.extractTripConfig({
+    settings: {
+      itineraryRanges: [{ id: 'r1' }],
+      icloudSharedAlbumUrl: 'https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123'
+    }
+  });
+  assert.strictEqual(tripCfg.icloudSharedAlbumUrl, 'https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123');
+
+  const dirtyBundle = {
+    trip: {
+      id: 't1',
+      title: 'Europa',
+      icloudSharedAlbumUrl: 'https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123',
+      icloudLastSyncAt: '2026-12-29T10:00:00Z',
+      icloudLastSyncSummary: { processed: 5 },
+      settings: {
+        icloudSharedAlbumUrl: 'https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123',
+        icloudLastSyncSummary: { processed: 5 }
+      }
+    },
+    photos: [{ id: 'p1', icloudPhotoGuid: 'guid-1', icloudAlbumToken: 'B0zG4TcsmG8abc123' }]
+  };
+  const sanitized = ViajeEngine.sanitizeTripForReadOnly(dirtyBundle);
+  assert.strictEqual(sanitized.trip.icloudSharedAlbumUrl, undefined);
+  assert.strictEqual(sanitized.trip.icloudLastSyncAt, undefined);
+  assert.strictEqual(sanitized.trip.icloudLastSyncSummary, undefined);
+  assert.strictEqual(sanitized.trip.settings.icloudSharedAlbumUrl, undefined);
+  assert.strictEqual(sanitized.trip.settings.icloudLastSyncSummary, undefined);
+  assert.strictEqual(sanitized.photos[0].icloudAlbumToken, undefined);
+  assert.strictEqual(sanitized.photos[0].icloudPhotoGuid, 'guid-1');
+
+  // 7. processICloudSharedAlbumForTrip end-to-end with mocks (skips deleted_at + video, imports new with icloud_metadata fallback)
+  const invalidRes = await CloudWorker.processICloudSharedAlbumForTrip({
+    tripRow: { id: 't1', owner_id: 'owner-1', settings: { icloudSharedAlbumUrl: 'http://evil.com/#bad' } }
+  });
+  assert.strictEqual(invalidRes.processed, 0);
+  assert.strictEqual(invalidRes.failed, 0);
+  assert.ok(invalidRes.error);
+
+  const jpegBytes = buildSyntheticJpeg(256, 0x22);
+  const uploadedPaths = [];
+  const upsertedPhotos = [];
+  let updatedTripPayload = null;
+
+  const mockSupabase = {
+    storage: {
+      from: () => ({
+        upload: async (path) => {
+          uploadedPaths.push(path);
+          return { error: null };
+        }
+      })
+    },
+    from: (table) => {
+      if (table === 'viaje_photos') {
+        return {
+          upsert: async (row) => {
+            upsertedPhotos.push(row);
+            return { error: null };
+          }
+        };
+      }
+      if (table === 'viaje_trips') {
+        return {
+          update: (payload) => ({
+            eq: async () => {
+              updatedTripPayload = payload;
+              return { error: null };
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected table: ${table}`);
+    }
+  };
+
+  const mockSharp = (buf) => {
+    const chain = {
+      metadata: async () => ({ width: 1600, height: 1200, orientation: 1 }),
+      rotate: () => chain,
+      resize: () => chain,
+      webp: () => chain,
+      ensureAlpha: () => chain,
+      raw: () => chain,
+      toBuffer: async (opts) => {
+        if (opts && opts.resolveWithObject) {
+          return { data: Buffer.from(buf), info: { width: 360, height: 270 } };
+        }
+        return Buffer.alloc(48 * 48 * 4, 128);
+      }
+    };
+    return chain;
+  };
+
+  const mockE2EFetch = async (url) => {
+    if (url.endsWith('/sharedstreams/webstream')) {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          streamName: 'Viaje Test',
+          photos: [
+            { photoGuid: 'guid-deleted', derivatives: { '2048': { checksum: 'chk-del', fileSize: 1000, width: 800, height: 600 } } },
+            { photoGuid: 'guid-video', mediaAssetType: 'video', derivatives: {} },
+            {
+              photoGuid: 'guid-new-1',
+              dateCreated: '2026-12-18T14:30:00Z',
+              caption: 'Atardecer en Madrid',
+              derivatives: { '2048': { checksum: 'chk-new-1', fileSize: 250000, width: 1600, height: 1200 } }
+            }
+          ]
+        })
+      };
+    }
+    if (url.endsWith('/sharedstreams/webasseturls')) {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          items: {
+            'chk-new-1': { url_location: 'cvws.icloud-content.com', url_path: '/B/new1.jpg?o=xyz' }
+          }
+        })
+      };
+    }
+    if (url === 'https://cvws.icloud-content.com/B/new1.jpg?o=xyz') {
+      return {
+        status: 200,
+        ok: true,
+        arrayBuffer: async () => jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength)
+      };
+    }
+    throw new Error(`Unexpected E2E fetch URL: ${url}`);
+  };
+
+  const syncRes = await CloudWorker.processICloudSharedAlbumForTrip({
+    supabase: mockSupabase,
+    bucket: 'trip-photos',
+    tripRow: {
+      id: 't1',
+      owner_id: 'owner-1',
+      settings: {
+        icloudSharedAlbumUrl: 'https://www.icloud.com/sharedalbum/#B0zG4TcsmG8abc123',
+        itineraryRanges: [
+          {
+            id: 'r-mad',
+            placeName: 'Madrid',
+            country: 'España',
+            countryCode: 'ES',
+            lat: 40.4168,
+            lng: -3.7038,
+            startAt: '2026-12-18T00:00:00',
+            endAt: '2026-12-19T23:59:59'
+          }
+        ]
+      }
+    },
+    existingRows: [
+      { id: 'old-del', deleted_at: '2026-12-20T00:00:00Z', data: { icloudPhotoGuid: 'guid-deleted' } }
+    ],
+    sharp: mockSharp,
+    fetchFn: mockE2EFetch
+  });
+
+  assert.strictEqual(syncRes.processed, 1);
+  assert.strictEqual(syncRes.skippedExisting, 1);
+  assert.strictEqual(syncRes.skippedVideos, 1);
+  assert.strictEqual(syncRes.failed, 0);
+  assert.strictEqual(uploadedPaths.length, 2);
+  assert.strictEqual(upsertedPhotos.length, 1);
+  const importedPhoto = upsertedPhotos[0].data;
+  assert.strictEqual(importedPhoto.icloudPhotoGuid, 'guid-new-1');
+  assert.strictEqual(importedPhoto.source, 'icloud_shared_album');
+  assert.strictEqual(importedPhoto.icloudAlbumToken, undefined);
+  assert.strictEqual(importedPhoto.caption, 'Atardecer en Madrid');
+  assert.strictEqual(importedPhoto.dateSource, 'icloud_metadata');
+  assert.strictEqual(importedPhoto.city, 'Madrid');
+  assert.ok(updatedTripPayload && updatedTripPayload.settings.icloudLastSyncAt);
+  assert.strictEqual(updatedTripPayload.settings.icloudLastSyncSummary.processed, 1);
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

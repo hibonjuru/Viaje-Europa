@@ -2105,7 +2105,7 @@
     });
   }
 
-  const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey)$/i;
+  const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey|icloudSharedAlbumUrl|icloudLastSyncSummary|icloudLastSyncAt|icloudAlbumToken)$/i;
 
   function stripSensitiveRecursive(node) {
     if (Array.isArray(node)) {

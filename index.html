@@ -19,24 +19,24 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=20" />
+  <link rel="stylesheet" href="styles.css?v=21" />
 
   <!-- Optional External CDNs (app works offline gracefully via local fallbacks) -->
   <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <!-- Application Modules (strict dependency order) -->
-  <script src="cloud-config.js?v=20" defer></script>
-  <script src="js/geo-data.js?v=20" defer></script>
-  <script src="js/raw-extractor.js?v=20" defer></script>
-  <script src="js/journey-engine.js?v=20" defer></script>
-  <script src="js/zip-importer.js?v=20" defer></script>
-  <script src="js/exif-processor.js?v=20" defer></script>
-  <script src="js/location-detector.js?v=20" defer></script>
-  <script src="js/storage.js?v=20" defer></script>
-  <script src="js/cloud.js?v=20" defer></script>
-  <script src="js/globe-view.js?v=20" defer></script>
-  <script src="js/app.js?v=20" defer></script>
+  <script src="cloud-config.js?v=21" defer></script>
+  <script src="js/geo-data.js?v=21" defer></script>
+  <script src="js/raw-extractor.js?v=21" defer></script>
+  <script src="js/journey-engine.js?v=21" defer></script>
+  <script src="js/zip-importer.js?v=21" defer></script>
+  <script src="js/exif-processor.js?v=21" defer></script>
+  <script src="js/location-detector.js?v=21" defer></script>
+  <script src="js/storage.js?v=21" defer></script>
+  <script src="js/cloud.js?v=21" defer></script>
+  <script src="js/globe-view.js?v=21" defer></script>
+  <script src="js/app.js?v=21" defer></script>
 </head>
 <body>
   <div id="app-stage" class="stage">
@@ -415,6 +415,52 @@
               <span id="upload-session-pill-text">Sesión: 0 fotos guardadas · Puedes sumar otra tanda</span>
             </div>
           </div>
+
+          <section id="icloud-album-card" class="icloud-album-card" aria-label="Álbum compartido de iCloud">
+            <div class="icloud-album-head">
+              <div class="icloud-album-title-wrap">
+                <span class="icloud-album-icon" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><polyline points="12 11 12 17"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+                </span>
+                <div class="icloud-album-copy">
+                  <div class="icloud-album-title-row">
+                    <h3 class="icloud-album-title">Álbum compartido de iCloud</h3>
+                    <span class="icloud-album-badge">Recomendado · 0% CPU</span>
+                  </div>
+                  <p class="icloud-album-desc">En Fotos del iPhone crea un Álbum compartido, activa «Sitio web público» y pega el enlace aquí. iOS sube en segundo plano y GitHub Actions descarga y procesa todo sin tocar tu celular.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="icloud-album-input-row">
+              <input id="icloud-album-url-input" class="input-clean" type="url" inputmode="url" placeholder="https://www.icloud.com/sharedalbum/#..." autocomplete="off" aria-label="Enlace de Álbum compartido de iCloud" />
+            </div>
+
+            <div class="icloud-album-actions">
+              <button id="btn-icloud-album-save" class="btn btn-primary btn-sm" type="button">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Guardar y sincronizar</span>
+              </button>
+              <button id="btn-icloud-album-trigger" class="btn btn-sm" type="button" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span>Procesar ahora</span>
+              </button>
+              <button id="btn-icloud-album-clear" class="btn btn-sm" type="button" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                <span>Quitar</span>
+              </button>
+            </div>
+
+            <div id="icloud-album-status" class="icloud-album-status" role="status" aria-live="polite" data-state="idle">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span>Sin enlace guardado · Pega el enlace público de tu Álbum compartido.</span>
+            </div>
+
+            <p class="icloud-album-note">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+              <span>Apple puede reducir la resolución a ~2048 px (ideal para los 1600 px del diario) y a veces recorta GPS. Si alguna foto queda sin ciudad, puedes ubicarla en lote con «Seleccionar».</span>
+            </p>
+          </section>
 
           <section id="cloud-inbox-card" class="cloud-inbox-card" aria-label="Buzón en la Nube">
             <div class="cloud-inbox-head">

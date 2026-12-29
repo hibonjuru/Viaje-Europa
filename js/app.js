@@ -1871,6 +1871,7 @@
     el.classList.add('open');
     if (id === 'upload-modal') {
       refreshCloudInboxStatus();
+      refreshICloudAlbumCard();
     }
   }
 
@@ -4758,6 +4759,139 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function isValidICloudSharedAlbumUrl(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+
+    let token = '';
+    if (/^#[A-Za-z0-9_-]{8,}$/.test(text)) {
+      token = text.slice(1);
+    } else if (/^[A-Za-z0-9]{8,}$/.test(text)) {
+      token = text;
+    } else {
+      try {
+        const candidate = /^https?:\/\//i.test(text) ? text : `https://${text}`;
+        const parsed = new URL(candidate);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (host === 'icloud.com' || host === 'www.icloud.com') &&
+          /^\/sharedalbum(?:\/|$)/i.test(parsed.pathname)
+        ) {
+          const hashToken = String(parsed.hash || '').replace(/^#/, '').replace(/\/+$/, '').trim();
+          if (/^[A-Za-z0-9_-]{8,}$/.test(hashToken)) {
+            token = hashToken;
+          }
+        }
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    if (!token) return null;
+    return `https://www.icloud.com/sharedalbum/#${token}`;
+  }
+
+  function formatICloudSyncSummary(summary) {
+    if (summary === null || summary === undefined || summary === '') return '';
+    if (typeof summary === 'number' && Number.isFinite(summary)) {
+      return `+${summary} nueva(s)`;
+    }
+    if (typeof summary === 'string') {
+      const trimmed = summary.trim();
+      if (!trimmed) return '';
+      if (/^\d+$/.test(trimmed)) return `+${trimmed} nueva(s)`;
+      return trimmed;
+    }
+    if (typeof summary === 'object') {
+      const count = [
+        summary.added,
+        summary.inserted,
+        summary.newPhotos,
+        summary.newCount,
+        summary.created,
+        summary.uploaded,
+        summary.count
+      ].find((v) => typeof v === 'number' && Number.isFinite(v));
+      if (count !== undefined) return `+${count} nueva(s)`;
+      if (typeof summary.message === 'string' && summary.message.trim()) return summary.message.trim();
+      if (typeof summary.text === 'string' && summary.text.trim()) return summary.text.trim();
+    }
+    return '';
+  }
+
+  function setICloudAlbumStatus(statusEl, stateKey, text) {
+    if (!statusEl) return;
+    const iconSvg = stateKey === 'ready'
+      ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
+      : stateKey === 'warn'
+        ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+        : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
+    statusEl.dataset.state = stateKey || 'idle';
+    statusEl.innerHTML = `${iconSvg}<span>${escapeHtml(text)}</span>`;
+  }
+
+  async function refreshICloudAlbumCard() {
+    const card = $('icloud-album-card');
+    if (!card) return;
+    const inputEl = $('icloud-album-url-input');
+    const clearBtn = $('btn-icloud-album-clear');
+    const triggerBtn = $('btn-icloud-album-trigger');
+    const statusEl = $('icloud-album-status');
+
+    const trip = state.trip || null;
+    const savedUrl = (trip && trip.icloudSharedAlbumUrl) ? String(trip.icloudSharedAlbumUrl).trim() : '';
+    const hasSaved = Boolean(savedUrl);
+
+    if (inputEl) inputEl.value = savedUrl;
+    if (clearBtn) clearBtn.hidden = !hasSaved;
+    if (triggerBtn) triggerBtn.hidden = !hasSaved;
+
+    const lastAtRaw = trip && trip.icloudLastSyncAt ? String(trip.icloudLastSyncAt).trim() : '';
+    const lastAtFormatted = lastAtRaw ? (formatDateTimeWithYear(lastAtRaw) || lastAtRaw) : '';
+    const summaryFormatted = formatICloudSyncSummary(trip ? trip.icloudLastSyncSummary : null);
+    let syncInfo = '';
+    if (lastAtFormatted && summaryFormatted) {
+      syncInfo = `Última revisión: ${lastAtFormatted} · ${summaryFormatted}`;
+    } else if (lastAtFormatted) {
+      syncInfo = `Última revisión: ${lastAtFormatted}`;
+    } else if (summaryFormatted) {
+      syncInfo = `Última revisión: ${summaryFormatted}`;
+    }
+
+    const configured = Boolean(global.ViajeCloud && global.ViajeCloud.isConfigured());
+    let signedIn = false;
+    if (configured) {
+      try {
+        const session = await global.ViajeCloud.getSession();
+        signedIn = Boolean(session && session.userId);
+      } catch (_err) {
+        signedIn = false;
+      }
+    }
+
+    if (!hasSaved) {
+      if (!configured || !signedIn) {
+        setICloudAlbumStatus(statusEl, 'warn', 'Sin enlace guardado · Conecta Supabase e inicia sesión para sincronizar en la nube.');
+      } else {
+        setICloudAlbumStatus(statusEl, 'idle', 'Sin enlace guardado · Pega el enlace público de tu Álbum compartido.');
+      }
+      return;
+    }
+
+    if (!configured || !signedIn) {
+      const msg = syncInfo
+        ? `Guardado localmente (falta sesión Supabase) · ${syncInfo}`
+        : 'Guardado localmente · Conecta Supabase e inicia sesión en Ajustes → Nube.';
+      setICloudAlbumStatus(statusEl, 'warn', msg);
+      return;
+    }
+
+    const readyMsg = syncInfo
+      ? `Álbum guardado · ${syncInfo}`
+      : 'Álbum guardado · Sincronización automática cada 30 min.';
+    setICloudAlbumStatus(statusEl, 'ready', readyMsg);
+  }
+
   async function refreshCloudInboxStatus() {
     const card = $('cloud-inbox-card');
     if (!card) return;
@@ -4840,6 +4974,7 @@
       refreshAllUI(false);
       await refreshCloudSettingsUI();
       await refreshCloudInboxStatus();
+      await refreshICloudAlbumCard();
 
       const pushedCount = (stats.pushed.photos || 0) + (stats.pushed.notes || 0);
       const pulledCount = (stats.pulled.photos || 0) + (stats.pulled.notes || 0);
@@ -5412,6 +5547,137 @@
       }
     });
 
+    // iCloud Shared Album Card events
+    $('icloud-album-url-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('btn-icloud-album-save')?.click();
+      }
+    });
+
+    $('btn-icloud-album-save')?.addEventListener('click', async () => {
+      if (isReadOnly()) {
+        showToast('Modo solo lectura activo');
+        return;
+      }
+      const inputEl = $('icloud-album-url-input');
+      const saveBtn = $('btn-icloud-album-save');
+      const rawVal = inputEl ? inputEl.value : '';
+      const normalizedUrl = isValidICloudSharedAlbumUrl(rawVal);
+      if (!normalizedUrl) {
+        showToast('Pega un enlace válido de Álbum compartido de iCloud (https://www.icloud.com/sharedalbum/#...)', 4500);
+        inputEl?.focus();
+        return;
+      }
+
+      const btnSpan = saveBtn ? saveBtn.querySelector('span') : null;
+      const origLabel = btnSpan ? btnSpan.textContent : 'Guardar y sincronizar';
+      if (saveBtn) saveBtn.disabled = true;
+      if (btnSpan) btnSpan.textContent = 'Guardando...';
+
+      try {
+        const trip = await ensureTripRecord();
+        trip.icloudSharedAlbumUrl = normalizedUrl;
+        trip.updatedAt = new Date().toISOString();
+        state.trip = trip;
+        await global.ViajeStorage.saveTrip(trip);
+        if (inputEl) inputEl.value = normalizedUrl;
+
+        const configured = Boolean(global.ViajeCloud && global.ViajeCloud.isConfigured());
+        let signedIn = false;
+        if (configured) {
+          try {
+            const session = await global.ViajeCloud.getSession();
+            signedIn = Boolean(session && session.userId);
+          } catch (_err) {
+            signedIn = false;
+          }
+        }
+
+        if (configured && signedIn) {
+          await syncCloudAction(saveBtn);
+        } else {
+          await refreshICloudAlbumCard();
+        }
+
+        showToast('Álbum compartido guardado · GitHub Actions lo procesará en ≤30 min (o pulsa Procesar ahora)', 5200);
+      } catch (err) {
+        showToast(err && err.message ? err.message : 'No se pudo guardar el Álbum compartido', 4500);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (btnSpan) btnSpan.textContent = origLabel;
+      }
+    });
+
+    $('btn-icloud-album-clear')?.addEventListener('click', async () => {
+      if (isReadOnly()) {
+        showToast('Modo solo lectura activo');
+        return;
+      }
+      const clearBtn = $('btn-icloud-album-clear');
+      const btnSpan = clearBtn ? clearBtn.querySelector('span') : null;
+      const origLabel = btnSpan ? btnSpan.textContent : 'Quitar';
+      if (clearBtn) clearBtn.disabled = true;
+
+      try {
+        const trip = await ensureTripRecord();
+        delete trip.icloudSharedAlbumUrl;
+        trip.updatedAt = new Date().toISOString();
+        state.trip = trip;
+        await global.ViajeStorage.saveTrip(trip);
+
+        const configured = Boolean(global.ViajeCloud && global.ViajeCloud.isConfigured());
+        let signedIn = false;
+        if (configured) {
+          try {
+            const session = await global.ViajeCloud.getSession();
+            signedIn = Boolean(session && session.userId);
+          } catch (_err) {
+            signedIn = false;
+          }
+        }
+
+        if (configured && signedIn) {
+          await syncCloudAction(clearBtn);
+        } else {
+          await refreshICloudAlbumCard();
+        }
+
+        showToast('Enlace de Álbum compartido quitado');
+      } catch (err) {
+        showToast(err && err.message ? err.message : 'No se pudo quitar el Álbum compartido', 4500);
+      } finally {
+        if (clearBtn) clearBtn.disabled = false;
+        if (btnSpan) btnSpan.textContent = origLabel;
+      }
+    });
+
+    $('btn-icloud-album-trigger')?.addEventListener('click', async () => {
+      const btn = $('btn-icloud-album-trigger');
+      const cfg = global.ViajeCloud && typeof global.ViajeCloud.getWorkerConfig === 'function'
+        ? global.ViajeCloud.getWorkerConfig()
+        : null;
+      if (!cfg || !cfg.token) {
+        showToast('Configura tu token opcional en Ajustes → Nube o espera el ciclo automático de 30 min.', 4800);
+        return;
+      }
+
+      const span = btn ? btn.querySelector('span') : null;
+      const origLabel = span ? span.textContent : 'Procesar ahora';
+      if (btn) btn.disabled = true;
+      if (span) span.textContent = 'Enviando...';
+
+      try {
+        await global.ViajeCloud.triggerInboxWorker();
+        showToast('Worker disparado · En ~1 min toca Sincronizar viaje', 5200);
+      } catch (err) {
+        showToast(err && err.message ? err.message : 'No se pudo iniciar el worker de GitHub Actions', 4500);
+      } finally {
+        if (btn) btn.disabled = false;
+        if (span) span.textContent = origLabel;
+      }
+    });
+
     $('btn-open-clock-from-upload').addEventListener('click', () => openClockCalibrator());
     $('btn-batch-temporal-match').addEventListener('click', () => runBatchTemporalMatch(false));
 
@@ -5826,6 +6092,7 @@
         });
         refreshCloudSettingsUI();
         refreshCloudInboxStatus();
+        refreshICloudAlbumCard();
         showToast('Configuración de Supabase guardada');
       } catch (err) {
         showToast(err.message || 'Configuración inválida');
@@ -5838,6 +6105,7 @@
       $('cloud-anon-key').value = '';
       refreshCloudSettingsUI();
       refreshCloudInboxStatus();
+      refreshICloudAlbumCard();
       showToast('Configuración de Supabase borrada');
     });
 
@@ -5846,6 +6114,7 @@
         await global.ViajeCloud.signIn($('cloud-email').value, $('cloud-password').value);
         await refreshCloudSettingsUI();
         await refreshCloudInboxStatus();
+        await refreshICloudAlbumCard();
         showToast('Sesión iniciada en Supabase');
       } catch (err) {
         showToast(err.message || 'Error al iniciar sesión');
@@ -5857,6 +6126,7 @@
         await global.ViajeCloud.signUp($('cloud-email').value, $('cloud-password').value);
         await refreshCloudSettingsUI();
         await refreshCloudInboxStatus();
+        await refreshICloudAlbumCard();
         showToast('Cuenta creada. Revisa tu correo si requiere confirmación.');
       } catch (err) {
         showToast(err.message || 'Error al crear cuenta');
@@ -5868,6 +6138,7 @@
         await global.ViajeCloud.signOut();
         await refreshCloudSettingsUI();
         await refreshCloudInboxStatus();
+        await refreshICloudAlbumCard();
         showToast('Sesión cerrada');
       } catch (err) {
         showToast(err.message || 'Error al cerrar sesión');
