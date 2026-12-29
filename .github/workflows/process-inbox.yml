@@ -1,0 +1,53 @@
+name: Process Cloud Photo Inbox
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
+
+concurrency:
+  group: process-cloud-inbox
+  cancel-in-progress: false
+
+jobs:
+  process-inbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check Supabase secrets
+        id: cfg
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Supabase secrets no configurados aún. Configura SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en Settings > Secrets and variables > Actions."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.cfg.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        if: steps.cfg.outputs.configured == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install worker dependencies (isolated in scripts/)
+        if: steps.cfg.outputs.configured == 'true'
+        working-directory: scripts
+        run: npm install --no-audit --no-fund
+
+      - name: Run cloud photo worker
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          STORAGE_BUCKET: ${{ secrets.STORAGE_BUCKET || 'trip-photos' }}
+          TRIP_OWNER_ID: ${{ secrets.TRIP_OWNER_ID }}
+          TRIP_ID: ${{ secrets.TRIP_ID }}
+        run: node scripts/cloud-worker.js --allow-missing-env

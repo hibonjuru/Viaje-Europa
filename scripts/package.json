@@ -1,0 +1,16 @@
+{
+  "name": "viaje-europa-cloud-worker",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Worker Node.js para procesar fotos crudas del buzón inbox/ en la nube (GitHub Actions o local)",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "process": "node cloud-worker.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.0",
+    "exifr": "^7.1.3",
+    "heic-convert": "^2.1.0",
+    "sharp": "^0.33.5"
+  }
+}
