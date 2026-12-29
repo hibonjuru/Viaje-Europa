@@ -58,6 +58,9 @@
   let uploadInProgress = false;
   let uploadProgressHideTimer = null;
   let uploadWakeLock = null;
+  let appSplashHidden = false;
+  let appSplashFailSafeTimer = null;
+  let appSplashFadeTimer = null;
 
   const state = {
     trip: null,
@@ -96,6 +99,12 @@
     _unlockReqsLoadedOnce: false,
     _lastOwnerPollAt: 0,
     _lastSharedPollAt: 0,
+    _dismissedUnlockAlerts: new Set(),
+    _clientRejectedLocks: {},
+    _unlockAlertActionHandler: null,
+    _activeUnlockAlertDismissKey: null,
+    _activeUnlockAlertLockId: null,
+    unlockAlertTimer: null,
     globe: null,
     photoUrlCache: new Map(), // photoId -> { thumbUrl, fullUrl, ownedThumb, ownedFull }
     aiThumbCache: new Map(),  // photoId -> base64
@@ -249,6 +258,121 @@
     state.toastTimer = setTimeout(() => {
       el.hidden = true;
     }, durationMs || 3600);
+  }
+
+  function setAppSplashStatus(text) {
+    const sub = $('app-splash-sub');
+    if (sub && text != null) {
+      sub.textContent = String(text);
+    }
+  }
+
+  function hideAppSplash() {
+    if (appSplashFailSafeTimer) {
+      clearTimeout(appSplashFailSafeTimer);
+      appSplashFailSafeTimer = null;
+    }
+    if (appSplashHidden) return;
+    appSplashHidden = true;
+    document.documentElement.classList.remove('app-booting');
+    const splash = $('app-splash');
+    if (!splash) return;
+    splash.classList.add('is-hidden');
+    if (appSplashFadeTimer) clearTimeout(appSplashFadeTimer);
+    appSplashFadeTimer = setTimeout(() => {
+      appSplashFadeTimer = null;
+      if (splash) splash.hidden = true;
+    }, 320);
+  }
+
+  function isClientRejectedLock(lockId) {
+    return Boolean(lockId && state._clientRejectedLocks && state._clientRejectedLocks[lockId]);
+  }
+
+  function clearClientRejectedLock(lockId) {
+    if (!lockId) return;
+    if (state._clientRejectedLocks) {
+      delete state._clientRejectedLocks[lockId];
+    }
+    if (state._dismissedUnlockAlerts) {
+      const prefix = `${lockId}:`;
+      for (const key of Array.from(state._dismissedUnlockAlerts)) {
+        if (key === lockId || String(key).startsWith(prefix)) {
+          state._dismissedUnlockAlerts.delete(key);
+        }
+      }
+    }
+  }
+
+  function hideUnlockAlertBanner(opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (state.unlockAlertTimer) {
+      clearTimeout(state.unlockAlertTimer);
+      state.unlockAlertTimer = null;
+    }
+    if (options.rememberDismiss && state._activeUnlockAlertDismissKey) {
+      if (!state._dismissedUnlockAlerts) state._dismissedUnlockAlerts = new Set();
+      state._dismissedUnlockAlerts.add(state._activeUnlockAlertDismissKey);
+    }
+    state._unlockAlertActionHandler = null;
+    state._activeUnlockAlertDismissKey = null;
+    state._activeUnlockAlertLockId = null;
+    const banner = $('unlock-alert-banner');
+    if (!banner) return;
+    banner.hidden = true;
+    banner.classList.remove('is-danger', 'is-success', 'is-info');
+  }
+
+  function showUnlockAlertBanner(opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const banner = $('unlock-alert-banner');
+    if (!banner) return false;
+    if (options.dismissKey && state._dismissedUnlockAlerts && state._dismissedUnlockAlerts.has(options.dismissKey)) {
+      return false;
+    }
+    if (state.unlockAlertTimer) {
+      clearTimeout(state.unlockAlertTimer);
+      state.unlockAlertTimer = null;
+    }
+
+    const variant = options.variant === 'danger' || options.variant === 'success' ? options.variant : 'info';
+    banner.classList.remove('is-danger', 'is-success', 'is-info');
+    banner.classList.add(`is-${variant}`);
+
+    const iconEl = $('unlock-alert-icon');
+    const titleEl = $('unlock-alert-title');
+    const textEl = $('unlock-alert-text');
+    const actionBtn = $('btn-unlock-alert-action');
+
+    if (iconEl) {
+      iconEl.innerHTML = variant === 'danger'
+        ? ICONS.alertCircle
+        : (variant === 'success' ? ICONS.unlock : ICONS.lock);
+    }
+    if (titleEl) titleEl.textContent = options.title || '';
+    if (textEl) textEl.textContent = options.text || '';
+
+    state._unlockAlertActionHandler = typeof options.onAction === 'function' ? options.onAction : null;
+    state._activeUnlockAlertDismissKey = options.dismissKey || null;
+    state._activeUnlockAlertLockId = options.lockId || null;
+
+    if (actionBtn) {
+      if (options.actionLabel && state._unlockAlertActionHandler) {
+        actionBtn.textContent = options.actionLabel;
+        actionBtn.hidden = false;
+      } else {
+        actionBtn.hidden = true;
+      }
+    }
+
+    banner.hidden = false;
+
+    if (Number.isFinite(Number(options.autoHideMs)) && Number(options.autoHideMs) > 0) {
+      state.unlockAlertTimer = setTimeout(() => {
+        hideUnlockAlertBanner();
+      }, Number(options.autoHideMs));
+    }
+    return true;
   }
 
   function readLocalPref(key, fallback) {
@@ -1291,6 +1415,10 @@
       const tile3Html = lockPhotoCount > 2
         ? `<div class="mystery-tile has-count">+${lockPhotoCount - 2}</div>`
         : `<div class="mystery-tile">${ICONS.imagePlaceholder}</div>`;
+      const isRejected = !lockInfo.hasPendingRequest && (
+        lockInfo.lastRequestStatus === 'rejected' ||
+        isClientRejectedLock(lockInfo.id)
+      );
 
       box.innerHTML = `
         <div class="stop-hero">
@@ -1352,7 +1480,7 @@
                 <span>Comprobar estado</span>
               </button>
             </div>
-          ` : (lockInfo.lastRequestStatus === 'rejected' ? `
+          ` : (isRejected ? `
             <div class="lock-rejected-note" role="status">
               <div class="lock-rejected-head">
                 <span class="lock-rejected-icon" aria-hidden="true">${ICONS.alertCircle}</span>
@@ -1388,19 +1516,49 @@
       box.querySelector('#btn-check-unlock-status')?.addEventListener('click', async () => {
         const btn = box.querySelector('#btn-check-unlock-status');
         if (btn) btn.disabled = true;
+        const wasPending = Boolean(lockInfo.hasPendingRequest || lockInfo.lastRequestStatus === 'pending');
         try {
           const unlocked = await refreshSharedTripState(s);
           if (unlocked) {
-            showToast(`Parada desbloqueada: ${s.title}`);
+            showToast(`¡Parada desbloqueada: ${s.title}!`);
           } else {
             const refreshedStop = state.journey && state.journey.stops
               ? state.journey.stops.find((x) => x && x.key === state.activeStopKey)
               : null;
             const refreshedLock = refreshedStop && refreshedStop.lockInfo ? refreshedStop.lockInfo : null;
-            if (refreshedLock && !refreshedLock.hasPendingRequest && refreshedLock.lastRequestStatus === 'rejected') {
-              showToast('Tu foto anterior fue rechazada · sube otra foto');
-            } else {
+            if (
+              wasPending &&
+              refreshedLock &&
+              refreshedLock.id &&
+              !refreshedLock.hasPendingRequest &&
+              !refreshedLock.lastRequestStatus
+            ) {
+              state._clientRejectedLocks = state._clientRejectedLocks || {};
+              state._clientRejectedLocks[refreshedLock.id] = true;
+              renderJournal();
+            }
+            const stopTitle = (refreshedStop && refreshedStop.title) || s.title;
+            if (
+              refreshedLock &&
+              !refreshedLock.hasPendingRequest &&
+              (refreshedLock.lastRequestStatus === 'rejected' || isClientRejectedLock(refreshedLock.id))
+            ) {
+              const lockId = refreshedLock.id || (refreshedStop && refreshedStop.key) || s.key;
+              const dismissKey = `${lockId}:${refreshedLock.lastRequestReviewedAt || 'rejected'}`;
+              showUnlockAlertBanner({
+                variant: 'danger',
+                title: 'Foto rechazada',
+                text: `Tu foto anterior para ${stopTitle} fue rechazada. Sube otra foto.`,
+                actionLabel: 'Subir otra',
+                lockId,
+                dismissKey,
+                onAction: () => jumpToStopInJournal(refreshedStop ? refreshedStop.key : s.key)
+              });
+              showToast(`Tu foto para ${stopTitle} fue rechazada · sube otra foto`, 4500);
+            } else if (refreshedLock && refreshedLock.hasPendingRequest) {
               showToast('Aún esperando confirmación');
+            } else {
+              showToast('Esta parada sigue bloqueada · sube otra foto');
             }
           }
         } catch (err) {
@@ -1463,6 +1621,10 @@
             photoBlob
           });
 
+          clearClientRejectedLock(lockInfo.id);
+          if (state._activeUnlockAlertLockId === lockInfo.id) {
+            hideUnlockAlertBanner();
+          }
           lockInfo.hasPendingRequest = true;
           lockInfo.lastRequestStatus = 'pending';
           const lockMatch = state.stopLocks.find((l) => l && l.id === lockInfo.id);
@@ -1993,6 +2155,16 @@
     renderJournal();
     renderMobilePeekCard();
     syncSharedLockPolling();
+  }
+
+  function jumpToStopInJournal(stopKey) {
+    if (!stopKey) return;
+    selectStop(stopKey, true);
+    if (isMobile()) {
+      setMobileView('journal');
+    } else {
+      setDesktopPanels(state.desktopPanels.rail, true);
+    }
   }
 
   function stepStop(delta) {
@@ -5663,11 +5835,32 @@
       if (reqsLoadedOk) {
         const newReqs = state.unlockRequests.filter((r) => r && r.id && !prevPendingIds.has(r.id));
         if (prevHadInitialLoad && newReqs.length > 0 && options.notifyNew !== false) {
-          showToast(
-            newReqs.length === 1
-              ? 'Nueva solicitud de desbloqueo'
-              : `${newReqs.length} nuevas solicitudes de desbloqueo`
+          const firstReq = newReqs[0];
+          const firstLock = firstReq && state.stopLocks.find(
+            (l) => l && (l.id === firstReq.lockId || (l.placeNorm && l.placeNorm === firstReq.placeNorm))
           );
+          const stopLabel = (firstReq && firstReq.displayTitle) || (firstLock && firstLock.displayTitle) || '';
+          const bannerShown = showUnlockAlertBanner({
+            variant: 'info',
+            title: newReqs.length === 1
+              ? 'Nueva solicitud de desbloqueo'
+              : `${newReqs.length} nuevas solicitudes de desbloqueo`,
+            text: newReqs.length === 1
+              ? (stopLabel
+                ? `Tu pareja envió una foto para ${stopLabel}.`
+                : 'Tu pareja envió una foto para desbloquear una parada.')
+              : 'Hay nuevas fotos esperando tu revisión.',
+            actionLabel: 'Revisar',
+            onAction: openUnlockRequestsModal,
+            autoHideMs: 8000
+          });
+          if (!bannerShown) {
+            showToast(
+              newReqs.length === 1
+                ? 'Nueva solicitud de desbloqueo'
+                : `${newReqs.length} nuevas solicitudes de desbloqueo`
+            );
+          }
         }
         state._unlockReqsLoadedOnce = true;
       }
@@ -5706,7 +5899,7 @@
       if (!state.trip || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) return;
       if (state.unlockPollInFlight) return;
       refreshOwnerLocksAndRequests({ silent: true, notifyNew: true }).catch(() => {});
-    }, 12000);
+    }, 8000);
   }
 
   function triggerOwnerUnlockPoll(force) {
@@ -5722,13 +5915,9 @@
     if (!isReadOnly() || state.readOnlyReason !== 'share' || !state.shareToken) return false;
     if (!global.ViajeCloud || !global.ViajeCloud.isConfigured()) return false;
     const locks = Array.isArray(state.stopLocks) ? state.stopLocks : [];
-    const hasPending = locks.some(
-      (l) => l && l.isLocked && !l.unlockedAt && (l.hasPendingRequest || l.lastRequestStatus === 'pending')
-    );
-    if (hasPending) return true;
+    if (locks.some((l) => l && l.isLocked && !l.unlockedAt)) return true;
     const stops = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
-    const activeStop = stops.find((x) => x && x.key === state.activeStopKey) || null;
-    return Boolean(activeStop && activeStop.isLocked);
+    return stops.some((x) => Boolean(x && x.isLocked));
   }
 
   function stopSharedLockPolling() {
@@ -5768,7 +5957,7 @@
       }
       if (state.sharedPollInFlight) return;
       pollSharedTripSilently();
-    }, 12000);
+    }, 5000);
   }
 
   function triggerSharedLockPoll(force) {
@@ -5777,6 +5966,28 @@
     const now = Date.now();
     if (!force && now - (state._lastSharedPollAt || 0) < 3000) return;
     pollSharedTripSilently();
+  }
+
+  function notifyInitialRejectedLocks() {
+    if (!isReadOnly() || state.readOnlyReason !== 'share' || !state.shareToken) return;
+    const stops = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
+    const rejectedStops = stops.filter(
+      (s) => s && s.isLocked && s.lockInfo && !s.lockInfo.hasPendingRequest && s.lockInfo.lastRequestStatus === 'rejected'
+    );
+    if (rejectedStops.length === 0) return;
+    const preferred = rejectedStops.find((s) => s.key === state.activeStopKey) || rejectedStops[0];
+    if (!preferred || !preferred.lockInfo) return;
+    const lockId = preferred.lockInfo.id || preferred.key;
+    const dismissKey = `${lockId}:${preferred.lockInfo.lastRequestReviewedAt || preferred.lockInfo.lastRequestStatus || 'rejected'}`;
+    showUnlockAlertBanner({
+      variant: 'danger',
+      title: 'Foto rechazada',
+      text: `Tu foto anterior para ${preferred.title} fue rechazada. Sube otra para desbloquearla.`,
+      actionLabel: 'Ver parada',
+      lockId,
+      dismissKey,
+      onAction: () => jumpToStopInJournal(preferred.key)
+    });
   }
 
   async function refreshSharedTripState(prevStop, opts) {
@@ -5795,18 +6006,23 @@
       : '';
 
     const prevStopsList = state.journey && Array.isArray(state.journey.stops) ? state.journey.stops : [];
-    const prevStopsSnapshot = prevStopsList.map((st) => ({
-      key: st.key,
-      placeNorm: (global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function')
-        ? global.ViajeEngine.normalizePlaceLockKey(st.placeName || st.title)
-        : '',
-      lockId: st.lockInfo ? st.lockInfo.id : null,
-      title: st.title || st.placeName || 'Parada',
-      wasLocked: Boolean(st.isLocked),
-      prevPending: Boolean(
-        st.lockInfo && (st.lockInfo.hasPendingRequest || st.lockInfo.lastRequestStatus === 'pending')
-      )
-    }));
+    const prevStopsSnapshot = prevStopsList.map((st) => {
+      const li = st.lockInfo || null;
+      const lockId = li ? li.id : null;
+      return {
+        key: st.key,
+        placeNorm: (global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function')
+          ? global.ViajeEngine.normalizePlaceLockKey(st.placeName || st.title)
+          : '',
+        lockId,
+        title: st.title || st.placeName || 'Parada',
+        wasLocked: Boolean(st.isLocked),
+        prevPending: Boolean(li && (li.hasPendingRequest || li.lastRequestStatus === 'pending')),
+        prevLastStatus: li ? (li.lastRequestStatus || null) : null,
+        prevReviewedAt: li ? (li.lastRequestReviewedAt || null) : null,
+        prevClientRejectedHint: isClientRejectedLock(lockId)
+      };
+    });
 
     const prevLocksSig = JSON.stringify(state.stopLocks || []);
     const prevPhotosSig = `${(state.photos || []).length}:${(state.photos || []).map((p) => (p ? `${p.id}:${p.updatedAt || ''}` : '')).join(',')}`;
@@ -5823,6 +6039,13 @@
     state.photos = shared.photos || [];
     state.notes = shared.notes || [];
     state.stopLocks = Array.isArray(shared.stopLocks) ? shared.stopLocks : [];
+
+    for (const lockItem of state.stopLocks) {
+      if (!lockItem || !lockItem.id) continue;
+      if (!lockItem.isLocked || lockItem.unlockedAt || lockItem.hasPendingRequest || lockItem.lastRequestStatus === 'pending') {
+        clearClientRejectedLock(lockItem.id);
+      }
+    }
 
     const nextLocksSig = JSON.stringify(state.stopLocks);
     const nextPhotosSig = `${state.photos.length}:${state.photos.map((p) => (p ? `${p.id}:${p.updatedAt || ''}` : '')).join(',')}`;
@@ -5851,49 +6074,97 @@
       state.activeStopKey = matchedStop.key;
     }
 
-    if (!options.silent || hasStateChanged) {
+    let unlockedMatch = null;
+    let rejectedMatch = null;
+    let fallbackRejectedMarked = false;
+
+    for (const prev of prevStopsSnapshot) {
+      const nextStop = rebuilt.stops.find((x) => {
+        if (!x) return false;
+        if (prev.lockId && x.lockInfo && x.lockInfo.id === prev.lockId) return true;
+        if (prev.key && x.key === prev.key) return true;
+        if (prev.placeNorm && global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function') {
+          return global.ViajeEngine.normalizePlaceLockKey(x.placeName || x.title) === prev.placeNorm;
+        }
+        return false;
+      }) || null;
+
+      if (prev.wasLocked && nextStop && !nextStop.isLocked) {
+        if (prev.lockId) clearClientRejectedLock(prev.lockId);
+        if (nextStop.lockInfo && nextStop.lockInfo.id) clearClientRejectedLock(nextStop.lockInfo.id);
+        if (!unlockedMatch) {
+          unlockedMatch = { stop: nextStop, title: nextStop.title || prev.title };
+        }
+      } else if (nextStop && nextStop.isLocked && nextStop.lockInfo && !nextStop.lockInfo.hasPendingRequest) {
+        const explicitRejected = Boolean(
+          nextStop.lockInfo.lastRequestStatus === 'rejected' &&
+          (
+            prev.prevPending ||
+            prev.prevLastStatus !== 'rejected' ||
+            (nextStop.lockInfo.lastRequestReviewedAt && prev.prevReviewedAt !== nextStop.lockInfo.lastRequestReviewedAt)
+          )
+        );
+        const fallbackRejected = Boolean(
+          prev.prevPending &&
+          !nextStop.lockInfo.lastRequestStatus &&
+          !prev.prevClientRejectedHint
+        );
+        if (fallbackRejected && nextStop.lockInfo.id) {
+          state._clientRejectedLocks = state._clientRejectedLocks || {};
+          if (!state._clientRejectedLocks[nextStop.lockInfo.id]) {
+            state._clientRejectedLocks[nextStop.lockInfo.id] = true;
+            fallbackRejectedMarked = true;
+          }
+        }
+        if ((explicitRejected || fallbackRejected) && !rejectedMatch) {
+          rejectedMatch = {
+            stop: nextStop,
+            title: nextStop.title || prev.title,
+            lockInfo: nextStop.lockInfo
+          };
+        }
+      }
+    }
+
+    if (!options.silent || hasStateChanged || fallbackRejectedMarked) {
       refreshAllUI(false);
     } else {
       syncSharedLockPolling();
     }
 
     if (options.notifyTransitions) {
-      let unlockedTitle = null;
-      let rejectedDetected = false;
-
-      for (const prev of prevStopsSnapshot) {
-        const nextStop = rebuilt.stops.find((x) => {
-          if (!x) return false;
-          if (prev.lockId && x.lockInfo && x.lockInfo.id === prev.lockId) return true;
-          if (prev.key && x.key === prev.key) return true;
-          if (prev.placeNorm && global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceLockKey === 'function') {
-            return global.ViajeEngine.normalizePlaceLockKey(x.placeName || x.title) === prev.placeNorm;
-          }
-          return false;
-        }) || null;
-
-        if (prev.wasLocked && nextStop && !nextStop.isLocked) {
-          if (!unlockedTitle) unlockedTitle = nextStop.title || prev.title;
-        } else if (
-          prev.prevPending &&
-          nextStop &&
-          nextStop.isLocked &&
-          nextStop.lockInfo &&
-          !nextStop.lockInfo.hasPendingRequest &&
-          nextStop.lockInfo.lastRequestStatus === 'rejected'
-        ) {
-          rejectedDetected = true;
-        }
-      }
-
-      if (unlockedTitle) {
-        showToast(`¡Parada desbloqueada: ${unlockedTitle}!`);
-      } else if (rejectedDetected) {
-        showToast('Tu foto anterior fue rechazada · intenta con otra');
+      if (unlockedMatch) {
+        showUnlockAlertBanner({
+          variant: 'success',
+          title: '¡Parada desbloqueada!',
+          text: `${unlockedMatch.title} ya está disponible para ver.`,
+          actionLabel: 'Abrir',
+          autoHideMs: 9000,
+          onAction: () => jumpToStopInJournal(unlockedMatch.stop.key)
+        });
+      } else if (rejectedMatch) {
+        const lockId = rejectedMatch.lockInfo.id || rejectedMatch.stop.key;
+        const reviewedAt = rejectedMatch.lockInfo.lastRequestReviewedAt || '';
+        const dismissKey = `${lockId}:${reviewedAt || 'rejected'}`;
+        showUnlockAlertBanner({
+          variant: 'danger',
+          title: 'Foto rechazada',
+          text: `Tu foto anterior para ${rejectedMatch.title} fue rechazada. Sube otra foto.`,
+          actionLabel: 'Subir otra',
+          lockId,
+          dismissKey,
+          onAction: () => jumpToStopInJournal(rejectedMatch.stop.key)
+        });
       }
     }
 
     return Boolean(matchedStop && !matchedStop.isLocked);
+  }
+
+  function openUnlockRequestsModal() {
+    renderUnlockRequestsModal();
+    openModal('unlock-requests-modal');
+    refreshOwnerLocksAndRequests().catch(() => {});
   }
 
   function renderUnlockRequestsModal() {
@@ -6130,6 +6401,9 @@
     state.stopLocks = [];
     state.unlockRequests = [];
     state._unlockReqsLoadedOnce = false;
+    state._clientRejectedLocks = {};
+    state._dismissedUnlockAlerts = new Set();
+    hideUnlockAlertBanner();
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
     state.lastJournalStopKey = null;
@@ -6158,6 +6432,9 @@
     state.stopLocks = [];
     state.unlockRequests = [];
     state._unlockReqsLoadedOnce = false;
+    state._clientRejectedLocks = {};
+    state._dismissedUnlockAlerts = new Set();
+    hideUnlockAlertBanner();
     state.cameraClockOffsets = {};
     state.activeStopKey = null;
     state.lastJournalStopKey = null;
@@ -6410,10 +6687,16 @@
       renderItineraryRanges();
       openModal('upload-modal');
     });
-    $('btn-open-unlock-requests')?.addEventListener('click', () => {
-      renderUnlockRequestsModal();
-      openModal('unlock-requests-modal');
-      refreshOwnerLocksAndRequests().catch(() => {});
+    $('btn-open-unlock-requests')?.addEventListener('click', openUnlockRequestsModal);
+    $('btn-unlock-alert-close')?.addEventListener('click', () => {
+      hideUnlockAlertBanner({ rememberDismiss: true });
+    });
+    $('btn-unlock-alert-action')?.addEventListener('click', () => {
+      const fn = state._unlockAlertActionHandler;
+      hideUnlockAlertBanner({ rememberDismiss: true });
+      if (typeof fn === 'function') {
+        fn();
+      }
     });
     $('btn-refresh-unlock-requests')?.addEventListener('click', async () => {
       const btn = $('btn-refresh-unlock-requests');
@@ -7340,19 +7623,27 @@
 
     global.addEventListener('resize', syncLayout);
 
-    function handleResumeVisibilityOrFocus() {
+    function handleResumeVisibilityOrFocus(forceShared) {
       if (document.hidden) return;
       if (!isReadOnly()) {
         triggerOwnerUnlockPoll(false);
       } else if (state.readOnlyReason === 'share' && state.shareToken) {
-        triggerSharedLockPoll(false);
+        triggerSharedLockPoll(Boolean(forceShared));
       }
     }
 
-    global.addEventListener('focus', handleResumeVisibilityOrFocus);
+    global.addEventListener('focus', () => handleResumeVisibilityOrFocus(false));
+    global.addEventListener('pageshow', () => {
+      if (document.hidden) return;
+      if (!isReadOnly()) {
+        triggerOwnerUnlockPoll(false);
+      } else if (state.readOnlyReason === 'share' && state.shareToken) {
+        triggerSharedLockPoll(true);
+      }
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        handleResumeVisibilityOrFocus();
+        handleResumeVisibilityOrFocus(false);
       }
       if (uploadInProgress && document.visibilityState === 'visible') {
         acquireUploadWakeLock().then(() => {
@@ -7370,36 +7661,54 @@
   }
 
   async function init() {
-    state.globe = global.ViajeGlobeView.createGlobeView({
-      stageEl: $('app-stage'),
-      canvas: $('globe-canvas'),
-      pinsLayer: $('pins-layer'),
-      vehicleEl: $('tour-vehicle'),
-      onSelectStop: (stopKey) => {
-        selectStop(stopKey, false);
-      },
-      onPickCoords: handleGlobePickedCoords,
-      onTourUpdate: handleTourUpdate
-    });
-
-    bindEvents();
-    await bootData();
-    refreshAllUI(false);
-    syncLayout();
-
-    if (!isReadOnly()) {
-      startUnlockLivePolling();
-    } else if (state.readOnlyReason === 'share') {
-      syncSharedLockPolling();
+    if (appSplashFailSafeTimer) {
+      clearTimeout(appSplashFailSafeTimer);
     }
+    appSplashFailSafeTimer = setTimeout(hideAppSplash, 15000);
 
-    if (state.journey && state.journey.stops.length > 0) {
-      state.globe.focusRegion('atlantic');
-    }
+    try {
+      const bootParams = new URLSearchParams(global.location.search || '');
+      setAppSplashStatus(
+        bootParams.get('share')
+          ? 'Cargando viaje compartido...'
+          : 'Cargando tu bitácora...'
+      );
 
-    if (state._autoHealedClockCount > 0) {
-      showToast(`Se repararon ${state._autoHealedClockCount} foto(s) con fecha real (sin tocar las antiguas)`);
-      state._autoHealedClockCount = 0;
+      state.globe = global.ViajeGlobeView.createGlobeView({
+        stageEl: $('app-stage'),
+        canvas: $('globe-canvas'),
+        pinsLayer: $('pins-layer'),
+        vehicleEl: $('tour-vehicle'),
+        onSelectStop: (stopKey) => {
+          selectStop(stopKey, false);
+        },
+        onPickCoords: handleGlobePickedCoords,
+        onTourUpdate: handleTourUpdate
+      });
+
+      bindEvents();
+      await bootData();
+      setAppSplashStatus('Preparando el mapa...');
+      refreshAllUI(false);
+      syncLayout();
+
+      if (!isReadOnly()) {
+        startUnlockLivePolling();
+      } else if (state.readOnlyReason === 'share') {
+        syncSharedLockPolling();
+        notifyInitialRejectedLocks();
+      }
+
+      if (state.journey && state.journey.stops.length > 0) {
+        state.globe.focusRegion('atlantic');
+      }
+
+      if (state._autoHealedClockCount > 0) {
+        showToast(`Se repararon ${state._autoHealedClockCount} foto(s) con fecha real (sin tocar las antiguas)`);
+        state._autoHealedClockCount = 0;
+      }
+    } finally {
+      hideAppSplash();
     }
   }
 
