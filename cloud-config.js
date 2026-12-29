@@ -4,7 +4,7 @@
 // También puedes ingresar o sobreescribir estos valores directamente desde la interfaz de la app.
 
 window.VIAJE_CLOUD_CONFIG = {
-  url: '',
-  anonKey: '',
+  url: 'https://lximlzqogseokaepdbuc.supabase.co',
+  anonKey: 'sb_publishable_9SgN6k8wc1KBErom78TAkQ_jqTvvIat',
   bucket: 'trip-photos'
 };
