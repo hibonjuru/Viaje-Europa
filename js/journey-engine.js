@@ -473,7 +473,11 @@
         const totalSpan = beforeDiff + afterDiff;
         const ratio = totalSpan > 0 ? beforeDiff / totalSpan : 0.5;
         const lat = Number((Number(before.lat) + (Number(after.lat) - Number(before.lat)) * ratio).toFixed(6));
-        const lng = Number((Number(before.lng) + (Number(after.lng) - Number(before.lng)) * ratio).toFixed(6));
+        const deltaLng = ((((Number(after.lng) - Number(before.lng)) % 360) + 540) % 360) - 180;
+        let interpLng = Number(before.lng) + deltaLng * ratio;
+        if (interpLng > 180) interpLng -= 360;
+        else if (interpLng < -180) interpLng += 360;
+        const lng = Number(interpLng.toFixed(6));
         const primary = beforeDiff <= afterDiff ? before : after;
         const meta = resolvePlaceMetadata(lat, lng, primary);
         const minDiffMin = Math.round(Math.min(beforeDiff, afterDiff) / 60000);
@@ -683,7 +687,7 @@
   }
 
   function msToWallIso(ms) {
-    if (!Number.isFinite(ms)) return '';
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return '';
     return new Date(ms).toISOString().slice(0, 19);
   }
 
@@ -865,13 +869,16 @@
   }
 
   function haversineKm(lat1, lng1, lat2, lng2) {
+    if (ViajeGeo && typeof ViajeGeo.distanceKm === 'function') {
+      return ViajeGeo.distanceKm({ lat: lat1, lng: lng1 }, { lat: lat2, lng: lng2 });
+    }
     const toRad = (deg) => (deg * Math.PI) / 180;
     const dLat = toRad(lat2 - lat1);
     const dLng = toRad(lng2 - lng1);
     const a =
       Math.sin(dLat / 2) * Math.sin(dLat / 2) +
       Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return 6371 * 2 * Math.atan2(Math.sqrt(Math.max(0, a)), Math.sqrt(Math.max(0, 1 - a)));
   }
 
   function findExcursionParentForStop(stop, itineraryRanges, rangeById) {
@@ -1355,7 +1362,7 @@
         const normPlace = normalizeTimelinePlace(effectiveNote);
         timelineItems.push({
           kind: 'note',
-          data: n,
+          data: effectiveNote,
           lat: Number(n.lat),
           lng: Number(n.lng),
           clusterLat: Number(n.lat),
@@ -1416,10 +1423,13 @@
       }
 
       if (!belongsToLast) {
+        const lngRad = (itemLng * Math.PI) / 180;
         const cluster = {
           items: [item],
           sumLat: itemLat,
           sumLng: itemLng,
+          sumSinLng: Math.sin(lngRad),
+          sumCosLng: Math.cos(lngRad),
           centroidLat: itemLat,
           centroidLng: itemLng,
           placeNorms: new Set(itemPlaceNorm ? [itemPlaceNorm] : []),
@@ -1427,11 +1437,17 @@
         };
         clusters.push(cluster);
       } else {
+        const lngRad = (itemLng * Math.PI) / 180;
         lastCluster.items.push(item);
         lastCluster.sumLat += itemLat;
         lastCluster.sumLng += itemLng;
+        lastCluster.sumSinLng += Math.sin(lngRad);
+        lastCluster.sumCosLng += Math.cos(lngRad);
         lastCluster.centroidLat = lastCluster.sumLat / lastCluster.items.length;
-        lastCluster.centroidLng = lastCluster.sumLng / lastCluster.items.length;
+        lastCluster.centroidLng =
+          lastCluster.sumSinLng === 0 && lastCluster.sumCosLng === 0
+            ? lastCluster.sumLng / lastCluster.items.length
+            : (Math.atan2(lastCluster.sumSinLng, lastCluster.sumCosLng) * 180) / Math.PI;
         if (itemPlaceNorm) lastCluster.placeNorms.add(itemPlaceNorm);
         if (itemIsManualLocked) lastCluster.hasManualLocked = true;
       }
@@ -1753,6 +1769,13 @@
       s.customTitle = override.customTitle || null;
       s.title = override.customTitle ? String(override.customTitle).trim() : s.placeName;
       s.nextTransportOverride = override.nextTransport || null;
+      const stopPhotos = Array.isArray(s.photos) ? s.photos : [];
+      s.coverPhotoId =
+        override.coverPhotoId && stopPhotos.some((p) => p.id === override.coverPhotoId)
+          ? override.coverPhotoId
+          : stopPhotos.length > 0
+            ? stopPhotos[0].id
+            : null;
     }
 
     const excursionInfoByStopObj = new Map();
@@ -1778,6 +1801,7 @@
 
     if (stopLocks.length > 0) {
       let insertedPlaceholders = false;
+      const usedStopKeys = new Set(stops.map((s) => s.key));
       for (let i = 0; i < stopLocks.length; i++) {
         const lock = stopLocks[i];
         if (!lock || typeof lock !== 'object') continue;
@@ -1790,7 +1814,19 @@
         const lng = Number(lock.lng);
         const displayTitle = lock.displayTitle || lock.placeNorm || '';
         const normKeyPart = normalizePlaceLockKey(lock.placeNorm || lock.displayTitle) || 'parada';
-        const key = lock.stopKey || `locked-${normKeyPart}`;
+        const baseKey = lock.stopKey || `locked-${normKeyPart}`;
+        let key = baseKey;
+        if (usedStopKeys.has(key)) {
+          const idSuffix = lock.id != null && String(lock.id).trim() !== '' ? slugify(String(lock.id)) : '';
+          if (idSuffix && !usedStopKeys.has(`${baseKey}-${idSuffix}`)) {
+            key = `${baseKey}-${idSuffix}`;
+          } else {
+            let suffix = 2;
+            while (usedStopKeys.has(`${baseKey}-${suffix}`)) suffix += 1;
+            key = `${baseKey}-${suffix}`;
+          }
+        }
+        usedStopKeys.add(key);
         const startAt = lock.startAt || '';
         const parsedStartMs = parseDateMs(startAt);
         const startMs = Number.isFinite(parsedStartMs) ? parsedStartMs : null;
@@ -1812,7 +1848,7 @@
           title: displayTitle,
           customTitle: null,
           region: lock.region || meta.region || '',
-          country: lock.country || '',
+          country: lock.country || meta.country || '',
           countryCode: lock.countryCode || meta.countryCode || '',
           code: lock.code || meta.code || '',
           flag: lock.flag || meta.flag || '',
@@ -1947,7 +1983,7 @@
       );
     }
 
-    function resolveExplicitOverrideTransport(fromStop, toStop, extraFromStop) {
+    function resolveExplicitOverrideTransport(fromStop, toStop, extraFromStop, requireExactTarget = false) {
       const stableKey = buildStableLegKey(fromStop.placeName, toStop.placeName);
       const toPlaceKey = normalizeLegKeyPart(toStop.placeName);
       const stableOverride = stopOverrides[stableKey];
@@ -1956,11 +1992,16 @@
       }
 
       const fromOverride = stopOverrides[fromStop.key] || stopOverrides[fromStop.indexLabel];
+      const fromTargetMatches =
+        fromOverride &&
+        (requireExactTarget
+          ? fromOverride.nextTransportTo === toPlaceKey
+          : (!fromOverride.nextTransportTo || fromOverride.nextTransportTo === toPlaceKey));
       if (
         fromOverride &&
         fromOverride.nextTransport &&
         TRANSPORT_MODES[fromOverride.nextTransport] &&
-        (!fromOverride.nextTransportTo || fromOverride.nextTransportTo === toPlaceKey)
+        fromTargetMatches
       ) {
         return fromOverride.nextTransport;
       }
@@ -2030,36 +2071,10 @@
 
         // 2. Onward arc: base stop -> next stop (e.g. Madrid -> Londres)
         const rawOnwardKm = ViajeGeo ? ViajeGeo.distanceKm(baseStop, to) : 0;
-        const onwardStableKey = buildStableLegKey(baseStop.placeName, to.placeName);
-        const onwardToPlaceKey = normalizeLegKeyPart(to.placeName);
-        const onwardStableOverride = stopOverrides[onwardStableKey];
-        const baseOverride = stopOverrides[baseStop.key] || stopOverrides[baseStop.indexLabel];
-        const fromFallbackOverride = stopOverrides[from.key] || stopOverrides[from.indexLabel];
-        let onwardTransport =
-          onwardStableOverride && onwardStableOverride.nextTransport && TRANSPORT_MODES[onwardStableOverride.nextTransport]
-            ? onwardStableOverride.nextTransport
-            : null;
-        if (
-          !onwardTransport &&
-          baseOverride &&
-          baseOverride.nextTransport &&
-          TRANSPORT_MODES[baseOverride.nextTransport] &&
-          baseOverride.nextTransportTo === onwardToPlaceKey
-        ) {
-          onwardTransport = baseOverride.nextTransport;
-        }
-        if (
-          !onwardTransport &&
-          fromFallbackOverride &&
-          fromFallbackOverride.nextTransport &&
-          TRANSPORT_MODES[fromFallbackOverride.nextTransport] &&
-          fromFallbackOverride.nextTransportTo === onwardToPlaceKey
-        ) {
-          onwardTransport = fromFallbackOverride.nextTransport;
-        }
-        if (!onwardTransport) {
-          onwardTransport = findArrivalTransportForStop(to, itineraryRanges) || inferTransportMode(rawOnwardKm);
-        }
+        const onwardTransport =
+          resolveExplicitOverrideTransport(baseStop, to, from, true) ||
+          findArrivalTransportForStop(to, itineraryRanges) ||
+          inferTransportMode(rawOnwardKm);
 
         const onwardSeg = createSegmentObj(baseStop, to, rawOnwardKm, onwardTransport, {
           fromBaseStop: baseStop.placeName
@@ -2266,21 +2281,44 @@
 
   const SENSITIVE_KEY_RE = /^(?:token|accessToken|refreshToken|apiKey|secret|password|privateKey|auth|credentials|editKey|shareSecret|writerToken|ownerKey|ownerId|owner_id|icloudSharedAlbumUrl|icloudLastSyncSummary|icloudLastSyncAt|icloudAlbumToken)$/i;
 
-  function stripSensitiveRecursive(node) {
-    if (Array.isArray(node)) {
-      return node.map(stripSensitiveRecursive);
+  function stripSensitiveRecursive(node, ancestors) {
+    if (!node || typeof node !== 'object') {
+      return node;
     }
-    if (node && typeof node === 'object') {
+    if (node instanceof Date) {
+      return new Date(node.getTime());
+    }
+    const seen = ancestors || new WeakSet();
+    if (seen.has(node)) {
+      return undefined;
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        const out = [];
+        for (let i = 0; i < node.length; i++) {
+          const item = node[i];
+          if (item && typeof item === 'object' && seen.has(item)) {
+            out.push(null);
+          } else {
+            out.push(stripSensitiveRecursive(item, seen));
+          }
+        }
+        return out;
+      }
       const out = {};
       const keys = Object.keys(node);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         if (SENSITIVE_KEY_RE.test(k)) continue;
-        out[k] = stripSensitiveRecursive(node[k]);
+        const val = node[k];
+        if (val && typeof val === 'object' && seen.has(val)) continue;
+        out[k] = stripSensitiveRecursive(val, seen);
       }
       return out;
+    } finally {
+      seen.delete(node);
     }
-    return node;
   }
 
   function sanitizeTripForReadOnly(exportBundle) {

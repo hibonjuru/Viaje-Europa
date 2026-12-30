@@ -129,10 +129,11 @@
           mime: 'image/x-canon-cr3'
         };
       }
-      if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
+      const brandLower = brand.toLowerCase();
+      if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heis'].includes(brandLower)) {
         return { formatLabel: 'HEIC', ext: 'heic', isRaw: false, mime: 'image/heic' };
       }
-      if (brand === 'avif' || brand === 'avis') {
+      if (brandLower === 'avif' || brandLower === 'avis') {
         return { formatLabel: 'AVIF', ext: 'avif', isRaw: false, mime: 'image/avif' };
       }
     }
@@ -231,7 +232,6 @@
 
     let cur = start + 2;
     const len = bytes.length;
-    let sawMarkers = 0;
 
     while (cur + 1 < len) {
       while (cur < len && bytes[cur] === 0xff) {
@@ -241,7 +241,6 @@
 
       const marker = bytes[cur];
       cur += 1;
-      sawMarkers += 1;
 
       if (marker === 0xd9) {
         return cur;
@@ -278,7 +277,7 @@
       }
     }
 
-    return sawMarkers > 0 ? -1 : -1;
+    return -1;
   }
 
   function findJpegEndDepthTracked(bytes, start) {
@@ -447,12 +446,6 @@
     }
 
     return candidates;
-  }
-
-  function scanLargestJpegInRange(bytes, startOffset, endOffset, minBytes) {
-    const candidates = scanJpegCandidatesInRange(bytes, startOffset, endOffset, minBytes);
-    const ranked = rankJpegCandidates(candidates);
-    return ranked.length > 0 ? ranked[0].bytes : null;
   }
 
   function rankJpegCandidates(candidates) {
@@ -629,10 +622,12 @@
   }
 
   function findCr3PreviewCandidates(bytes) {
+    const MAX_CR3_BOX_DEPTH = 32;
     const containerTypes = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'uuid', 'meta']);
     const collected = [];
 
-    function walkBoxes(start, end) {
+    function walkBoxes(start, end, depth) {
+      if (depth > MAX_CR3_BOX_DEPTH) return;
       let pos = start;
       while (pos + 8 <= end) {
         let boxSize = readU32BE(bytes, pos);
@@ -664,7 +659,7 @@
           if (boxType === 'uuid') childStart += 16;
           else if (boxType === 'meta') childStart += 4;
           if (childStart + 8 <= payloadEnd) {
-            walkBoxes(childStart, payloadEnd);
+            walkBoxes(childStart, payloadEnd, depth + 1);
           }
         }
 
@@ -672,7 +667,7 @@
       }
     }
 
-    walkBoxes(0, bytes.length);
+    walkBoxes(0, bytes.length, 0);
     return rankJpegCandidates(collected);
   }
 
@@ -779,21 +774,7 @@
   }
 
   function parseIfd(bytes, tiffStart, ifdRelOffset, le) {
-    const tags = {};
-    const absOffset = tiffStart + ifdRelOffset;
-    if (absOffset < tiffStart || absOffset + 2 > bytes.length) return tags;
-
-    const entryCount = le ? readU16LE(bytes, absOffset) : readU16BE(bytes, absOffset);
-    if (entryCount > 512) return tags;
-
-    for (let i = 0; i < entryCount; i++) {
-      const entryOffset = absOffset + 2 + i * 12;
-      if (entryOffset + 12 > bytes.length) break;
-      const tagId = le ? readU16LE(bytes, entryOffset) : readU16BE(bytes, entryOffset);
-      tags[tagId] = readExifValue(bytes, tiffStart, entryOffset, le);
-    }
-
-    return tags;
+    return parseIfdWithNext(bytes, tiffStart, ifdRelOffset, le).tags;
   }
 
   function formatExifDate(str, tzOffset) {
@@ -994,7 +975,13 @@
       orientation: null,
       xmpCity: null,
       xmpCountry: null,
-      xmpLocation: null
+      xmpLocation: null,
+      dateTag: null,
+      dateTimeOriginal: null,
+      createDate: null,
+      modifyDate: null,
+      xmpCreateDate: null,
+      offsetTime: null
     };
 
     if (bytes.length < 16) return result;
@@ -1015,10 +1002,30 @@
         result.orientation = ifd0[0x0112];
       }
 
-      const rawDate = exifIfd[0x9003] || exifIfd[0x9004] || ifd0[0x0132];
       const offsetTime = exifIfd[0x9011] || exifIfd[0x9010] || null;
+      if (!result.offsetTime && typeof offsetTime === 'string') {
+        result.offsetTime = offsetTime;
+      }
+      if (!result.dateTimeOriginal && typeof exifIfd[0x9003] === 'string') {
+        result.dateTimeOriginal = formatExifDate(exifIfd[0x9003], exifIfd[0x9011] || null);
+      }
+      if (!result.createDate && typeof exifIfd[0x9004] === 'string') {
+        result.createDate = formatExifDate(exifIfd[0x9004], exifIfd[0x9011] || offsetTime);
+      }
+      if (!result.modifyDate && typeof ifd0[0x0132] === 'string') {
+        result.modifyDate = formatExifDate(ifd0[0x0132], exifIfd[0x9010] || null);
+      }
+
+      const rawDateTag = exifIfd[0x9003]
+        ? 'DateTimeOriginal'
+        : (exifIfd[0x9004] ? 'CreateDate' : (ifd0[0x0132] ? 'ModifyDate' : null));
+      const rawDate = exifIfd[0x9003] || exifIfd[0x9004] || ifd0[0x0132];
       if (!result.takenAt && typeof rawDate === 'string') {
-        result.takenAt = formatExifDate(rawDate, offsetTime);
+        const formatted = formatExifDate(rawDate, offsetTime);
+        if (formatted) {
+          result.takenAt = formatted;
+          result.dateTag = rawDateTag;
+        }
       }
 
       if (result.focalLength == null) {
@@ -1055,7 +1062,7 @@
           lng != null &&
           Math.abs(lat) <= 90 &&
           Math.abs(lng) <= 180 &&
-          !(lat === 0 && lng === 0)
+          !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)
         ) {
           result.lat = lat;
           result.lng = lng;
@@ -1068,13 +1075,17 @@
       result.xmpCity = xmp.city || null;
       result.xmpCountry = xmp.country || null;
       result.xmpLocation = xmp.location || null;
-      if (!result.takenAt && xmp.createDate) {
+      if (xmp.createDate) {
         const formattedXmpDate = formatExifDate(xmp.createDate, null);
         if (formattedXmpDate) {
-          result.takenAt = formattedXmpDate;
+          result.xmpCreateDate = formattedXmpDate;
         } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(xmp.createDate)) {
-          result.takenAt = xmp.createDate;
+          result.xmpCreateDate = xmp.createDate;
         }
+      }
+      if (!result.takenAt && result.xmpCreateDate) {
+        result.takenAt = result.xmpCreateDate;
+        result.dateTag = 'xmp:CreateDate';
       }
     }
 

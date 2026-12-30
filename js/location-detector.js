@@ -45,12 +45,18 @@
     { city: 'Roma', country: 'Italia', countryCode: 'IT', lat: 41.9028, lng: 12.4964 },
     { city: 'Londres', country: 'Reino Unido', countryCode: 'GB', lat: 51.5074, lng: -0.1278 },
     { city: 'Ámsterdam', country: 'Países Bajos', countryCode: 'NL', lat: 52.3676, lng: 4.9041 },
-    { term: 'Lisboa', city: 'Lisboa', country: 'Portugal', countryCode: 'PT', lat: 38.7223, lng: -9.1393 },
+    { city: 'Lisboa', country: 'Portugal', countryCode: 'PT', lat: 38.7223, lng: -9.1393 },
     { city: 'Berlín', country: 'Alemania', countryCode: 'DE', lat: 52.52, lng: 13.405 },
     { city: 'Praga', country: 'República Checa', countryCode: 'CZ', lat: 50.0755, lng: 14.4378 },
     { city: 'Viena', country: 'Austria', countryCode: 'AT', lat: 48.2082, lng: 16.3738 },
     { city: 'Zúrich', country: 'Suiza', countryCode: 'CH', lat: 47.3769, lng: 8.5417 }
   ];
+
+  function warnDetector(context, err) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ViajeDetector] ' + context + ':', err && err.message ? err.message : err);
+    }
+  }
 
   function getGeo() {
     return root.ViajeGeo || null;
@@ -72,7 +78,8 @@
     try {
       if (!root.localStorage) return '';
       return String(root.localStorage.getItem(GEMINI_STORAGE_KEY) || '').trim();
-    } catch (_err) {
+    } catch (err) {
+      warnDetector('localStorage read failed', err);
       return '';
     }
   }
@@ -87,7 +94,8 @@
         root.localStorage.setItem(GEMINI_STORAGE_KEY, trimmed);
       }
       return true;
-    } catch (_err) {
+    } catch (err) {
+      warnDetector('localStorage write failed', err);
       return false;
     }
   }
@@ -189,8 +197,8 @@
           base.code = norm.code || base.code || null;
           base.flag = norm.flag || base.flag || null;
         }
-      } catch (_normErr) {
-        /* fallback to base */
+      } catch (normErr) {
+        warnDetector('normalizePlaceResult failed', normErr);
       }
     }
     if (!base.flag && base.countryCode && geo && typeof geo.countryCodeToFlag === 'function') {
@@ -234,7 +242,24 @@
       var script = document.createElement('script');
       script.src = TESSERACT_CDN_URL;
       script.async = true;
+      var settled = false;
+      var timeoutId = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        script.onload = null;
+        script.onerror = null;
+        if (script.parentNode) {
+          script.parentNode.removeChild(script);
+        }
+        tesseractLoaderPromise = null;
+        reject(new Error('Timed out loading Tesseract.js from jsDelivr.'));
+      }, 20000);
       script.onload = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         if (root.Tesseract && typeof root.Tesseract.recognize === 'function') {
           resolve(root.Tesseract);
         } else {
@@ -243,6 +268,11 @@
         }
       };
       script.onerror = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        script.onload = null;
+        script.onerror = null;
         tesseractLoaderPromise = null;
         reject(new Error('Failed to load Tesseract.js from jsDelivr.'));
       };
@@ -475,7 +505,7 @@
     }
   }
 
-  async function queryGeminiVision(aiThumbBase64, apiKey, fetchFn) {
+  async function queryGeminiVision(aiThumbBase64, apiKey, fetchFn, timeoutMs) {
     var cleanBase64 = stripBase64DataUrlPrefix(aiThumbBase64);
     if (!cleanBase64 || !apiKey || typeof fetchFn !== 'function') {
       return {
@@ -484,6 +514,11 @@
           : (!cleanBase64 ? 'Miniatura no disponible para Visión IA.' : 'fetch no disponible para Visión IA.')
       };
     }
+
+    var effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : 20000;
 
     var geo = getGeo();
     var promptText =
@@ -523,12 +558,18 @@
         model +
         ':generateContent?key=' +
         encodeURIComponent(apiKey);
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timeoutId = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
       try {
-        var res = await fetchFn(url, {
+        var fetchInit = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        };
+        if (controller) {
+          fetchInit.signal = controller.signal;
+        }
+        var res = await fetchFn(url, fetchInit);
         if (!res || !res.ok) {
           var errDetail = '';
           if (res && typeof res.json === 'function') {
@@ -541,48 +582,65 @@
               /* noop */
             }
           }
-          lastError = new Error('Gemini HTTP ' + (res ? res.status : 'unknown') + ' on ' + model + errDetail);
+          var status = res ? res.status : 0;
+          lastError = new Error('Gemini HTTP ' + (status || 'unknown') + ' on ' + model + errDetail);
+          if (status === 400 || status === 401 || status === 403) {
+            break;
+          }
           continue;
         }
         var data = await res.json();
-        var candidateText =
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        var parts =
           data &&
           data.candidates &&
           data.candidates[0] &&
           data.candidates[0].content &&
-          data.candidates[0].content.parts &&
-          data.candidates[0].content.parts[0] &&
-          data.candidates[0].content.parts[0].text;
-        var parsed = parseGeminiJsonSafe(candidateText);
+          Array.isArray(data.candidates[0].content.parts)
+            ? data.candidates[0].content.parts
+            : [];
+        var candidateText = parts
+          .map(function (p) { return p && typeof p.text === 'string' ? p.text : ''; })
+          .filter(Boolean)
+          .join('\n');
+        var parsedRaw = parseGeminiJsonSafe(candidateText);
+        var parsed = (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) ? parsedRaw : null;
+        var parsedCity = parsed && typeof parsed.city === 'string' ? parsed.city.trim() : '';
+        var parsedCountry = parsed && typeof parsed.country === 'string' ? parsed.country.trim() : '';
+        var parsedLandmark = parsed && typeof parsed.landmark === 'string' ? parsed.landmark.trim() : '';
+        var parsedVisualClues = parsed && typeof parsed.visualClues === 'string' ? parsed.visualClues.trim() : '';
         var rawLat = parsed && parsed.lat !== null && parsed.lat !== undefined && parsed.lat !== '' ? Number(parsed.lat) : null;
         var rawLng = parsed && parsed.lng !== null && parsed.lng !== undefined && parsed.lng !== '' ? Number(parsed.lng) : null;
         var coordsValid = hasValidCoords(rawLat, rawLng);
 
-        if (parsed && (parsed.city || parsed.landmark || coordsValid)) {
+        if (parsed && (parsedCity || parsedLandmark || coordsValid)) {
           var lat = coordsValid ? rawLat : null;
           var lng = coordsValid ? rawLng : null;
-          var geoMatch = parsed.city ? matchCityViaGeo(parsed.city) : null;
+          var geoMatch = parsedCity ? matchCityViaGeo(parsedCity) : null;
 
           if (!hasValidCoords(lat, lng) && geoMatch && hasValidCoords(geoMatch.lat, geoMatch.lng)) {
             lat = geoMatch.lat;
             lng = geoMatch.lng;
           }
 
-          if (!hasValidCoords(lat, lng) && parsed.city && geo && typeof geo.searchCitiesOnline === 'function') {
+          if (!hasValidCoords(lat, lng) && parsedCity && geo && typeof geo.searchCitiesOnline === 'function') {
             try {
-              var queryStr = (String(parsed.city).trim() + (parsed.country ? ' ' + String(parsed.country).trim() : '')).trim();
+              var queryStr = (parsedCity + (parsedCountry ? ' ' + parsedCountry : '')).trim();
               var onlineHits = await geo.searchCitiesOnline(queryStr, 1, fetchFn);
               var hit0 = Array.isArray(onlineHits) && onlineHits[0] ? onlineHits[0] : null;
               if (hit0 && hasValidCoords(Number(hit0.lat), Number(hit0.lng))) {
                 lat = Number(hit0.lat);
                 lng = Number(hit0.lng);
                 geoMatch = Object.assign({}, hit0, {
-                  city: hit0.city || hit0.name || parsed.city,
-                  placeName: hit0.placeName || hit0.name || hit0.city || parsed.city
+                  city: hit0.city || hit0.name || parsedCity,
+                  placeName: hit0.placeName || hit0.name || hit0.city || parsedCity
                 });
               }
-            } catch (_onlineSearchErr) {
-              /* keep lat/lng as null */
+            } catch (onlineSearchErr) {
+              warnDetector('searchCitiesOnline failed in queryGeminiVision', onlineSearchErr);
             }
           }
 
@@ -592,37 +650,51 @@
           }
 
           var normVision = normalizePlaceFields({
-            city: parsed.city || (geoMatch && geoMatch.city) || null,
-            placeName: parsed.city || (geoMatch && (geoMatch.placeName || geoMatch.city)) || null,
-            subPlace: parsed.landmark || null,
+            city: parsedCity || (geoMatch && geoMatch.city) || null,
+            placeName: parsedCity || (geoMatch && (geoMatch.placeName || geoMatch.city)) || null,
+            subPlace: parsedLandmark || null,
             region: (geoMatch && geoMatch.region) || null,
-            country: parsed.country || (geoMatch && geoMatch.country) || null,
+            country: parsedCountry || (geoMatch && geoMatch.country) || null,
             countryCode: (geoMatch && geoMatch.countryCode) || null,
             code: (geoMatch && geoMatch.code) || null,
             flag: (geoMatch && geoMatch.flag) || null
           }, lat, lng);
 
+          var rawConf = (parsed.confidence !== null && parsed.confidence !== undefined && parsed.confidence !== '')
+            ? Number(parsed.confidence)
+            : NaN;
+          var conf = Number.isFinite(rawConf) ? Math.max(0.1, Math.min(0.95, rawConf)) : 0.72;
+
           return {
             city: normVision.city,
             placeName: normVision.placeName,
-            subPlace: normVision.subPlace || parsed.landmark || null,
+            subPlace: normVision.subPlace || parsedLandmark || null,
             region: normVision.region,
             country: normVision.country,
             countryCode: normVision.countryCode,
             code: normVision.code,
             flag: normVision.flag,
-            landmark: parsed.landmark || normVision.subPlace || null,
+            landmark: parsedLandmark || normVision.subPlace || null,
             lat: lat,
             lng: lng,
-            confidence: Math.max(0.1, Math.min(0.95, Number(parsed.confidence) || 0.72)),
-            visualClues: parsed.visualClues || '',
+            confidence: conf,
+            visualClues: parsedVisualClues,
             model: model,
             error: null
           };
         }
         lastError = new Error('Respuesta sin ubicación reconocible en ' + model);
       } catch (err) {
-        lastError = err;
+        if (err && err.name === 'AbortError') {
+          lastError = new Error('Gemini timeout (' + effectiveTimeoutMs + 'ms) en ' + model);
+        } else {
+          lastError = err;
+        }
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
       }
     }
 
@@ -865,7 +937,8 @@
     ) {
       try {
         rangeMatch = engine.matchItineraryRange(photo.takenAt || photo.rawTakenAt, ctx.itineraryRanges);
-      } catch (_rangeErr) {
+      } catch (rangeErr) {
+        warnDetector('matchItineraryRange failed', rangeErr);
         rangeMatch = null;
       }
     }
@@ -936,7 +1009,8 @@
     if (engine && typeof engine.suggestLocationFromNeighbors === 'function' && photo && photo.takenAt) {
       try {
         temporalResult = engine.suggestLocationFromNeighbors(photo, locatedPhotos, { maxHours: 6 });
-      } catch (_tempErr) {
+      } catch (tempErr) {
+        warnDetector('suggestLocationFromNeighbors failed', tempErr);
         temporalResult = null;
       }
     }

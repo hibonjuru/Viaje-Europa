@@ -473,26 +473,19 @@
     const lngDir = nLng >= 0 ? 'E' : 'W';
 
     const absLat = Math.abs(nLat);
-    let latDeg = Math.floor(absLat);
-    let latMin = Math.floor((absLat - latDeg) * 60);
-    if (latMin >= 60) {
-      latDeg += 1;
-      latMin = 0;
-    }
+    const latDeg = Math.floor(absLat);
+    const latMin = Math.floor((absLat - latDeg) * 60);
 
     const absLng = Math.abs(nLng);
-    let lngDeg = Math.floor(absLng);
-    let lngMin = Math.floor((absLng - lngDeg) * 60);
-    if (lngMin >= 60) {
-      lngDeg += 1;
-      lngMin = 0;
-    }
+    const lngDeg = Math.floor(absLng);
+    const lngMin = Math.floor((absLng - lngDeg) * 60);
 
     return `${latDeg}°${String(latMin).padStart(2, '0')}'${latDir} · ${lngDeg}°${String(lngMin).padStart(2, '0')}'${lngDir}`;
   }
 
   function findNearestCity(lat, lng, maxKm = DEFAULT_NEAREST_MAX_KM, options = {}) {
-    const limitKm = maxKm === undefined || maxKm === null ? DEFAULT_NEAREST_MAX_KM : Number(maxKm);
+    const rawLimit = maxKm === undefined || maxKm === null || maxKm === '' ? DEFAULT_NEAREST_MAX_KM : Number(maxKm);
+    const limitKm = Number.isNaN(rawLimit) ? DEFAULT_NEAREST_MAX_KM : rawLimit;
     const opts = options || {};
     const excludeAirports = opts.excludeAirports !== false;
     const nLat = Number(lat);
@@ -666,7 +659,6 @@
         },
         signal: controller ? controller.signal : undefined
       });
-      if (timeoutId) clearTimeout(timeoutId);
 
       if (!response || !response.ok) {
         return buildFallbackResult(nLat, nLng);
@@ -728,9 +720,13 @@
         cacheable: true,
         source: 'nominatim'
       };
-    } catch (_err) {
-      if (timeoutId) clearTimeout(timeoutId);
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[ViajeGeo] reverseGeocodeNominatim falló, usando fallback local:', err && err.message ? err.message : err);
+      }
       return buildFallbackResult(nLat, nLng);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
@@ -758,7 +754,6 @@
         },
         signal: controller ? controller.signal : undefined
       });
-      if (timeoutId) clearTimeout(timeoutId);
 
       if (!response || !response.ok) {
         return buildFallbackResult(nLat, nLng);
@@ -802,9 +797,13 @@
         cacheable: true,
         source: 'bigdatacloud'
       };
-    } catch (_err) {
-      if (timeoutId) clearTimeout(timeoutId);
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[ViajeGeo] reverseGeocodeBigDataCloud falló, usando fallback local:', err && err.message ? err.message : err);
+      }
       return buildFallbackResult(nLat, nLng);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
@@ -875,7 +874,7 @@
     return score;
   }
 
-  async function searchCitiesOnline(query, limit = 6, fetchFn) {
+  async function searchCitiesOnline(query, limit = 6, fetchFn, opts = {}) {
     const cleanQuery = query == null ? '' : String(query).trim();
     if (!cleanQuery) return [];
 
@@ -883,6 +882,13 @@
     const fetchLimit = Math.min(20, Math.max(maxResults * 2, 12));
     const fetcher = fetchFn || (typeof fetch === 'function' ? fetch : null);
     if (!fetcher) return [];
+
+    const isDefaultFetch = !fetchFn || (typeof fetch === 'function' && fetchFn === fetch);
+    if (opts && opts.skipThrottle === true) {
+      // Explicit opt-out
+    } else if (isDefaultFetch || (opts && opts.skipThrottle === false)) {
+      await waitForNominatimThrottle(opts);
+    }
 
     const url =
       `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=es` +
@@ -898,7 +904,6 @@
         },
         signal: controller ? controller.signal : undefined
       });
-      if (timeoutId) clearTimeout(timeoutId);
 
       if (!response || !response.ok) return [];
       const data = await response.json();
@@ -991,9 +996,13 @@
       }
 
       return results;
-    } catch (_err) {
-      if (timeoutId) clearTimeout(timeoutId);
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[ViajeGeo] searchCitiesOnline falló:', err && err.message ? err.message : err);
+      }
       return [];
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 

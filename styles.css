@@ -297,11 +297,11 @@ html.is-readonly-boot [data-editable-only] {
   .app-splash {
     transition: none;
   }
-  .app-splash-ring,
-  .app-splash-bar-fill {
+  .app-splash-ring {
     animation: none;
   }
   .app-splash-bar-fill {
+    animation: none;
     width: 100%;
     opacity: 0.45;
     transform: none;
@@ -1446,6 +1446,7 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   background: rgba(16, 22, 34, 0.82);
   color: #f7f3eb;
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 .photo-badge-tr {
   position: absolute;
@@ -1463,6 +1464,7 @@ button, label, summary, .btn, .chip-sm, .m-tab, .stop-item, .mobile-peek-card, .
   background: rgba(16, 22, 34, 0.82);
   color: #fde047;
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 .photo-caption {
   font-size: 13px;

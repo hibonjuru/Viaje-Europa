@@ -4734,6 +4734,49 @@ test('splash-and-auto-unlock-alerts: index.html & js/app.js contract', () => {
 // Runner
 // ============================================================================
 
+test('exif-processor & raw-extractor: basic DateTimeOriginal beats exifr ModifyDate and populates dateDebug', async () => {
+  const synthJpeg = buildSyntheticJpegWithExifAndXmp({
+    dateStr: '2026:12:29 13:03:00',
+    lat: -35.4264,
+    latRef: 'S',
+    lng: -71.6554,
+    lngRef: 'W',
+    xmpCity: 'Talca',
+    xmpCountry: 'Chile'
+  });
+
+  const prevExifr = globalThis.exifr;
+  globalThis.exifr = {
+    parse: async () => ({
+      Make: 'Canon',
+      Model: 'Canon PowerShot G15',
+      ModifyDate: new Date(2026, 11, 30, 21, 28, 0)
+    })
+  };
+  try {
+    const basic = ViajeRaw.parseBasicExif(synthJpeg);
+    assert.strictEqual(basic.dateTag, 'DateTimeOriginal');
+    assert.strictEqual(basic.dateTimeOriginal, '2026-12-10T06:45:00');
+    assert.strictEqual(basic.takenAt, '2026-12-10T06:45:00');
+
+    const res = await ViajeExif.processPhotoFile(synthJpeg, {
+      fileName: 'IMG_8415.jpeg',
+      skipCompression: true,
+      skipAiThumb: true,
+      preReadBytes: synthJpeg
+    });
+    assert.strictEqual(res.photo.dateSource, 'exif');
+    assert.strictEqual(res.photo.rawTakenAt, '2026-12-10T06:45:00');
+    assert.strictEqual(res.photo.takenAt, '2026-12-10T06:45:00');
+    assert.ok(res.photo.dateDebug, 'dateDebug should be populated');
+    assert.strictEqual(res.photo.dateDebug.chosenFrom, 'basic.DateTimeOriginal');
+    assert.strictEqual(res.photo.dateDebug.exifr.ModifyDate, '2026-12-30T21:28:00');
+    assert.strictEqual(res.photo.dateDebug.basic.dateTimeOriginal, '2026-12-10T06:45:00');
+  } finally {
+    globalThis.exifr = prevExifr;
+  }
+});
+
 async function runAll() {
   let passed = 0;
   let failed = 0;

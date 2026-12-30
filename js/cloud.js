@@ -252,7 +252,8 @@
       if (!isConfigured()) return null;
       try {
         initClient();
-      } catch (_err) {
+      } catch (err) {
+        console.warn('[ViajeCloud] initClient falló en getSession:', err && err.message ? err.message : err);
         return null;
       }
     }
@@ -274,6 +275,15 @@
     if (!iso) return 0;
     var ms = Date.parse(iso);
     return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function extractReturnedUpdatedAt(res, fallback) {
+    if (!res || !res.data) return fallback;
+    var row = Array.isArray(res.data) ? res.data[0] : res.data;
+    if (row && typeof row.updated_at === 'string' && row.updated_at.trim()) {
+      return row.updated_at;
+    }
+    return fallback;
   }
 
   function generateShareToken() {
@@ -457,7 +467,10 @@
       var chunk = uniquePaths.slice(offset, offset + BATCH_SIZE);
       try {
         var signedRes = await storageBucket.createSignedUrls(chunk, ttl);
-        if (signedRes && !signedRes.error && Array.isArray(signedRes.data)) {
+        if (signedRes && signedRes.error) {
+          console.warn('[ViajeCloud] createSignedUrls devolvió error:', signedRes.error.message || signedRes.error);
+        } else if (signedRes && Array.isArray(signedRes.data)) {
+          var sameLength = signedRes.data.length === chunk.length;
           for (var si = 0; si < signedRes.data.length; si++) {
             var item = signedRes.data[si];
             if (!item || item.error) continue;
@@ -465,14 +478,14 @@
             if (signedUrl && typeof signedUrl === 'string' && signedUrl.charAt(0) === '/' && storageBase) {
               signedUrl = storageBase + signedUrl;
             }
-            var itemPath = item.path || chunk[si] || null;
+            var itemPath = item.path || (sameLength ? chunk[si] : null) || null;
             if (signedUrl && itemPath) {
               signedUrlByPath.set(itemPath, signedUrl);
             }
           }
         }
-      } catch (_signedErr) {
-        /* non-blocking */
+      } catch (signedErr) {
+        console.warn('[ViajeCloud] Error firmando lote de URLs:', signedErr && signedErr.message ? signedErr.message : signedErr);
       }
     }
     return signedUrlByPath;
@@ -500,7 +513,16 @@
     if (mime.indexOf('webp') !== -1) return 'webp';
     if (mime.indexOf('png') !== -1) return 'png';
     if (mime.indexOf('avif') !== -1) return 'avif';
+    if (mime.indexOf('heic') !== -1) return 'heic';
+    if (mime.indexOf('heif') !== -1) return 'heif';
     if (mime.indexOf('jpeg') !== -1 || mime.indexOf('jpg') !== -1) return 'jpg';
+    var rawName = blob && blob.name ? String(blob.name).toLowerCase() : '';
+    if (/\.webp$/.test(rawName)) return 'webp';
+    if (/\.png$/.test(rawName)) return 'png';
+    if (/\.avif$/.test(rawName)) return 'avif';
+    if (/\.heic$/.test(rawName)) return 'heic';
+    if (/\.heif$/.test(rawName)) return 'heif';
+    if (/\.jpe?g$/.test(rawName)) return 'jpg';
     return fallbackExt || 'jpg';
   }
 
@@ -532,8 +554,11 @@
       if (res && !res.error && res.data) {
         return res.data;
       }
-    } catch (_err) {
-      /* ignore missing blob */
+      if (res && res.error) {
+        console.warn('[ViajeCloud] Error descargando blob de Storage:', path, res.error.message || res.error);
+      }
+    } catch (err) {
+      console.warn('[ViajeCloud] Excepción descargando blob de Storage:', path, err && err.message ? err.message : err);
     }
     return null;
   }
@@ -622,7 +647,7 @@
     var remoteTripRow = remoteTripsRes.data && remoteTripsRes.data[0] ? remoteTripsRes.data[0] : null;
     var activeTripId = (localTrip && localTrip.id) || (remoteTripRow && remoteTripRow.id) || null;
 
-    if (localTrip && (!remoteTripRow || parseTimeMs(localTrip.updatedAt) >= parseTimeMs(remoteTripRow.updated_at))) {
+    if (localTrip && (!remoteTripRow || parseTimeMs(localTrip.updatedAt) > parseTimeMs(remoteTripRow.updated_at))) {
       var tripUpsert = {
         id: localTrip.id,
         owner_id: userId,
@@ -635,8 +660,23 @@
         share_token: localTrip.shareToken || null,
         updated_at: localTrip.updatedAt || new Date().toISOString()
       };
-      var tUpRes = await sb.from(TABLES.TRIPS).upsert(tripUpsert, { onConflict: 'id' });
-      if (tUpRes.error) throw tUpRes.error;
+      var tUpQuery = sb.from(TABLES.TRIPS).upsert(tripUpsert, { onConflict: 'id' });
+      if (tUpQuery && typeof tUpQuery.select === 'function') {
+        tUpQuery = tUpQuery.select('updated_at');
+      }
+      var tUpRes = await tUpQuery;
+      if (tUpRes && tUpRes.error) throw tUpRes.error;
+      var tripServerUpdatedAt = extractReturnedUpdatedAt(tUpRes, null);
+      if (tripServerUpdatedAt && tripServerUpdatedAt !== localTrip.updatedAt) {
+        localTrip.updatedAt = tripServerUpdatedAt;
+        if (storageApi && typeof storageApi.saveTrip === 'function') {
+          try {
+            await storageApi.saveTrip(Object.assign({}, localTrip, { updatedAt: tripServerUpdatedAt }));
+          } catch (_reconcileTripErr) {
+            /* ignore local reconciliation failure on partial mocks */
+          }
+        }
+      }
       stats.pushed.trips++;
       activeTripId = localTrip.id;
     } else if (remoteTripRow && (!localTrip || parseTimeMs(remoteTripRow.updated_at) > parseTimeMs(localTrip.updatedAt))) {
@@ -733,8 +773,40 @@
         updated_at: photo.updatedAt || new Date().toISOString(),
         deleted_at: photo.deletedAt || null
       };
-      var pUpRes = await sb.from(TABLES.PHOTOS).upsert(photoUpsert, { onConflict: 'id' });
-      if (pUpRes.error) throw pUpRes.error;
+      var pUpQuery = sb.from(TABLES.PHOTOS).upsert(photoUpsert, { onConflict: 'id' });
+      if (pUpQuery && typeof pUpQuery.select === 'function') {
+        pUpQuery = pUpQuery.select('updated_at');
+      }
+      var pUpRes = await pUpQuery;
+      if (pUpRes && pUpRes.error) throw pUpRes.error;
+      var photoServerUpdatedAt = extractReturnedUpdatedAt(pUpRes, null);
+      var needsLocalPhotoUpdate = false;
+      if (thumbPath && thumbPath !== photo.thumbPath) {
+        photo.thumbPath = thumbPath;
+        needsLocalPhotoUpdate = true;
+      }
+      if (fullPath && fullPath !== photo.fullPath) {
+        photo.fullPath = fullPath;
+        needsLocalPhotoUpdate = true;
+      }
+      if (photoServerUpdatedAt && photoServerUpdatedAt !== photo.updatedAt) {
+        photo.updatedAt = photoServerUpdatedAt;
+        needsLocalPhotoUpdate = true;
+      }
+      if (needsLocalPhotoUpdate) {
+        localPhotoMap.set(photo.id, photo);
+        if (storageApi) {
+          try {
+            if (typeof storageApi.updatePhoto === 'function') {
+              await storageApi.updatePhoto(photo);
+            } else if (typeof storageApi.putPhoto === 'function') {
+              await storageApi.putPhoto(photo, null);
+            }
+          } catch (reconcilePhotoErr) {
+            console.warn('[ViajeCloud] No se pudo reconciliar foto local tras sync:', photo.id, reconcilePhotoErr);
+          }
+        }
+      }
       stats.pushed.photos++;
       emitProgress('push_photos', 'Subiendo fotos (' + (pi + 1) + '/' + photosToPush.length + ')...', pi + 1, photosToPush.length);
     }
@@ -755,6 +827,9 @@
           var deletedPhoto = unpackPhotoRow(rPhotoRow);
           deletedPhoto = preserveManualLockLocation(existingLocal, deletedPhoto);
           await storageApi.putPhoto(deletedPhoto, null);
+          if (typeof storageApi.deletePhotoBlobs === 'function') {
+            await storageApi.deletePhotoBlobs(deletedPhoto.id);
+          }
           stats.pulled.photos++;
         }
         continue;
@@ -840,8 +915,24 @@
           updated_at: note.updatedAt || new Date().toISOString(),
           deleted_at: note.deletedAt || null
         };
-        var nUpRes = await sb.from(TABLES.NOTES).upsert(noteUpsert, { onConflict: 'id' });
-        if (nUpRes.error) throw nUpRes.error;
+        var nUpQuery = sb.from(TABLES.NOTES).upsert(noteUpsert, { onConflict: 'id' });
+        if (nUpQuery && typeof nUpQuery.select === 'function') {
+          nUpQuery = nUpQuery.select('updated_at');
+        }
+        var nUpRes = await nUpQuery;
+        if (nUpRes && nUpRes.error) throw nUpRes.error;
+        var noteServerUpdatedAt = extractReturnedUpdatedAt(nUpRes, null);
+        if (noteServerUpdatedAt && noteServerUpdatedAt !== note.updatedAt) {
+          note.updatedAt = noteServerUpdatedAt;
+          localNoteMap.set(note.id, note);
+          if (storageApi && typeof storageApi.putNote === 'function') {
+            try {
+              await storageApi.putNote(note);
+            } catch (_reconcileNoteErr) {
+              /* ignore local reconciliation failure on partial mocks */
+            }
+          }
+        }
         stats.pushed.notes++;
       }
       emitProgress('notes', 'Sincronizando notas...', notesDone, totalNotesWork);
@@ -921,8 +1012,11 @@
       if (res && !res.error && res.data) {
         return res.data.signedUrl || res.data.signedURL || null;
       }
-    } catch (_err) {
-      /* non-blocking fallback */
+      if (res && res.error) {
+        console.warn('[ViajeCloud] Error creando URL firmada:', cleanPath, res.error.message || res.error);
+      }
+    } catch (err) {
+      console.warn('[ViajeCloud] Excepción creando URL firmada:', cleanPath, err && err.message ? err.message : err);
     }
     return null;
   }
@@ -1197,15 +1291,24 @@
           upsertRow.stop_overrides = curState.stopOverrides || {};
           upsertRow.camera_clock_offsets = curState.cameraClockOffsets || {};
         }
-      } catch (_err) {
-        /* omit if unavailable */
+      } catch (err) {
+        console.warn('[ViajeCloud] No se pudieron leer stopOverrides/cameraClockOffsets al compartir:', err && err.message ? err.message : err);
       }
     }
 
-    var res = await sb
+    var shareUpQuery = sb
       .from(TABLES.TRIPS)
       .upsert(upsertRow, { onConflict: 'id' });
-    if (res.error) throw res.error;
+    if (shareUpQuery && typeof shareUpQuery.select === 'function') {
+      shareUpQuery = shareUpQuery.select('updated_at');
+    }
+    var res = await shareUpQuery;
+    if (res && res.error) throw res.error;
+
+    var shareServerUpdatedAt = extractReturnedUpdatedAt(res, null);
+    if (shareServerUpdatedAt && shareServerUpdatedAt !== updatedTrip.updatedAt) {
+      updatedTrip.updatedAt = shareServerUpdatedAt;
+    }
 
     if (storageApi && typeof storageApi.saveTrip === 'function') {
       await storageApi.saveTrip(updatedTrip);
@@ -1239,8 +1342,8 @@
             readOnly: true
           });
         }
-      } catch (_err) {
-        /* keep already-sanitized result */
+      } catch (err) {
+        console.warn('[ViajeCloud] Error en sanitizeTripForReadOnly:', err && err.message ? err.message : err);
       }
     }
 
@@ -1511,13 +1614,16 @@
 
     var reqId = 'req_' + Date.now().toString(36) + '_' + generateShareToken().slice(0, 10);
     var mime = photoBlob && photoBlob.type ? String(photoBlob.type).toLowerCase() : '';
-    var rawName = photoBlob && photoBlob.name ? String(photoBlob.name).toLowerCase() : '';
-    var ext = 'jpg';
-    if (mime.indexOf('webp') !== -1 || /\.webp$/.test(rawName)) ext = 'webp';
-    else if (mime.indexOf('png') !== -1 || /\.png$/.test(rawName)) ext = 'png';
-    else if (mime.indexOf('heic') !== -1 || /\.heic$/.test(rawName)) ext = 'heic';
-    else if (mime.indexOf('heif') !== -1 || /\.heif$/.test(rawName)) ext = 'heif';
-    var defaultMime = ext === 'webp' ? 'image/webp' : (ext === 'png' ? 'image/png' : (ext === 'heic' ? 'image/heic' : (ext === 'heif' ? 'image/heif' : 'image/jpeg')));
+    var ext = detectImageExt(photoBlob, 'jpg');
+    var defaultMimeMap = {
+      webp: 'image/webp',
+      png: 'image/png',
+      avif: 'image/avif',
+      heic: 'image/heic',
+      heif: 'image/heif',
+      jpg: 'image/jpeg'
+    };
+    var defaultMime = defaultMimeMap[ext] || 'image/jpeg';
     var photoPath = 'unlocks/' + cleanTripId + '/' + reqId + '.' + ext;
 
     var uploadRes = await sb.storage.from(bucket).upload(photoPath, photoBlob, {

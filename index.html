@@ -8,6 +8,7 @@
   <!-- PWA & Mobile Meta -->
   <meta name="theme-color" content="#f7f3eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Viaje Europa" />
   <link rel="manifest" href="manifest.json" />
@@ -83,7 +84,7 @@
         </div>
       </div>
       <span class="app-splash-eyebrow">ATLAS EDITORIAL 3D</span>
-      <h1 class="app-splash-title">Viaje a Europa</h1>
+      <p class="app-splash-title">Viaje a Europa</p>
       <p id="app-splash-sub" class="app-splash-sub">Preparando tu diario de viaje...</p>
       <div class="app-splash-bar" aria-hidden="true">
         <div class="app-splash-bar-fill"></div>
@@ -205,7 +206,7 @@
       <button id="peek-prev" class="peek-nav-btn" type="button" aria-label="Parada anterior">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
       </button>
-      <img id="peek-thumb" class="peek-thumb" src="" alt="" />
+      <img id="peek-thumb" class="peek-thumb" alt="" />
       <div id="peek-thumb-fallback" class="peek-thumb peek-thumb-fallback" hidden>01</div>
       <div class="peek-body">
         <div class="eyebrow" id="peek-kicker" style="color:var(--accent)">PARADA 01</div>
@@ -303,7 +304,7 @@
     <!-- Cinematic Tour Overlay Card -->
     <div id="tour-overlay" class="tour-overlay glass">
       <div class="tour-overlay-row">
-        <img id="tour-img" src="" alt="" style="width:58px;height:58px;border-radius:12px;object-fit:cover;border:1px solid var(--border-strong);flex-shrink:0;" />
+        <img id="tour-img" alt="" style="width:58px;height:58px;border-radius:12px;object-fit:cover;border:1px solid var(--border-strong);flex-shrink:0;" />
         <div id="tour-icon-badge" class="tour-icon-badge" aria-hidden="true"></div>
         <div style="min-width:0;flex:1;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -853,7 +854,7 @@
         <button id="lb-prev-btn" class="lb-arrow lb-prev" type="button" aria-label="Foto anterior">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
         </button>
-        <img id="lb-img" class="lb-img" src="" alt="" />
+        <img id="lb-img" class="lb-img" alt="" />
         <button id="lb-next-btn" class="lb-arrow lb-next" type="button" aria-label="Foto siguiente">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
         </button>
