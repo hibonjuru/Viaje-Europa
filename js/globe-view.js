@@ -662,7 +662,8 @@
         pausedProgress: 0,
         stayDuration: 2300,
         transitDuration: 2600,
-        t: 0
+        t: 0,
+        maxIndex: -1
       };
 
       this.pinMap = new Map();
@@ -1206,13 +1207,23 @@
       return clamp(Math.exp(Math.log(edgeZ) * (1 - wMid) + Math.log(midZ) * wMid), MIN_ZOOM, MAX_ZOOM);
     }
 
+    setTourMaxIndex(maxIdx) {
+      const normalized = (typeof maxIdx === 'number' && Number.isFinite(maxIdx) && maxIdx >= 0)
+        ? Math.floor(maxIdx)
+        : -1;
+      this.tour.maxIndex = normalized;
+    }
+
     startTour(startIndex = 0) {
       if (this.stops.length === 0) {
         this.stopTour('empty');
         return false;
       }
       if (this.pickMode) this.setPickMode(false);
-      const idx = clamp(Math.floor(Number(startIndex) || 0), 0, this.stops.length - 1);
+      const maxAllowed = this.tour.maxIndex >= 0
+        ? Math.min(this.tour.maxIndex, this.stops.length - 1)
+        : this.stops.length - 1;
+      const idx = clamp(Math.floor(Number(startIndex) || 0), 0, maxAllowed);
       this.tour.state = 'playing';
       this.tour.playing = true;
       this.tour.pausedElapsed = 0;
@@ -1258,6 +1269,7 @@
           progress: this.tour.pausedProgress,
           phaseProgress: Math.min(1, elapsed / Math.max(1, phaseDenom)),
           t: this.tour.t,
+          gateBlocked: reason === 'locked_gate',
           reason
         });
       }
@@ -1268,6 +1280,31 @@
       if (this.tour.state !== 'paused') return false;
       if (this.stops.length === 0) {
         this.stopTour('empty');
+        return false;
+      }
+      if (this.tour.maxIndex >= 0 && this.tour.phase === 'stay' && this.tour.legIndex >= this.tour.maxIndex) {
+        if (this.onTourUpdate) {
+          this.onTourUpdate({
+            state: 'paused',
+            playing: false,
+            paused: true,
+            phase: 'stay',
+            phaseChanged: false,
+            stopIndex: this.tour.legIndex,
+            legIndex: this.tour.legIndex,
+            totalStops: this.stops.length,
+            stop: this.stops[this.tour.legIndex] || null,
+            segIndex: this.tour.segIndex,
+            segment: null,
+            fromStop: null,
+            toStop: null,
+            progress: this.tour.pausedProgress,
+            phaseProgress: 0,
+            t: 0,
+            gateBlocked: true,
+            reason: 'locked_gate'
+          });
+        }
         return false;
       }
       if (this.pickMode) this.setPickMode(false);
@@ -1376,10 +1413,36 @@
 
     jumpTourStop(delta) {
       if (this.stops.length === 0) return;
+      const maxAllowed = this.tour.maxIndex >= 0
+        ? Math.min(this.tour.maxIndex, this.stops.length - 1)
+        : -1;
       if (this.tour.state === 'idle') {
         const curIdx = this.stops.findIndex((s) => s.key === this.activeStopKey);
         const base = curIdx >= 0 ? curIdx : 0;
-        const nextIdx = (base + delta + this.stops.length) % this.stops.length;
+        let nextIdx;
+        if (maxAllowed >= 0) {
+          if (delta > 0 && base >= maxAllowed) {
+            if (this.onTourUpdate) {
+              this.onTourUpdate({
+                state: 'idle',
+                playing: false,
+                paused: false,
+                phase: 'idle',
+                phaseChanged: false,
+                stopIndex: base,
+                legIndex: base,
+                totalStops: this.stops.length,
+                stop: this.stops[base] || null,
+                gateBlocked: true,
+                reason: 'locked_gate'
+              });
+            }
+            return;
+          }
+          nextIdx = clamp(base + delta, 0, maxAllowed);
+        } else {
+          nextIdx = (base + delta + this.stops.length) % this.stops.length;
+        }
         const nextStop = this.stops[nextIdx];
         if (nextStop) {
           this.setActiveStop(nextStop.key, { fly: true });
@@ -1387,7 +1450,39 @@
         }
         return;
       }
-      const nextIdx = (this.tour.legIndex + delta + this.stops.length) % this.stops.length;
+      let nextIdx;
+      if (maxAllowed >= 0) {
+        if (delta > 0 && this.tour.legIndex >= maxAllowed) {
+          if (this.tour.state === 'playing') {
+            this.pauseTour('locked_gate');
+          } else if (this.onTourUpdate) {
+            this.onTourUpdate({
+              state: 'paused',
+              playing: false,
+              paused: true,
+              phase: this.tour.phase,
+              phaseChanged: false,
+              stopIndex: this.tour.legIndex,
+              legIndex: this.tour.legIndex,
+              totalStops: this.stops.length,
+              stop: this.stops[this.tour.legIndex] || null,
+              segIndex: this.tour.segIndex,
+              segment: null,
+              fromStop: null,
+              toStop: null,
+              progress: this.tour.pausedProgress,
+              phaseProgress: 0,
+              t: 0,
+              gateBlocked: true,
+              reason: 'locked_gate'
+            });
+          }
+          return;
+        }
+        nextIdx = clamp(this.tour.legIndex + delta, 0, maxAllowed);
+      } else {
+        nextIdx = (this.tour.legIndex + delta + this.stops.length) % this.stops.length;
+      }
       if (this.tour.state === 'playing') {
         this._enterTourStay(nextIdx, performance.now());
         return;
@@ -1629,7 +1724,11 @@
               });
             }
             if (elapsed >= this.tour.stayDuration) {
-              this._enterTourTransit(this.tour.segIndex, now);
+              if (this.tour.maxIndex >= 0 && this.tour.legIndex >= this.tour.maxIndex) {
+                this.pauseTour('locked_gate');
+              } else {
+                this._enterTourTransit(this.tour.segIndex, now);
+              }
             }
           }
         } else if (this.tour.phase === 'transit') {

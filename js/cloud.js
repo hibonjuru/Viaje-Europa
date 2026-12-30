@@ -420,6 +420,7 @@
       message: row.message !== undefined && row.message !== null ? String(row.message) : '',
       photoPath: photoPath,
       photoUrl: photoUrl,
+      mediaType: isVideoPathOrMime(photoPath, row.mimeType || row.mime_type) ? 'video' : 'image',
       status: row.status || 'pending',
       createdAt: row.created_at || row.createdAt || null,
       reviewedAt: row.reviewed_at || row.reviewedAt || null
@@ -524,6 +525,30 @@
     if (/\.heif$/.test(rawName)) return 'heif';
     if (/\.jpe?g$/.test(rawName)) return 'jpg';
     return fallbackExt || 'jpg';
+  }
+
+  var MAX_UNLOCK_MEDIA_BYTES = 50 * 1024 * 1024;
+
+  function isVideoPathOrMime(pathOrName, mimeType) {
+    var mime = mimeType ? String(mimeType).toLowerCase() : '';
+    if (mime.indexOf('video/') === 0) return true;
+    var raw = pathOrName ? String(pathOrName).toLowerCase().split('?')[0].split('#')[0] : '';
+    return /\.(mp4|mov|webm|m4v)$/.test(raw);
+  }
+
+  function detectMediaExt(blob, fallbackExt) {
+    var mime = blob && blob.type ? String(blob.type).toLowerCase() : '';
+    if (mime.indexOf('video/mp4') !== -1) return 'mp4';
+    if (mime.indexOf('video/quicktime') !== -1) return 'mov';
+    if (mime.indexOf('video/webm') !== -1) return 'webm';
+    if (mime.indexOf('video/x-m4v') !== -1 || mime.indexOf('video/m4v') !== -1) return 'm4v';
+    var rawName = blob && blob.name ? String(blob.name).toLowerCase() : '';
+    if (/\.mp4$/.test(rawName)) return 'mp4';
+    if (/\.mov$/.test(rawName)) return 'mov';
+    if (/\.webm$/.test(rawName)) return 'webm';
+    if (/\.m4v$/.test(rawName)) return 'm4v';
+    if (mime.indexOf('video/') === 0) return 'mp4';
+    return detectImageExt(blob, fallbackExt || 'jpg');
   }
 
   function resolveUploadPath(userId, photoId, kind, existingPath, blob) {
@@ -1605,7 +1630,10 @@
       throw userError('Faltan datos de la parada o del enlace compartido.');
     }
     if (!photoBlob || (typeof photoBlob.size === 'number' && photoBlob.size <= 0)) {
-      throw userError('Adjunta una foto válida para enviar la solicitud de desbloqueo.');
+      throw userError('Adjunta una foto o video válido para enviar la solicitud de desbloqueo.');
+    }
+    if (typeof photoBlob.size === 'number' && photoBlob.size > MAX_UNLOCK_MEDIA_BYTES) {
+      throw userError('El archivo supera el límite de 50 MB. Comprime o recorta el video e inténtalo de nuevo.');
     }
 
     var sb = requireClient();
@@ -1614,14 +1642,18 @@
 
     var reqId = 'req_' + Date.now().toString(36) + '_' + generateShareToken().slice(0, 10);
     var mime = photoBlob && photoBlob.type ? String(photoBlob.type).toLowerCase() : '';
-    var ext = detectImageExt(photoBlob, 'jpg');
+    var ext = detectMediaExt(photoBlob, 'jpg');
     var defaultMimeMap = {
       webp: 'image/webp',
       png: 'image/png',
       avif: 'image/avif',
       heic: 'image/heic',
       heif: 'image/heif',
-      jpg: 'image/jpeg'
+      jpg: 'image/jpeg',
+      mp4: 'video/mp4',
+      mov: 'video/quicktime',
+      webm: 'video/webm',
+      m4v: 'video/x-m4v'
     };
     var defaultMime = defaultMimeMap[ext] || 'image/jpeg';
     var photoPath = 'unlocks/' + cleanTripId + '/' + reqId + '.' + ext;
@@ -1645,12 +1677,14 @@
       ok: rpcData.ok !== false,
       id: rpcData.id || reqId,
       status: rpcData.status || 'pending',
-      photoPath: photoPath
+      photoPath: photoPath,
+      mediaType: isVideoPathOrMime(photoPath, mime || defaultMime) ? 'video' : 'image'
     };
   }
 
   /**
-   * Lists unlock requests owned by the signed-in user with 1-hour signed photo URLs.
+   * Lists unlock requests owned by the signed-in user with 1-hour signed media URLs.
+   * Pass status='all' or '' to fetch all statuses (pending, approved, rejected).
    */
   async function listUnlockRequests(tripId, status) {
     var sb = requireClient();
@@ -1663,6 +1697,7 @@
     var bucket = (cfg && cfg.bucket) || DEFAULT_BUCKET;
     var cleanTripId = tripId ? String(tripId).trim() : '';
     var effectiveStatus = status === undefined ? 'pending' : (status ? String(status).trim() : '');
+    if (effectiveStatus === 'all') effectiveStatus = '';
 
     var query = sb
       .from(TABLES.UNLOCK_REQUESTS)
@@ -1782,7 +1817,10 @@
     releaseAllStopLocks: releaseAllStopLocks,
     submitUnlockRequest: submitUnlockRequest,
     listUnlockRequests: listUnlockRequests,
-    reviewUnlockRequest: reviewUnlockRequest
+    reviewUnlockRequest: reviewUnlockRequest,
+    detectMediaExt: detectMediaExt,
+    isVideoPathOrMime: isVideoPathOrMime,
+    MAX_UNLOCK_MEDIA_BYTES: MAX_UNLOCK_MEDIA_BYTES
   };
 
   root.ViajeCloud = api;

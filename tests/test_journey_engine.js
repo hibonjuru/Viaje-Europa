@@ -4777,6 +4777,43 @@ test('exif-processor & raw-extractor: basic DateTimeOriginal beats exifr ModifyD
   }
 });
 
+test('cloud: unlock video helpers, mediaType unpacking, 50MB limit, and listUnlockRequests("all")', () => {
+  assert.strictEqual(ViajeCloud.isVideoPathOrMime('unlocks/t1/req_1.mp4', ''), true);
+  assert.strictEqual(ViajeCloud.isVideoPathOrMime('unlocks/t1/req_2.MOV', ''), true);
+  assert.strictEqual(ViajeCloud.isVideoPathOrMime('unlocks/t1/req_3.bin', 'video/webm'), true);
+  assert.strictEqual(ViajeCloud.isVideoPathOrMime('unlocks/t1/req_4.jpg', 'image/jpeg'), false);
+
+  assert.strictEqual(ViajeCloud.detectMediaExt({ type: 'video/mp4', name: 'clip.bin' }, 'jpg'), 'mp4');
+  assert.strictEqual(ViajeCloud.detectMediaExt({ type: 'video/quicktime', name: 'IMG_01.MOV' }, 'jpg'), 'mov');
+  assert.strictEqual(ViajeCloud.detectMediaExt({ type: 'video/webm', name: '' }, 'jpg'), 'webm');
+  assert.strictEqual(ViajeCloud.detectMediaExt({ type: '', name: 'video.m4v' }, 'jpg'), 'm4v');
+  assert.strictEqual(ViajeCloud.detectMediaExt({ type: 'image/png', name: 'pic.png' }, 'jpg'), 'png');
+  assert.strictEqual(ViajeCloud.MAX_UNLOCK_MEDIA_BYTES, 50 * 1024 * 1024);
+
+  const fs = require('fs');
+  const path = require('path');
+  const cloudSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'cloud.js'), 'utf8');
+  assert.ok(cloudSrc.includes("if (effectiveStatus === 'all') effectiveStatus = '';"), 'listUnlockRequests should support status=all');
+  assert.ok(cloudSrc.includes("mediaType: isVideoPathOrMime("), 'unpackUnlockRequestRow/submitUnlockRequest should expose mediaType');
+
+  const appSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('accept="image/*,video/*"'), 'unlock input should accept videos');
+  assert.ok(appSrc.includes('setTourMaxIndex(getFirstLockedStopIndex(stops))'), 'refreshAllUI should sync globe tour gate');
+  assert.ok(appSrc.includes('owner-unlock-memories'), 'journal should include owner-only unlock memories section');
+  assert.ok(appSrc.includes('data-unlock-tab="history"'), 'unlock modal should include history tab');
+  assert.ok(appSrc.includes('[20000, 40000, 65000, 100000]'), 'iCloud auto-sync should use escalated shorter polling');
+});
+
+test('globe-view: setTourMaxIndex contract gates startTour, resumeTour, jumpTourStop, and auto-transit', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const globeSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'globe-view.js'), 'utf8');
+  assert.ok(globeSrc.includes('setTourMaxIndex(maxIdx)'), 'GlobeViewController should expose setTourMaxIndex');
+  assert.ok(globeSrc.includes("reason === 'locked_gate'"), 'pauseTour should emit gateBlocked on locked_gate');
+  assert.ok(globeSrc.includes("this.pauseTour('locked_gate')"), 'auto-transit should pause at locked_gate');
+  assert.ok(globeSrc.includes('this.tour.maxIndex >= 0 && this.tour.phase === \'stay\' && this.tour.legIndex >= this.tour.maxIndex'), 'resumeTour should stay paused at locked gate');
+});
+
 async function runAll() {
   let passed = 0;
   let failed = 0;

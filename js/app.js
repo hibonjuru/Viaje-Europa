@@ -92,6 +92,8 @@
     shareToken: null,
     stopLocks: [],
     unlockRequests: [],
+    ownerUnlockHistory: [],
+    unlockModalTab: 'pending', // 'pending' | 'history'
     unlockSubmitting: false,
     _unlockDraftMessages: {},
     unlockPollTimer: null,
@@ -892,10 +894,12 @@
     });
 
     journey.stops = journey.stops.map((stop, idx, allStops) => {
-      const coverPhoto =
-        (stop.coverPhotoId && stop.photos.find((p) => p && p.id === stop.coverPhotoId)) ||
-        stop.photos[0] ||
-        null;
+      const isLockedShareStop = Boolean(state.readOnlyReason === 'share' && stop.isLocked);
+      const coverPhoto = isLockedShareStop
+        ? null
+        : ((stop.coverPhotoId && stop.photos.find((p) => p && p.id === stop.coverPhotoId)) ||
+          stop.photos[0] ||
+          null);
       const coverThumbUrl = coverPhoto ? getPhotoThumbUrl(coverPhoto) : '';
       const dateLabel = formatStopDateRange(stop.startAt, stop.endAt);
       const nextSeg = findOnwardSegmentForStop(allStops, idx, journey.segments);
@@ -930,6 +934,51 @@
     return journey;
   }
 
+  function getFirstLockedStopIndex(stops) {
+    if (state.readOnlyReason !== 'share') return -1;
+    const list = Array.isArray(stops) ? stops : (state.journey ? state.journey.stops : []);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].isLocked) return i;
+    }
+    return -1;
+  }
+
+  function showLockedGateToast(lockedStop) {
+    const label = (lockedStop && (lockedStop.title || lockedStop.city)) || 'la parada bloqueada';
+    showToast(`Completa el reto de ${label} para seguir avanzando.`, 3600);
+  }
+
+  function canVisitStopIndex(idx, stops) {
+    const list = Array.isArray(stops) ? stops : (state.journey ? state.journey.stops : []);
+    const firstLocked = getFirstLockedStopIndex(list);
+    if (firstLocked < 0) return true;
+    return idx <= firstLocked;
+  }
+
+  function getUnlockedMediaForStop(stop) {
+    if (isReadOnly() || !stop) return [];
+    const history = Array.isArray(state.ownerUnlockHistory) ? state.ownerUnlockHistory : [];
+    const approved = history.filter((r) => r && r.status === 'approved');
+    if (approved.length === 0) return [];
+    const stopPlaceNorm = (global.ViajeEngine && typeof global.ViajeEngine.normalizePlaceKey === 'function')
+      ? global.ViajeEngine.normalizePlaceKey(stop.placeName || stop.city || stop.title || '')
+      : String(stop.placeName || stop.city || stop.title || '').toLowerCase().trim();
+    return approved.filter((r) => {
+      if (r.stopKey && stop.key && r.stopKey === stop.key) return true;
+      if (r.placeNorm && stopPlaceNorm && r.placeNorm === stopPlaceNorm) return true;
+      if (global.ViajeEngine && typeof global.ViajeEngine.matchStopLock === 'function') {
+        const fakeLock = {
+          id: r.lockId,
+          stopKey: r.stopKey || null,
+          placeNorm: r.placeNorm || '',
+          isLocked: true
+        };
+        return Boolean(global.ViajeEngine.matchStopLock(stop, [fakeLock]));
+      }
+      return false;
+    });
+  }
+
   function refreshAllUI(flyToActive) {
     state.journey = buildEnrichedJourney();
     const stops = state.journey.stops;
@@ -941,6 +990,7 @@
     }
 
     if (state.globe) {
+      state.globe.setTourMaxIndex(getFirstLockedStopIndex(stops));
       state.globe.setJourney(state.journey, state.activeStopKey);
       if (flyToActive && state.activeStopKey) {
         state.globe.setActiveStop(state.activeStopKey, { fly: true });
@@ -1067,12 +1117,17 @@
     const isExcursionChrono = Boolean(showCountryInSub && s.isExcursion);
     const isReturn = Boolean(s.isReturnToBase);
     const isLocked = Boolean(s.isLocked);
+    const allStopsList = state.journey ? state.journey.stops : [];
+    const thisStopIdx = allStopsList.findIndex((st) => st && st.key === s.key);
+    const firstLockedIdx = getFirstLockedStopIndex(allStopsList);
+    const isGated = Boolean(firstLockedIdx >= 0 && thisStopIdx > firstLockedIdx);
     const itemClasses = [
       'stop-item',
       s.key === state.activeStopKey ? 'active' : '',
       isExcursionChrono ? 'is-excursion' : '',
       isReturn ? 'is-return-to-base' : '',
-      isLocked ? 'is-locked' : ''
+      isLocked ? 'is-locked' : '',
+      isGated ? 'is-gated' : ''
     ].filter(Boolean).join(' ');
 
     let editorialSubHtml = '';
@@ -1083,8 +1138,8 @@
     }
 
     const subText = isLocked
-      ? 'Bloqueada · Reto foto'
-      : (subParts.join(' · ') || 'Ruta');
+      ? 'Bloqueada · Reto pendiente'
+      : (isGated ? 'Completa el reto anterior' : (subParts.join(' · ') || 'Ruta'));
 
     return `
       <div class="${itemClasses}" data-stop-key="${escapeHtml(s.key)}">
@@ -1093,9 +1148,9 @@
         <div class="stop-info">
           <div class="stop-city">${escapeHtml(s.title)}</div>
           ${editorialSubHtml}
-          ${(!isReturn || isLocked) ? `<div class="stop-sub">${escapeHtml(subText)}</div>` : ''}
+          ${(!isReturn || isLocked || isGated) ? `<div class="stop-sub">${escapeHtml(subText)}</div>` : ''}
         </div>
-        ${isLocked ? `<span class="stop-lock-pill" title="Parada bloqueada" aria-label="Parada bloqueada">${ICONS.lock}</span>` : ''}
+        ${(isLocked || isGated) ? `<span class="stop-lock-pill" title="Parada bloqueada" aria-label="Parada bloqueada">${ICONS.lock}</span>` : ''}
       </div>
     `;
   }
@@ -1544,8 +1599,8 @@
             <input id="unlock-msg-input" class="input-clean" type="text" maxlength="500" value="${escapeHtml((lockInfo.id && state._unlockDraftMessages && state._unlockDraftMessages[lockInfo.id]) || '')}" placeholder="Añade un mensaje opcional..." ${state.unlockSubmitting ? 'disabled' : ''} />
             <label class="btn btn-primary file-overlay-btn">
               ${ICONS.camera}
-              <span>${state.unlockSubmitting ? 'Enviando foto...' : 'Subir foto para desbloquear'}</span>
-              <input id="unlock-photo-input" type="file" accept="image/*" ${state.unlockSubmitting ? 'disabled' : ''} />
+              <span>${state.unlockSubmitting ? 'Enviando archivo...' : 'Subir foto o video para desbloquear'}</span>
+              <input id="unlock-photo-input" type="file" accept="image/*,video/*" ${state.unlockSubmitting ? 'disabled' : ''} />
             </label>
           </div>
         </section>
@@ -1621,6 +1676,16 @@
           showToast('No se encontró la información del candado.', 4500);
           return;
         }
+        const maxBytes = (global.ViajeCloud && global.ViajeCloud.MAX_UNLOCK_MEDIA_BYTES) || (50 * 1024 * 1024);
+        if (typeof file.size === 'number' && file.size > maxBytes) {
+          showToast('El archivo supera el límite de 50 MB. Comprime o recorta el video e inténtalo de nuevo.', 5000);
+          return;
+        }
+        const isVideoUpload = Boolean(
+          global.ViajeCloud && typeof global.ViajeCloud.isVideoPathOrMime === 'function'
+            ? global.ViajeCloud.isVideoPathOrMime(file.name, file.type)
+            : /^video\//i.test(String(file.type || '')) || /\.(mp4|mov|webm|m4v)$/i.test(String(file.name || ''))
+        );
 
         const msgVal = String(box.querySelector('#unlock-msg-input')?.value || '').trim();
         state._unlockDraftMessages = state._unlockDraftMessages || {};
@@ -1631,7 +1696,7 @@
 
         try {
           let photoBlob = file;
-          if (global.ViajeExif && typeof global.ViajeExif.compressImageToBlobs === 'function') {
+          if (!isVideoUpload && global.ViajeExif && typeof global.ViajeExif.compressImageToBlobs === 'function') {
             try {
               const comp = await global.ViajeExif.compressImageToBlobs(file, {
                 maxFullDim: 1200,
@@ -1686,11 +1751,11 @@
           state.unlockSubmitting = false;
           renderJournal();
           syncSharedLockPolling();
-          showToast('Foto enviada · Esperando confirmación');
+          showToast(isVideoUpload ? 'Video enviado · Esperando confirmación' : 'Foto enviada · Esperando confirmación');
         } catch (err) {
           state.unlockSubmitting = false;
           renderJournal();
-          showToast(err && err.message ? err.message : 'No se pudo enviar la foto', 4500);
+          showToast(err && err.message ? err.message : 'No se pudo enviar el archivo', 4500);
         }
       });
 
@@ -1849,6 +1914,41 @@
           </details>
         </section>
       ` : ''}
+
+      ${(() => {
+        const stopMemories = !readOnly ? getUnlockedMediaForStop(s) : [];
+        if (stopMemories.length === 0) return '';
+        return `
+          <section class="owner-unlock-memories" aria-label="Recuerdos enviados solo para ti">
+            <details class="owner-lock-details">
+              <summary class="owner-lock-summary">
+                <span class="owner-lock-summary-left">
+                  ${ICONS.lock}
+                  <span>Solo para ti · Envíos de esta parada (${stopMemories.length})</span>
+                </span>
+              </summary>
+              <div class="owner-memories-grid">
+                ${stopMemories.map((m) => {
+                  const isVid = m.mediaType === 'video' || (global.ViajeCloud && typeof global.ViajeCloud.isVideoPathOrMime === 'function' && global.ViajeCloud.isVideoPathOrMime(m.photoPath));
+                  const dateTxt = formatShortDateTime(m.reviewedAt || m.createdAt) || '';
+                  return `
+                    <article class="owner-memory-card">
+                      ${m.photoUrl ? (isVid
+                        ? `<video class="owner-memory-media" controls playsinline preload="metadata" src="${escapeHtml(m.photoUrl)}"></video>`
+                        : `<a href="${escapeHtml(m.photoUrl)}" target="_blank" rel="noopener noreferrer"><img class="owner-memory-media" loading="lazy" src="${escapeHtml(m.photoUrl)}" alt="Recuerdo enviado en ${escapeHtml(s.title)}" /></a>`
+                      ) : ''}
+                      <div class="owner-memory-meta">
+                        ${dateTxt ? `<span class="eyebrow">${escapeHtml(dateTxt)}</span>` : ''}
+                        ${m.message ? `<p class="owner-memory-msg">${escapeHtml(m.message)}</p>` : ''}
+                      </div>
+                    </article>
+                  `;
+                }).join('')}
+              </div>
+            </details>
+          </section>
+        `;
+      })()}
 
       <div class="journal-section">
         <div class="section-head">
@@ -2194,6 +2294,13 @@
   // NAVIGATION & PANEL CONTROLS
   // =========================================================================
   function selectStop(stopKey, shouldFly) {
+    const stops = state.journey ? state.journey.stops : [];
+    const targetIdx = stops.findIndex((s) => s && s.key === stopKey);
+    if (targetIdx >= 0 && !canVisitStopIndex(targetIdx, stops)) {
+      const gateIdx = getFirstLockedStopIndex(stops);
+      showLockedGateToast(stops[gateIdx]);
+      return;
+    }
     if (stopKey !== state.activeStopKey) {
       state.journalSelectMode = false;
       state.selectedPhotoIds.clear();
@@ -2228,6 +2335,16 @@
     if (stops.length === 0) return;
     const idx = stops.findIndex((s) => s.key === state.activeStopKey);
     const cur = idx >= 0 ? idx : 0;
+    const firstLocked = getFirstLockedStopIndex(stops);
+    if (firstLocked >= 0) {
+      if (delta > 0 && cur >= firstLocked) {
+        showLockedGateToast(stops[firstLocked]);
+        return;
+      }
+      const nextIdx = Math.max(0, Math.min(firstLocked, cur + delta));
+      selectStop(stops[nextIdx].key, true);
+      return;
+    }
     const nextIdx = (cur + delta + stops.length) % stops.length;
     selectStop(stops[nextIdx].key, true);
   }
@@ -2563,6 +2680,10 @@
       fillEl.style.width = `${Math.min(100, Math.max(2, info.progress || 0)).toFixed(2)}%`;
     }
 
+    if (info.gateBlocked && info.stop) {
+      showLockedGateToast(info.stop);
+    }
+
     if (!info.phaseChanged) return;
 
     const imgEl = $('tour-img');
@@ -2574,15 +2695,19 @@
       renderRail();
       renderJournal();
 
-      const thumb = s.coverUrl || '';
+      const isLockedShareTour = Boolean(s.isLocked && state.readOnlyReason === 'share');
+      const thumb = isLockedShareTour ? '' : (s.coverUrl || '');
       if (thumb) {
         imgEl.src = thumb;
         imgEl.style.display = 'block';
         badgeEl.style.display = 'none';
       } else {
+        imgEl.removeAttribute('src');
         imgEl.style.display = 'none';
         badgeEl.style.display = 'grid';
-        badgeEl.innerHTML = `<span style="font-family:var(--font-mono);font-weight:700;font-size:15px;">${escapeHtml(s.indexLabel)}</span>`;
+        badgeEl.innerHTML = isLockedShareTour
+          ? ICONS.lock
+          : `<span style="font-family:var(--font-mono);font-weight:700;font-size:15px;">${escapeHtml(s.indexLabel)}</span>`;
         badgeEl.style.color = 'var(--accent)';
         badgeEl.style.borderColor = 'var(--accent)';
       }
@@ -2599,7 +2724,7 @@
       const excursionHint = rawStop.isReturnToBase
         ? `Regreso desde ${rawStop.returnFrom || 'excursión'}`
         : (rawStop.isExcursion && rawStop.parentStopName ? `Excursión desde ${rawStop.parentStopName}` : '');
-      const lockedTourHint = (s.isLocked && state.readOnlyReason === 'share') ? 'Parada bloqueada · Reto foto' : '';
+      const lockedTourHint = isLockedShareTour ? 'Parada bloqueada · Reto pendiente' : '';
       $('tour-quote').textContent = lockedTourHint || firstNote || firstCaption || excursionHint || s.dateLabel || '';
       if (fillEl) fillEl.style.background = 'var(--accent)';
       if (tourEl && !(isMobile() && state.mobileView !== 'map')) {
@@ -2608,6 +2733,7 @@
     } else if (info.phase === 'transit' && info.segment) {
       const leg = info.segment;
       const modeVar = `var(--route-${leg.mode}, var(--accent))`;
+      imgEl.removeAttribute('src');
       imgEl.style.display = 'none';
       badgeEl.style.display = 'grid';
       badgeEl.innerHTML = ICONS[leg.mode] || ICONS.flight;
@@ -5911,8 +6037,12 @@
       }
       if (isStale()) return;
 
+      let nextHistory = Array.isArray(state.ownerUnlockHistory) ? state.ownerUnlockHistory : [];
       try {
-        nextReqs = await global.ViajeCloud.listUnlockRequests(reqTripId, 'pending');
+        const allReqs = await global.ViajeCloud.listUnlockRequests(reqTripId, 'all');
+        const safeAll = Array.isArray(allReqs) ? allReqs : [];
+        nextReqs = safeAll.filter((r) => r && r.status === 'pending');
+        nextHistory = safeAll.filter((r) => r && r.status !== 'pending');
         reqsLoadedOk = true;
       } catch (err) {
         console.warn('[Viaje] Error listando solicitudes de desbloqueo:', err);
@@ -5922,6 +6052,7 @@
 
       state.stopLocks = Array.isArray(nextLocks) ? nextLocks : [];
       state.unlockRequests = Array.isArray(nextReqs) ? nextReqs : [];
+      state.ownerUnlockHistory = Array.isArray(nextHistory) ? nextHistory : [];
       updateUnlockRequestsBadge();
 
       if (reqsLoadedOk) {
@@ -6272,111 +6403,147 @@
       releaseBtn.disabled = activeLocksCount === 0;
     }
 
-    const reqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
+    const pendingReqs = Array.isArray(state.unlockRequests) ? state.unlockRequests : [];
+    const historyReqs = Array.isArray(state.ownerUnlockHistory) ? state.ownerUnlockHistory : [];
+    const activeTab = state.unlockModalTab === 'history' ? 'history' : 'pending';
+    const reqs = activeTab === 'history' ? historyReqs : pendingReqs;
+    const tabsHtml = `
+      <div class="segmented-switch unlock-modal-tabs" role="tablist" aria-label="Solicitudes de desbloqueo" style="margin-bottom:12px;">
+        <button type="button" role="tab" aria-selected="${activeTab === 'pending'}" class="${activeTab === 'pending' ? 'active' : ''}" data-unlock-tab="pending">Pendientes (${pendingReqs.length})</button>
+        <button type="button" role="tab" aria-selected="${activeTab === 'history'}" class="${activeTab === 'history' ? 'active' : ''}" data-unlock-tab="history">Historial (${historyReqs.length})</button>
+      </div>
+    `;
+    const wireTabs = () => {
+      listEl.querySelectorAll('[data-unlock-tab]').forEach((tBtn) => {
+        tBtn.addEventListener('click', () => {
+          state.unlockModalTab = tBtn.dataset.unlockTab === 'history' ? 'history' : 'pending';
+          renderUnlockRequestsModal();
+        });
+      });
+    };
+
     if (reqs.length === 0) {
-      listEl.innerHTML = `
+      listEl.innerHTML = `${tabsHtml}
         <div class="unlock-empty">
           <div class="unlock-empty-icon" aria-hidden="true">${ICONS.lockLg}</div>
-          <div class="modal-title" style="font-size:18px;">Sin solicitudes pendientes</div>
-          <p class="muted-text" style="margin:0;">${activeLocksCount > 0
-            ? `Tienes ${activeLocksCount} ${activeLocksCount === 1 ? 'parada bloqueada' : 'paradas bloqueadas'}. Cuando tu pareja envíe una foto para desbloquear, aparecerá aquí.`
-            : 'No hay solicitudes de desbloqueo pendientes por revisar.'}</p>
+          <div class="modal-title" style="font-size:18px;">${activeTab === 'history' ? 'Sin historial aún' : 'Sin solicitudes pendientes'}</div>
+          <p class="muted-text" style="margin:0;">${activeTab === 'history'
+            ? 'Cuando apruebes o pidas otra foto/video, quedará guardado aquí solo para ti.'
+            : (activeLocksCount > 0
+              ? `Tienes ${activeLocksCount} ${activeLocksCount === 1 ? 'parada bloqueada' : 'paradas bloqueadas'}. Cuando tu pareja envíe una foto o video para desbloquear, aparecerá aquí.`
+              : 'No hay solicitudes de desbloqueo pendientes por revisar.')}</p>
         </div>
       `;
+      wireTabs();
       return;
     }
 
-    listEl.innerHTML = reqs.map((r) => {
+    listEl.innerHTML = `${tabsHtml}` + reqs.map((r) => {
       const lock = locks.find((l) => l && (l.id === r.lockId || (l.placeNorm && l.placeNorm === r.placeNorm))) || null;
       const stopTitle = r.displayTitle || (lock && lock.displayTitle) || r.placeNorm || 'Parada';
       const clueText = r.clueText || (lock && lock.clueText) || '';
-      const dateText = formatShortDateTime(r.createdAt) || '';
-      const hasPhotoRef = Boolean(r.photoUrl || r.photoPath);
+      const dateText = formatShortDateTime(r.reviewedAt || r.createdAt) || '';
+      const hasMediaRef = Boolean(r.photoUrl || r.photoPath);
+      const isVid = r.mediaType === 'video' || (global.ViajeCloud && typeof global.ViajeCloud.isVideoPathOrMime === 'function' && global.ViajeCloud.isVideoPathOrMime(r.photoPath));
+      const statusBadge = activeTab === 'history'
+        ? `<span class="eyebrow" style="color:${r.status === 'approved' ? 'var(--ok)' : 'var(--danger, #d46b5c)'};">${r.status === 'approved' ? 'APROBADA' : 'RECHAZADA'}</span>`
+        : '';
       return `
         <article class="unlock-req-card" data-req-id="${escapeHtml(r.id)}">
-          ${hasPhotoRef ? `
+          ${hasMediaRef ? `
             <div class="unlock-req-photo-wrap" data-photo-wrap="${escapeHtml(r.id)}">
-              <img class="unlock-req-photo" decoding="async" ${r.photoUrl ? `src="${escapeHtml(r.photoUrl)}"` : ''} data-unlock-photo-path="${escapeHtml(r.photoPath || '')}" data-unlock-fallback-url="${escapeHtml(r.photoUrl || '')}" alt="Foto enviada para ${escapeHtml(stopTitle)}" />
+              ${isVid
+                ? `<video class="unlock-req-photo unlock-req-video" controls playsinline preload="metadata" ${r.photoUrl ? `src="${escapeHtml(r.photoUrl)}"` : ''} data-unlock-photo-path="${escapeHtml(r.photoPath || '')}" data-unlock-fallback-url="${escapeHtml(r.photoUrl || '')}" aria-label="Video enviado para ${escapeHtml(stopTitle)}"></video>`
+                : `<img class="unlock-req-photo" decoding="async" ${r.photoUrl ? `src="${escapeHtml(r.photoUrl)}"` : ''} data-unlock-photo-path="${escapeHtml(r.photoPath || '')}" data-unlock-fallback-url="${escapeHtml(r.photoUrl || '')}" alt="Foto enviada para ${escapeHtml(stopTitle)}" />`}
             </div>
           ` : ''}
           <div class="unlock-req-body">
             <div class="unlock-req-head">
               <h3 class="unlock-req-stop">${escapeHtml(stopTitle)}</h3>
-              ${dateText ? `<span class="eyebrow">${escapeHtml(dateText)}</span>` : ''}
+              <div style="display:flex;align-items:center;gap:8px;">
+                ${statusBadge}
+                ${dateText ? `<span class="eyebrow">${escapeHtml(dateText)}</span>` : ''}
+              </div>
             </div>
             ${clueText ? `<div class="unlock-req-clue">Pista: ${escapeHtml(clueText)}</div>` : ''}
             ${r.message ? `<p class="unlock-req-msg">${escapeHtml(r.message)}</p>` : ''}
           </div>
-          <div class="unlock-req-actions">
-            <button class="btn btn-primary btn-sm" type="button" data-approve-req="${escapeHtml(r.id)}" data-lock-id="${escapeHtml(r.lockId || '')}">
-              ${ICONS.check}
-              <span>Aprobar y desbloquear</span>
-            </button>
-            <button class="btn btn-sm" type="button" data-reject-req="${escapeHtml(r.id)}" data-lock-id="${escapeHtml(r.lockId || '')}">
-              ${ICONS.camera}
-              <span>Pedir otra foto</span>
-            </button>
-          </div>
+          ${activeTab === 'pending' ? `
+            <div class="unlock-req-actions">
+              <button class="btn btn-primary btn-sm" type="button" data-approve-req="${escapeHtml(r.id)}" data-lock-id="${escapeHtml(r.lockId || '')}">
+                ${ICONS.check}
+                <span>Aprobar y desbloquear</span>
+              </button>
+              <button class="btn btn-sm" type="button" data-reject-req="${escapeHtml(r.id)}" data-lock-id="${escapeHtml(r.lockId || '')}">
+                ${ICONS.camera}
+                <span>Pedir otra foto/video</span>
+              </button>
+            </div>
+          ` : ''}
         </article>
       `;
     }).join('');
+    wireTabs();
 
-    listEl.querySelectorAll('img.unlock-req-photo').forEach((imgEl) => {
-      const photoPath = imgEl.dataset.unlockPhotoPath || '';
-      const fallbackUrl = imgEl.dataset.unlockFallbackUrl || '';
-      imgEl.title = 'Toca para ver la foto completa en una pestaña nueva';
-      imgEl.addEventListener('click', () => {
-        if (imgEl.src) {
-          global.open(imgEl.src, '_blank', 'noopener,noreferrer');
-        }
-      });
+    listEl.querySelectorAll('.unlock-req-photo').forEach((mediaEl) => {
+      const isVid = mediaEl.tagName === 'VIDEO';
+      const photoPath = mediaEl.dataset.unlockPhotoPath || '';
+      const fallbackUrl = mediaEl.dataset.unlockFallbackUrl || '';
+      if (!isVid) {
+        mediaEl.title = 'Toca para ver la foto completa en una pestaña nueva';
+        mediaEl.addEventListener('click', () => {
+          if (mediaEl.src) {
+            global.open(mediaEl.src, '_blank', 'noopener,noreferrer');
+          }
+        });
+      }
       const renderPhotoFallback = (hrefUrl) => {
-        const wrap = imgEl.closest('.unlock-req-photo-wrap');
+        const wrap = mediaEl.closest('.unlock-req-photo-wrap');
         if (!wrap) return;
         const safeHref = hrefUrl && /^https?:|^blob:/i.test(hrefUrl) ? escapeHtml(hrefUrl) : '';
         wrap.innerHTML = `
           <div class="unlock-empty" style="padding:18px 14px;border-bottom:1px solid var(--border-hairline);">
-            <div class="muted-text" style="margin:0;">No se pudo previsualizar esta imagen en el navegador.</div>
-            ${safeHref ? `<a class="btn btn-sm" href="${safeHref}" target="_blank" rel="noopener noreferrer">Abrir foto</a>` : ''}
+            <div class="muted-text" style="margin:0;">No se pudo previsualizar este ${isVid ? 'video' : 'archivo'} en el navegador.</div>
+            ${safeHref ? `<a class="btn btn-sm" href="${safeHref}" target="_blank" rel="noopener noreferrer">Abrir ${isVid ? 'video' : 'foto'}</a>` : ''}
           </div>
         `;
       };
 
       const loadViaAuthDownload = async () => {
-        if (imgEl.dataset.authFallbackTried === '1') {
+        if (mediaEl.dataset.authFallbackTried === '1') {
           renderPhotoFallback(fallbackUrl);
           return;
         }
-        imgEl.dataset.authFallbackTried = '1';
+        mediaEl.dataset.authFallbackTried = '1';
         if (!photoPath || !global.ViajeCloud || typeof global.ViajeCloud.downloadStoragePathBlob !== 'function') {
           renderPhotoFallback(fallbackUrl);
           return;
         }
         try {
           const blob = await global.ViajeCloud.downloadStoragePathBlob(photoPath);
-          if (renderToken !== unlockModalRenderToken || !imgEl.isConnected) return;
+          if (renderToken !== unlockModalRenderToken || !mediaEl.isConnected) return;
           if (!blob || blob.size <= 0) {
             renderPhotoFallback(fallbackUrl);
             return;
           }
           const objUrl = URL.createObjectURL(blob);
           state._unlockReqObjectUrls.push(objUrl);
-          imgEl.src = objUrl;
+          mediaEl.src = objUrl;
         } catch (_err) {
-          if (renderToken !== unlockModalRenderToken || !imgEl.isConnected) return;
+          if (renderToken !== unlockModalRenderToken || !mediaEl.isConnected) return;
           renderPhotoFallback(fallbackUrl);
         }
       };
 
-      imgEl.addEventListener('error', () => {
-        if (imgEl.dataset.authFallbackTried === '1') {
-          renderPhotoFallback(imgEl.src || fallbackUrl);
+      mediaEl.addEventListener('error', () => {
+        if (mediaEl.dataset.authFallbackTried === '1') {
+          renderPhotoFallback(mediaEl.src || fallbackUrl);
         } else {
           loadViaAuthDownload();
         }
       });
 
-      if (!imgEl.getAttribute('src') && photoPath) {
+      if (!mediaEl.getAttribute('src') && photoPath) {
         loadViaAuthDownload();
       }
     });
@@ -6389,7 +6556,17 @@
       card?.querySelectorAll('button').forEach((b) => { b.disabled = true; });
       try {
         const res = await global.ViajeCloud.reviewUnlockRequest(reqId, decision, lockId || undefined);
+        const reviewedItem = state.unlockRequests.find((item) => item && item.id === reqId);
         state.unlockRequests = state.unlockRequests.filter((item) => item && item.id !== reqId);
+        if (reviewedItem) {
+          const updatedItem = Object.assign({}, reviewedItem, {
+            status: decision,
+            reviewedAt: (res && res.reviewedAt) || new Date().toISOString()
+          });
+          state.ownerUnlockHistory = [updatedItem].concat(
+            (state.ownerUnlockHistory || []).filter((item) => item && item.id !== reqId)
+          );
+        }
         if (decision === 'approved' && lockId) {
           const targetLock = state.stopLocks.find((l) => l && l.id === lockId);
           if (targetLock) {
@@ -7180,13 +7357,20 @@
       if (span) span.textContent = 'Enviando...';
 
       try {
+        const prevSyncAt = (state.trip && state.trip.icloudLastSyncAt) ? String(state.trip.icloudLastSyncAt) : '';
         await global.ViajeCloud.triggerInboxWorker();
         clearICloudAutoSyncTimers();
-        showToast('Worker disparado · Sincronizando automáticamente en ~75 s (o pulsa "Sincronizar nube").', 5600);
-        [75000, 150000].forEach((delayMs) => {
-          const timer = setTimeout(() => {
-            if (!isReadOnly() && global.ViajeCloud && global.ViajeCloud.isConfigured()) {
-              syncCloudAction(null);
+        showToast('Worker disparado · Comprobando novedades en 20 s...', 4800);
+        [20000, 40000, 65000, 100000].forEach((delayMs) => {
+          const timer = setTimeout(async () => {
+            if (isReadOnly() || !global.ViajeCloud || !global.ViajeCloud.isConfigured()) {
+              clearICloudAutoSyncTimers();
+              return;
+            }
+            await syncCloudAction(null);
+            const curSyncAt = (state.trip && state.trip.icloudLastSyncAt) ? String(state.trip.icloudLastSyncAt) : '';
+            if (curSyncAt && curSyncAt !== prevSyncAt) {
+              clearICloudAutoSyncTimers();
             }
           }, delayMs);
           icloudAutoSyncTimers.push(timer);
