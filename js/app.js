@@ -5657,6 +5657,8 @@
     const inputEl = $('icloud-album-url-input');
     const clearBtn = $('btn-icloud-album-clear');
     const triggerBtn = $('btn-icloud-album-trigger');
+    const syncBtn = $('btn-icloud-album-sync');
+    const actionsLink = $('btn-icloud-album-actions-link');
     const statusEl = $('icloud-album-status');
 
     const trip = state.trip || null;
@@ -5666,6 +5668,17 @@
     if (inputEl) inputEl.value = savedUrl;
     if (clearBtn) clearBtn.hidden = !hasSaved;
     if (triggerBtn) triggerBtn.hidden = !hasSaved;
+    if (syncBtn) syncBtn.hidden = !hasSaved;
+    if (actionsLink) {
+      actionsLink.hidden = !hasSaved;
+      const wCfg = global.ViajeCloud && typeof global.ViajeCloud.getWorkerConfig === 'function'
+        ? global.ViajeCloud.getWorkerConfig()
+        : null;
+      const owner = (wCfg && wCfg.owner) || 'hibonjuru';
+      const repo = (wCfg && wCfg.repo) || 'Viaje-Europa';
+      const wf = (wCfg && wCfg.workflow) || 'process-inbox.yml';
+      actionsLink.href = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(wf)}`;
+    }
 
     const lastAtRaw = trip && trip.icloudLastSyncAt ? String(trip.icloudLastSyncAt).trim() : '';
     const lastAtFormatted = lastAtRaw ? (formatDateTimeWithYear(lastAtRaw) || lastAtRaw) : '';
@@ -7134,13 +7147,30 @@
       }
     });
 
+    let icloudAutoSyncTimers = [];
+    const clearICloudAutoSyncTimers = () => {
+      for (const t of icloudAutoSyncTimers) clearTimeout(t);
+      icloudAutoSyncTimers = [];
+    };
+
+    $('btn-icloud-album-sync')?.addEventListener('click', async () => {
+      const syncBtn = $('btn-icloud-album-sync');
+      await syncCloudAction(syncBtn);
+    });
+
     $('btn-icloud-album-trigger')?.addEventListener('click', async () => {
       const btn = $('btn-icloud-album-trigger');
       const cfg = global.ViajeCloud && typeof global.ViajeCloud.getWorkerConfig === 'function'
         ? global.ViajeCloud.getWorkerConfig()
         : null;
+      const owner = (cfg && cfg.owner) || 'hibonjuru';
+      const repo = (cfg && cfg.repo) || 'Viaje-Europa';
+      const wf = (cfg && cfg.workflow) || 'process-inbox.yml';
+      const workflowUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(wf)}`;
+
       if (!cfg || !cfg.token) {
-        showToast('Configura tu token opcional en Ajustes → Nube o espera el ciclo automático de 30 min.', 4800);
+        window.open(workflowUrl, '_blank', 'noopener,noreferrer');
+        showToast('Abriendo GitHub Actions → toca "Run workflow" y luego "Sincronizar nube".', 5200);
         return;
       }
 
@@ -7151,7 +7181,16 @@
 
       try {
         await global.ViajeCloud.triggerInboxWorker();
-        showToast('Worker disparado · En ~1 min toca Sincronizar viaje', 5200);
+        clearICloudAutoSyncTimers();
+        showToast('Worker disparado · Sincronizando automáticamente en ~75 s (o pulsa "Sincronizar nube").', 5600);
+        [75000, 150000].forEach((delayMs) => {
+          const timer = setTimeout(() => {
+            if (!isReadOnly() && global.ViajeCloud && global.ViajeCloud.isConfigured()) {
+              syncCloudAction(null);
+            }
+          }, delayMs);
+          icloudAutoSyncTimers.push(timer);
+        });
       } catch (err) {
         showToast(err && err.message ? err.message : 'No se pudo iniciar el worker de GitHub Actions', 4500);
       } finally {
