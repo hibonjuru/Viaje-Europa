@@ -5499,40 +5499,9 @@
 
     const takenLabel = formatDateTimeWithYear(photo.takenAt);
     const rawLabel = formatDateTimeWithYear(photo.rawTakenAt);
-    const mainDateLine = (Number(photo.timeShiftMs) !== 0 && rawLabel)
+    $('lb-dates').textContent = (Number(photo.timeShiftMs) !== 0 && rawLabel)
       ? `Calibrada: ${takenLabel} · EXIF original: ${rawLabel}`
       : (takenLabel ? `Fecha: ${takenLabel}` : '');
-    const dbg = photo.dateDebug && typeof photo.dateDebug === 'object' ? photo.dateDebug : null;
-    const srcText = photo.dateSource || (dbg && dbg.dateSource) || 'desconocido';
-    const chosenText = (dbg && dbg.chosenFrom) ? ` (${dbg.chosenFrom})` : '';
-    const diagRows = [];
-    if (dbg) {
-      if (dbg.detectedFormat) diagRows.push(`formato: ${dbg.detectedFormat}`);
-      if (dbg.rawTakenAt) diagRows.push(`rawTakenAt: ${dbg.rawTakenAt}`);
-      if (dbg.takenAt) diagRows.push(`takenAt: ${dbg.takenAt}`);
-      if (dbg.exifr) {
-        Object.keys(dbg.exifr).forEach((k) => diagRows.push(`exifr.${k}: ${dbg.exifr[k]}`));
-      }
-      if (dbg.exifrEmbedded) {
-        Object.keys(dbg.exifrEmbedded).forEach((k) => diagRows.push(`exifrEmb.${k}: ${dbg.exifrEmbedded[k]}`));
-      }
-      if (dbg.basic) {
-        Object.keys(dbg.basic).forEach((k) => diagRows.push(`basic.${k}: ${dbg.basic[k]}`));
-      }
-      if (dbg.basicEmbedded) {
-        Object.keys(dbg.basicEmbedded).forEach((k) => diagRows.push(`basicEmb.${k}: ${dbg.basicEmbedded[k]}`));
-      }
-      if (dbg.filename) diagRows.push(`filename: ${dbg.filename}`);
-      if (dbg.fileModified) diagRows.push(`file.lastModified: ${dbg.fileModified}`);
-    } else {
-      if (photo.rawTakenAt) diagRows.push(`rawTakenAt: ${photo.rawTakenAt}`);
-      if (photo.takenAt) diagRows.push(`takenAt: ${photo.takenAt}`);
-      if (photo.exifOffset) diagRows.push(`exifOffset: ${photo.exifOffset}`);
-    }
-    const diagHtml = diagRows.length > 0
-      ? `<details style="margin-top:4px;font-size:11px;opacity:0.85;"><summary style="cursor:pointer;">dateSource: ${escapeHtml(srcText)}${escapeHtml(chosenText)}</summary><div style="margin-top:3px;line-height:1.4;white-space:pre-wrap;word-break:break-word;">${diagRows.map((r) => escapeHtml(r)).join('<br>')}</div></details>`
-      : `<div style="font-size:11px;opacity:0.8;">dateSource: ${escapeHtml(srcText)}${escapeHtml(chosenText)}</div>`;
-    $('lb-dates').innerHTML = `${mainDateLine ? `<div>${escapeHtml(mainDateLine)}</div>` : ''}${diagHtml}`;
 
     const placeDisplay = (photo.subPlace && photo.subPlace !== photo.placeName)
       ? `${photo.placeName || ''} · ${photo.subPlace}`
